@@ -11,10 +11,11 @@ public enum SidebarDestination: Hashable {
 
 public struct RootSplitView: View {
     @Bindable var engine: SyncEngine
-    @State private var destination: SidebarDestination? = .category("personal")
+    @State private var destination: SidebarDestination? = .allInbox
     @State private var showingCompose: Bool = false
     @State private var replyDraftMessage: StoredMessage?
     @State private var showingAddAccount: Bool = false
+    @State private var editingAccount: MailAccountRecord?
 
     public init(engine: SyncEngine) {
         self.engine = engine
@@ -31,48 +32,61 @@ public struct RootSplitView: View {
                         engine: engine,
                         selection: $destination,
                         showingAddAccount: $showingAddAccount,
+                        editingAccount: $editingAccount,
                         showingCompose: $showingCompose
                     )
+                    .navigationSplitViewColumnWidth(min: 235, ideal: 260, max: 320)
                 } content: {
-                    switch destination {
-                    case .triageStudio:
-                        TriageStudioView(engine: engine)
-                    case .privacyDashboard:
-                        PrivacyDashboardView(engine: engine)
-                    default:
-                        MessageListView(
+                    VStack(spacing: 0) {
+                        AccountErrorBannerStrip(
                             engine: engine,
-                            showingCompose: $showingCompose
+                            onEditAccount: { acc in editingAccount = acc }
                         )
-                    }
-                } detail: {
-                    if let selected = engine.selectedMessage {
-                        MessageReaderView(
-                            engine: engine,
-                            message: selected,
-                            onReply: { msg in
-                                replyDraftMessage = msg
-                                showingCompose = true
-                            }
-                        )
-                    } else if engine.accounts.isEmpty {
-                        ContentUnavailableView {
-                            Label("Connect Your First Mail Account", systemImage: "tray.and.arrow.down")
-                        } description: {
-                            Text("Add an IMAP/SMTP account to start live True-Origin verification, tracker stripping, and Hetzner AI triage.")
-                        } actions: {
-                            Button("Add IMAP Account") {
-                                showingAddAccount = true
-                            }
-                            .buttonStyle(.borderedProminent)
+
+                        switch destination {
+                        case .triageStudio:
+                            TriageStudioView(engine: engine)
+                        case .privacyDashboard:
+                            PrivacyDashboardView(engine: engine)
+                        default:
+                            MessageListView(
+                                engine: engine,
+                                showingCompose: $showingCompose
+                            )
                         }
-                    } else {
-                        ContentUnavailableView(
-                            "No Message Selected",
-                            systemImage: "envelope",
-                            description: Text("Choose a message from the list to inspect its provenance and contents.")
-                        )
                     }
+                    .navigationSplitViewColumnWidth(min: 315, ideal: 370, max: 480)
+                } detail: {
+                    Group {
+                        if let selected = engine.selectedMessage {
+                            MessageReaderView(
+                                engine: engine,
+                                message: selected,
+                                onReply: { msg in
+                                    replyDraftMessage = msg
+                                    showingCompose = true
+                                }
+                            )
+                        } else if engine.accounts.isEmpty {
+                            ContentUnavailableView {
+                                Label("Connect Your First Mail Account", systemImage: "tray.and.arrow.down")
+                            } description: {
+                                Text("Add an IMAP/SMTP account to start live True-Origin verification, tracker stripping, and Hetzner AI triage.")
+                            } actions: {
+                                Button("Add IMAP Account") {
+                                    showingAddAccount = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        } else {
+                            ContentUnavailableView(
+                                "No Message Selected",
+                                systemImage: "envelope",
+                                description: Text("Choose a message from the list to inspect its provenance and contents.")
+                            )
+                        }
+                    }
+                    .navigationSplitViewColumnWidth(min: 480, ideal: 680)
                 }
                 .onChange(of: destination) { _, newDest in
                     switch newDest {
@@ -98,7 +112,10 @@ public struct RootSplitView: View {
                     ComposeSheetView(engine: engine, replyTo: replyDraftMessage)
                 }
                 .sheet(isPresented: $showingAddAccount) {
-                    AddMailAccountSheet(engine: engine)
+                    MailAccountFormSheet(engine: engine, existingAccount: nil)
+                }
+                .sheet(item: $editingAccount) { acc in
+                    MailAccountFormSheet(engine: engine, existingAccount: acc)
                 }
             } else {
                 AccountSetupView(engine: engine)
@@ -106,6 +123,42 @@ public struct RootSplitView: View {
         }
         .task {
             await engine.restoreSessionIfAvailable()
+        }
+    }
+}
+
+private struct AccountErrorBannerStrip: View {
+    @Bindable var engine: SyncEngine
+    let onEditAccount: (MailAccountRecord) -> Void
+
+    private var erroredAccounts: [MailAccountRecord] {
+        engine.accounts.filter { $0.status == "error" || ($0.lastError != nil && !($0.lastError ?? "").isEmpty) }
+    }
+
+    var body: some View {
+        ForEach(erroredAccounts) { acc in
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text("\(acc.label) (\(acc.emailAddress))")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button("Edit Login") {
+                        onEditAccount(acc)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                if let err = acc.lastError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .background(Color.red.opacity(0.12))
+            Divider()
         }
     }
 }

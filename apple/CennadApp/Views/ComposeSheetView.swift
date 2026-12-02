@@ -70,6 +70,7 @@ struct ComposeSheetView: View {
                     }
                 }
             }
+            .formStyle(.grouped)
             .navigationTitle(replyTo == nil ? "New Message" : "Reply")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

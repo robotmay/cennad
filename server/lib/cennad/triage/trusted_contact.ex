@@ -11,7 +11,7 @@ defmodule Cennad.Triage.TrustedContact do
 
   schema "trusted_contacts" do
     field :email_hash, :binary
-    field :encrypted_email, Cennad.Vault.Binary
+    field :encrypted_email, Cennad.Vault.Binary, redact: true
     field :source, :string, default: "sent"
     field :last_seen_at, :utc_datetime_usec
 

@@ -17,7 +17,7 @@ struct CennadApp: App {
             RootSplitView(engine: engine)
         }
         #if os(macOS)
-        .defaultSize(width: 1180, height: 760)
+        .defaultSize(width: 1300, height: 820)
         #endif
     }
 

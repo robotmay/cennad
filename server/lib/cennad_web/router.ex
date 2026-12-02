@@ -25,6 +25,8 @@ defmodule CennadWeb.Router do
 
     get "/accounts", ApiController, :list_accounts
     post "/accounts", ApiController, :create_account
+    put "/accounts/:id", ApiController, :update_account
+    delete "/accounts/:id", ApiController, :delete_account
 
     get "/categories", ApiController, :list_categories
     post "/categories", ApiController, :create_category

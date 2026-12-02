@@ -9,7 +9,7 @@ defmodule Cennad.Triage.TriagePlaybook do
 
   schema "triage_playbooks" do
     field :version, :integer
-    field :encrypted_markdown, Cennad.Vault.Binary
+    field :encrypted_markdown, Cennad.Vault.Binary, redact: true
     field :overrides_since_distill, :integer, default: 0
     field :distilled_by_model, :string
 

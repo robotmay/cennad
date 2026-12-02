@@ -32,6 +32,7 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
     public var smtpHost: String
     public var smtpPort: Int
     public var status: String
+    public var lastError: String?
     public var junkMailbox: String
     public var sentMailbox: String
 
@@ -44,6 +45,7 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         case smtpHost = "smtp_host"
         case smtpPort = "smtp_port"
         case status
+        case lastError = "last_error"
         case junkMailbox = "junk_mailbox"
         case sentMailbox = "sent_mailbox"
     }
@@ -57,6 +59,7 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         smtpHost: String,
         smtpPort: Int = 465,
         status: String = "active",
+        lastError: String? = nil,
         junkMailbox: String = "Junk",
         sentMailbox: String = "Sent"
     ) {
@@ -68,6 +71,7 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         self.smtpHost = smtpHost
         self.smtpPort = smtpPort
         self.status = status
+        self.lastError = lastError
         self.junkMailbox = junkMailbox
         self.sentMailbox = sentMailbox
     }

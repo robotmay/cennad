@@ -117,6 +117,12 @@ public final class MailStore: Sendable {
             }
         }
 
+        migrator.registerMigration("v2_account_last_error") { db in
+            try db.alter(table: "mail_accounts") { t in
+                t.add(column: "last_error", .text)
+            }
+        }
+
         return migrator
     }
 
@@ -195,6 +201,39 @@ public final class MailStore: Sendable {
     public func listAccounts() throws -> [MailAccountRecord] {
         try dbWriter.read { db in
             try MailAccountRecord.fetchAll(db)
+        }
+    }
+
+    public func deleteAccountAndMessages(accountId: String) throws {
+        try dbWriter.write { db in
+            let ids = try String.fetchAll(db, sql: "SELECT id FROM messages WHERE accountId = ?", arguments: [accountId])
+            for mid in ids {
+                try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [mid])
+            }
+            try db.execute(sql: "DELETE FROM messages WHERE accountId = ?", arguments: [accountId])
+            _ = try MailAccountRecord.deleteOne(db, key: accountId)
+        }
+    }
+
+    public func sidebarCounts() throws -> (byCategory: [String: Int], nonJunk: Int, urgent: Int) {
+        try dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT categorySlug, COUNT(*) AS cnt FROM messages GROUP BY categorySlug"
+            )
+            var map: [String: Int] = [:]
+            var nonJunk = 0
+            for row in rows {
+                let slug: String = row["categorySlug"]
+                let cnt: Int = row["cnt"]
+                map[slug] = cnt
+                if slug != "quarantine" { nonJunk += cnt }
+            }
+            let urgent = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM messages WHERE priority = 'urgent' AND categorySlug != 'quarantine'"
+            ) ?? 0
+            return (map, nonJunk, urgent)
         }
     }
 

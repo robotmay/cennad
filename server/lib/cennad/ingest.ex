@@ -37,9 +37,16 @@ defmodule Cennad.Ingest do
       effective_ai_cfg = ai_overrides || account.ai_config || %{}
       eff_uid_val = uid_validity || account.inbox_uid_validity || 1
 
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Runtime.user_topic(user_id),
+        {:sync_progress,
+         %{user_id: user_id, account_id: account_id, state: "syncing", total: length(uids)}}
+      )
+
       persisted =
         uids
-        |> Enum.chunk_every(10)
+        |> Enum.chunk_every(3)
         |> Enum.flat_map(fn uid_batch ->
           case Runtime.hydrate_messages(user_id, account_id, mailbox, uid_batch) do
             {:ok, fetched_list} ->
@@ -65,6 +72,13 @@ defmodule Cennad.Ingest do
               []
           end
         end)
+
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Runtime.user_topic(user_id),
+        {:sync_progress,
+         %{user_id: user_id, account_id: account_id, state: "idle", synced: length(persisted)}}
+      )
 
       {:ok, persisted}
     else

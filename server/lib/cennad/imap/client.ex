@@ -62,9 +62,18 @@ defmodule Cennad.IMAP.Client do
 
   @spec login(t(), String.t(), String.t()) :: {:ok, t()} | {:error, term()}
   def login(%__MODULE__{} = client, username, password) do
-    cmd = "LOGIN #{Wire.quote_astring(username)} #{Wire.quote_astring(password)}"
+    result =
+      if MapSet.member?(client.capabilities, "AUTH=PLAIN") and
+           MapSet.member?(client.capabilities, "SASL-IR") and
+           not String.contains?(username <> password, <<0>>) do
+        sasl_ir = Base.encode64(<<0>> <> username <> <<0>> <> password)
+        execute_command(client, "AUTHENTICATE PLAIN #{sasl_ir}")
+      else
+        cmd = "LOGIN #{Wire.quote_astring(username)} #{Wire.quote_astring(password)}"
+        execute_command(client, cmd)
+      end
 
-    case execute_command(client, cmd) do
+    case result do
       {:ok, client, _untagged, _text} ->
         if MapSet.size(client.capabilities) == 0 do
           refresh_capabilities(client)
@@ -76,6 +85,74 @@ defmodule Cennad.IMAP.Client do
         {:error, reason}
     end
   end
+
+  @doc """
+  Verifies IMAP connectivity, TLS handshake, credentials, and `INBOX` access synchronously
+  before saving an account, returning a clear human-readable error on failure.
+  """
+  @spec verify_credentials(keyword()) :: {:ok, map()} | {:error, String.t()}
+  def verify_credentials(opts) when is_list(opts) do
+    host = Keyword.fetch!(opts, :host)
+    port = Keyword.get(opts, :port, 993)
+    username = Keyword.fetch!(opts, :username)
+    password = Keyword.fetch!(opts, :password)
+    transport = Keyword.get(opts, :transport, default_transport_for(host))
+
+    connect_opts = [host: host, port: port, transport: transport, timeout: 10_000]
+
+    case connect(connect_opts) do
+      {:ok, client} ->
+        try do
+          with {:ok, client} <- login(client, username, password),
+               {:ok, _client, info} <- select(client, "INBOX") do
+            {:ok, info}
+          else
+            {:error, {:imap_command_failed, :no, text}} ->
+              {:error,
+               "IMAP authentication failed (#{text}). Check your IMAP email and password."}
+
+            {:error, {:imap_command_failed, _status, text}} ->
+              {:error, "IMAP server rejected login: #{text}"}
+
+            {:error, reason} ->
+              {:error, "IMAP verification failed: #{format_conn_error(reason, host, port)}"}
+          end
+        after
+          close(client)
+        end
+
+      {:error, reason} ->
+        {:error, format_conn_error(reason, host, port)}
+    end
+  end
+
+  defp default_transport_for(host) do
+    cond do
+      custom = Application.get_env(:cennad, :imap_transport) ->
+        custom
+
+      Mix.env() == :test and host in ["127.0.0.1", "localhost"] ->
+        Transport.TCP
+
+      true ->
+        Transport.SSL
+    end
+  end
+
+  defp format_conn_error(:nxdomain, host, _port),
+    do: "Could not resolve IMAP server '#{host}'. Check the hostname."
+
+  defp format_conn_error(:econnrefused, host, port),
+    do: "Connection refused by #{host}:#{port}. Check the host and port."
+
+  defp format_conn_error(:timeout, host, port),
+    do: "Timed out connecting to #{host}:#{port}."
+
+  defp format_conn_error({:tls_alert, _}, host, _port),
+    do: "TLS certificate or handshake failed for #{host}."
+
+  defp format_conn_error(other, host, port),
+    do: "Could not connect to #{host}:#{port} (#{inspect(other)})."
 
   @spec select(t(), String.t()) :: {:ok, t(), map()} | {:error, term()}
   def select(%__MODULE__{} = client, mailbox) when is_binary(mailbox) do

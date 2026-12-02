@@ -32,6 +32,49 @@ defmodule Cennad.Mail do
     |> Repo.insert(user_id: user_id)
   end
 
+  @spec update_mail_account(Ecto.UUID.t(), Ecto.UUID.t(), map()) ::
+          {:ok, MailAccount.t()} | {:error, :not_found | Ecto.Changeset.t()}
+  def update_mail_account(user_id, account_id, attrs) when is_map(attrs) do
+    case get_mail_account(user_id, account_id) do
+      %MailAccount{} = acc ->
+        acc
+        |> MailAccount.changeset(attrs)
+        |> Repo.update(user_id: user_id)
+
+      nil ->
+        {:error, :not_found}
+    end
+  end
+
+  @spec delete_mail_account(Ecto.UUID.t(), Ecto.UUID.t()) :: :ok | {:error, :not_found}
+  def delete_mail_account(user_id, account_id) do
+    case get_mail_account(user_id, account_id) do
+      %MailAccount{} = acc ->
+        Repo.delete!(acc, user_id: user_id)
+        :ok
+
+      nil ->
+        {:error, :not_found}
+    end
+  end
+
+  @spec set_mail_account_status(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), String.t() | nil) ::
+          {:ok, MailAccount.t()} | {:error, term()}
+  def set_mail_account_status(user_id, account_id, status, last_error \\ nil) do
+    update_mail_account(user_id, account_id, %{status: status, last_error: last_error})
+  end
+
+  @spec record_inbox_cursor(Ecto.UUID.t(), Ecto.UUID.t(), non_neg_integer(), non_neg_integer()) ::
+          {:ok, MailAccount.t()} | {:error, term()}
+  def record_inbox_cursor(user_id, account_id, uid_validity, last_uid) do
+    update_mail_account(user_id, account_id, %{
+      inbox_uid_validity: uid_validity,
+      inbox_last_uid: last_uid,
+      status: "active",
+      last_error: nil
+    })
+  end
+
   @spec list_categories(Ecto.UUID.t()) :: [Category.t()]
   def list_categories(user_id) do
     Category

@@ -12,8 +12,8 @@ defmodule Cennad.Triage.TriageExample do
   schema "triage_examples" do
     field :verdict, :string
     field :category_slug, :string
-    field :encrypted_summary, Cennad.Vault.Binary
-    field :encrypted_embedding, Cennad.Vault.Vector
+    field :encrypted_summary, Cennad.Vault.Binary, redact: true
+    field :encrypted_embedding, Cennad.Vault.Vector, redact: true
 
     belongs_to :user, Cennad.Accounts.User
 

@@ -1,6 +1,8 @@
 # Runs a live Swift 6 <-> Elixir Phoenix/Bandit <-> PostgreSQL <-> FakeImapServer
 # full-stack integration and cross-tenant data-safety test.
-Code.require_file("../test/support/fake_imap_server.ex", __DIR__)
+unless Code.ensure_loaded?(Cennad.FakeImapServer) do
+  Code.require_file("../test/support/fake_imap_server.ex", __DIR__)
+end
 
 ai_plug = fn conn ->
   {:ok, raw, conn} = Plug.Conn.read_body(conn)
@@ -16,20 +18,30 @@ ai_plug = fn conn ->
         [_, blk] = Regex.run(~r/<email_content>(.*)<\/email_content>/s, usr)
 
         verdict =
-          if String.contains?(String.downcase(blk), "app developer") do
-            %{
-              category_slug: "quarantine",
-              priority: "low",
-              spam_score: 0.99,
-              reasoning: "Cold app-developer outreach"
-            }
-          else
-            %{
-              category_slug: "personal",
-              priority: "urgent",
-              spam_score: 0.01,
-              reasoning: "Genuine human correspondence"
-            }
+          cond do
+            String.contains?(String.downcase(blk), "app developer") ->
+              %{
+                category_slug: "quarantine",
+                priority: "low",
+                spam_score: 0.99,
+                reasoning: "Cold app-developer outreach"
+              }
+
+            String.contains?(String.downcase(blk), "order #") ->
+              %{
+                category_slug: "transactional",
+                priority: "normal",
+                spam_score: 0.01,
+                reasoning: "Order confirmation receipt"
+              }
+
+            true ->
+              %{
+                category_slug: "personal",
+                priority: "urgent",
+                spam_score: 0.01,
+                reasoning: "Genuine human correspondence"
+              }
           end
 
         %{model: "glm-5.3-flash", choices: [%{message: %{content: Jason.encode!(verdict)}}]}
@@ -69,11 +81,20 @@ spam = %{
   parts: %{}
 }
 
+receipt = %{
+  uid: 3,
+  raw:
+    "From: Shop <orders@retaildemo.example>\r\nSubject: Order #1042 Confirmed\r\n\r\nThank you for Order #1042!\r\n",
+  flags: [],
+  parts: %{}
+}
+
 {:ok, imap} =
   Cennad.FakeImapServer.start_link(
+    capabilities: ["IMAP4rev2", "IMAP4rev1", "SASL-IR", "AUTH=PLAIN", "IDLE", "MOVE", "UIDPLUS"],
     username: "alice@live.test",
     password: "live-imap-password",
-    messages: %{"INBOX" => [legit, spam], "Junk" => [], "Sent" => []}
+    messages: %{"INBOX" => [legit, spam, receipt], "Junk" => [], "Sent" => []}
   )
 
 imap_port = Cennad.FakeImapServer.port(imap)

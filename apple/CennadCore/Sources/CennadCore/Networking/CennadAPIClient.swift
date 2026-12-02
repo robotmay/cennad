@@ -10,10 +10,10 @@ public enum CennadAPIError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidServerURL: return "Invalid server URL."
-        case .unauthorized: return "Session expired or invalid credentials."
-        case .forbidden(let msg): return "Forbidden: \(msg)"
-        case .notFound: return "Requested resource was not found."
-        case .serverError(let code, let msg): return "Server error (\(code)): \(msg)"
+        case .unauthorized: return "Invalid email or password."
+        case .forbidden(let msg): return msg
+        case .notFound: return "Requested item was not found."
+        case .serverError(_, let msg): return msg
         }
     }
 }
@@ -167,6 +167,21 @@ public final class CennadAPIClient: Sendable {
         struct Wrapper: Decodable { let account: MailAccountRecord }
         let res: Wrapper = try await requestJSON(method: "POST", path: "/api/v1/accounts", token: token, body: payload)
         return res.account
+    }
+
+    public func updateAccount(token: String, accountId: String, payload: CreateAccountPayload) async throws -> MailAccountRecord {
+        struct Wrapper: Decodable { let account: MailAccountRecord }
+        let res: Wrapper = try await requestJSON(
+            method: "PUT",
+            path: "/api/v1/accounts/\(accountId)",
+            token: token,
+            body: payload
+        )
+        return res.account
+    }
+
+    public func deleteAccount(token: String, accountId: String) async throws {
+        _ = try await rawRequest(method: "DELETE", path: "/api/v1/accounts/\(accountId)", token: token)
     }
 
     public struct CreateCategoryPayload: Encodable, Sendable {
@@ -500,13 +515,31 @@ public final class CennadAPIClient: Sendable {
         case 401:
             throw CennadAPIError.unauthorized
         case 403:
-            let detail = String(data: data, encoding: .utf8) ?? "forbidden"
-            throw CennadAPIError.forbidden(detail)
+            throw CennadAPIError.forbidden(Self.extractHumanError(from: data, fallback: "Forbidden"))
         case 404:
             throw CennadAPIError.notFound
         default:
-            let detail = String(data: data, encoding: .utf8) ?? ""
+            let detail = Self.extractHumanError(from: data, fallback: "Request failed (HTTP \(http.statusCode))")
             throw CennadAPIError.serverError(http.statusCode, detail)
         }
+    }
+
+    public static func extractHumanError(from data: Data, fallback: String) -> String {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let err = obj["error"] as? String, !err.isEmpty {
+                return err
+            }
+            if let errors = obj["errors"] as? [String: Any] {
+                let parts = errors.compactMap { key, val -> String? in
+                    if let list = val as? [String], let first = list.first {
+                        return "\(key.replacingOccurrences(of: "_", with: " ")): \(first)"
+                    }
+                    return nil
+                }
+                if !parts.isEmpty { return parts.sorted().joined(separator: "; ") }
+            }
+        }
+        let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? fallback : raw
     }
 }

@@ -125,6 +125,25 @@ defmodule CennadWeb.FullPipelineAndDataSafetyIntegrationTest do
 
     imap_port = FakeImapServer.port(alice_imap)
 
+    # 2a. Attempting to add an IMAP account with a WRONG password fails synchronously with 422
+    # and persists ZERO broken accounts!
+    bad_acc_resp =
+      base_conn
+      |> auth_conn(alice_token)
+      |> post("/api/v1/accounts", %{
+        "label" => "Broken Migadu",
+        "email_address" => "alice@fastmail.test",
+        "imap_host" => "127.0.0.1",
+        "imap_port" => imap_port,
+        "smtp_host" => "127.0.0.1",
+        "smtp_port" => 2525,
+        "password" => "wrong-password-123"
+      })
+      |> json_response(422)
+
+    assert bad_acc_resp["error"] =~ "IMAP authentication failed"
+    assert Cennad.Mail.list_mail_accounts(alice_id) == []
+
     acc_resp =
       base_conn
       |> auth_conn(alice_token)
@@ -453,5 +472,35 @@ defmodule CennadWeb.FullPipelineAndDataSafetyIntegrationTest do
     assert Cennad.Mail.trusted_contact?(alice_id, "newfriend@cymru.org")
     refute Cennad.Mail.trusted_contact?(bob_id, "newfriend@cymru.org")
     assert [%{flags: ["\\Seen"]}] = FakeImapServer.mailbox_messages(alice_imap, "Sent")
+
+    # 9. Account update (rejecting bad password, accepting good update) & account deletion flows
+    bad_upd =
+      base_conn
+      |> auth_conn(alice_token)
+      |> put("/api/v1/accounts/#{alice_acc_id}", %{"password" => "wrong-updated-pass"})
+      |> json_response(422)
+
+    assert bad_upd["error"] =~ "IMAP authentication failed"
+
+    good_upd =
+      base_conn
+      |> auth_conn(alice_token)
+      |> put("/api/v1/accounts/#{alice_acc_id}", %{"label" => "Alice Updated"})
+      |> json_response(200)
+
+    assert good_upd["account"]["label"] == "Alice Updated"
+
+    # Bob cannot update or delete Alice's account
+    base_conn
+    |> auth_conn(bob_token)
+    |> delete("/api/v1/accounts/#{alice_acc_id}")
+    |> json_response(404)
+
+    assert base_conn
+           |> auth_conn(alice_token)
+           |> delete("/api/v1/accounts/#{alice_acc_id}")
+           |> response(204)
+
+    assert Cennad.Mail.list_mail_accounts(alice_id) == []
   end
 end

@@ -114,6 +114,7 @@ struct TriageStudioView: View {
                 }
             }
         }
+        .formStyle(.grouped)
         .navigationTitle("Triage Studio")
         .onAppear {
             playbookDraft = engine.playbook?.markdown ?? ""

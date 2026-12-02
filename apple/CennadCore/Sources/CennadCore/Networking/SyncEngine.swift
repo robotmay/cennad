@@ -11,7 +11,10 @@ public final class SyncEngine {
     public var accounts: [MailAccountRecord] = []
     public var categories: [CategoryRecord] = []
     public var messages: [StoredMessage] = []
-    public var selectedCategorySlug: String? = "personal"
+    public var categoryCounts: [String: Int] = [:]
+    public var totalNonJunkCount: Int = 0
+    public var totalUrgentCount: Int = 0
+    public var selectedCategorySlug: String? = nil
     public var showPriorityOnly: Bool = false
     public var searchQuery: String = ""
     public var selectedMessageId: String?
@@ -116,6 +119,9 @@ public final class SyncEngine {
         accounts = []
         categories = []
         messages = []
+        categoryCounts = [:]
+        totalNonJunkCount = 0
+        totalUrgentCount = 0
         selectedMessageId = nil
         loadedRemoteImages = [:]
         playbook = nil
@@ -265,6 +271,36 @@ public final class SyncEngine {
         let client = try makeClient()
         _ = try await client.createAccount(token: token, payload: payload)
         try await performFullSync()
+        scheduleInitialBackfillRefreshes()
+    }
+
+    public func updateMailAccount(accountId: String, payload: CennadAPIClient.CreateAccountPayload) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        _ = try await client.updateAccount(token: token, accountId: accountId, payload: payload)
+        try await performFullSync()
+        scheduleInitialBackfillRefreshes()
+    }
+
+    public func removeMailAccount(accountId: String) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        try await client.deleteAccount(token: token, accountId: accountId)
+        try store.deleteAccountAndMessages(accountId: accountId)
+        if let selected = selectedMessage, selected.accountId == accountId {
+            selectedMessageId = nil
+        }
+        reloadFromLocalStore()
+    }
+
+    private func scheduleInitialBackfillRefreshes() {
+        Task { @MainActor [weak self] in
+            for delaySeconds in [1, 3, 6] {
+                try? await Task.sleep(for: .seconds(delaySeconds))
+                guard let self, self.isAuthenticated else { return }
+                try? await self.performFullSync()
+            }
+        }
     }
 
     public func createCustomCategory(_ payload: CennadAPIClient.CreateCategoryPayload) async throws {
@@ -339,6 +375,11 @@ public final class SyncEngine {
     public func reloadFromLocalStore() {
         accounts = (try? store.listAccounts()) ?? []
         categories = (try? store.listCategories()) ?? []
+        if let counts = try? store.sidebarCounts() {
+            categoryCounts = counts.byCategory
+            totalNonJunkCount = counts.nonJunk
+            totalUrgentCount = counts.urgent
+        }
 
         let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSearch.isEmpty {

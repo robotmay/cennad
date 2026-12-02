@@ -20,12 +20,12 @@ defmodule Cennad.Mail.Message do
     field :internal_date, :utc_datetime
     field :size_bytes, :integer
     field :has_attachments, :boolean, default: false
-    field :encrypted_envelope, Cennad.Vault.Map
+    field :encrypted_envelope, Cennad.Vault.Map, redact: true
     field :priority, :string, default: "normal"
     field :spam_score, :float
     field :triage_status, :string, default: "pending"
     field :ai_model, :string
-    field :ai_reasoning_encrypted, Cennad.Vault.Binary
+    field :ai_reasoning_encrypted, Cennad.Vault.Binary, redact: true
     field :provenance, :map, default: %{}
     field :tracker_count, :integer, default: 0
     field :unsubscribe_info, :map, default: %{}

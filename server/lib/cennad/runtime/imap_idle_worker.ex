@@ -151,6 +151,14 @@ defmodule Cennad.Runtime.ImapIdleWorker do
         %{state | client: client, backoff_ms: @initial_backoff_ms}
         |> schedule_idle_refresh()
 
+      _ =
+        Cennad.Mail.record_inbox_cursor(
+          state.user_id,
+          state.account_id,
+          state.uid_validity || 1,
+          state.last_uid
+        )
+
       Phoenix.PubSub.broadcast(
         Cennad.PubSub,
         Runtime.user_topic(state.user_id),
@@ -159,6 +167,9 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
       {:noreply, state, :hibernate}
     else
+      {:error, {:imap_command_failed, :no, text}} ->
+        handle_auth_failure(text, state)
+
       {:error, reason} ->
         handle_disconnect(reason, state)
     end
@@ -244,6 +255,30 @@ defmodule Cennad.Runtime.ImapIdleWorker do
     if state.idle_timer_ref, do: Process.cancel_timer(state.idle_timer_ref)
     ref = Process.send_after(self(), :refresh_idle, state.idle_refresh_ms)
     %{state | idle_timer_ref: ref}
+  end
+
+  defp handle_auth_failure(text, state) do
+    if state.idle_timer_ref, do: Process.cancel_timer(state.idle_timer_ref)
+    if state.client, do: Client.close(state.client)
+
+    err_msg = "IMAP authentication failed: #{text}"
+    Logger.warning("Halting IMAP retries for account=#{state.account_id} (#{err_msg})")
+
+    _ = Cennad.Mail.set_mail_account_status(state.user_id, state.account_id, "error", err_msg)
+
+    Phoenix.PubSub.broadcast(
+      Cennad.PubSub,
+      Runtime.user_topic(state.user_id),
+      {:account_status_changed,
+       %{
+         user_id: state.user_id,
+         account_id: state.account_id,
+         status: "error",
+         last_error: err_msg
+       }}
+    )
+
+    {:noreply, %{state | client: nil, idle_timer_ref: nil}, :hibernate}
   end
 
   defp handle_disconnect(reason, state) do

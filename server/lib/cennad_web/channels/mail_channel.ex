@@ -39,5 +39,21 @@ defmodule CennadWeb.MailChannel do
     {:noreply, socket}
   end
 
+  def handle_info({:account_status_changed, payload}, socket) do
+    if payload[:user_id] == socket.assigns.user_id do
+      push(socket, "account_status_changed", payload)
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:sync_progress, payload}, socket) do
+    if payload[:user_id] == socket.assigns.user_id do
+      push(socket, "sync_progress", payload)
+    end
+
+    {:noreply, socket}
+  end
+
   def handle_info(_other, socket), do: {:noreply, socket}
 end

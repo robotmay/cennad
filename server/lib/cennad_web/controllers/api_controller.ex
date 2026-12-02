@@ -113,40 +113,158 @@ defmodule CennadWeb.ApiController do
 
   def create_account(conn, params) do
     user_id = conn.assigns.user_id
+    imap_host = String.trim(to_string(params["imap_host"] || ""))
+    imap_port = parse_non_neg_int(params["imap_port"], 993)
+    smtp_host = String.trim(to_string(params["smtp_host"] || ""))
+    smtp_port = parse_non_neg_int(params["smtp_port"], 465)
+    email_address = String.trim(to_string(params["email_address"] || ""))
+    username = String.trim(to_string(params["username"] || email_address))
+    password = to_string(params["password"] || "")
 
-    attrs = %{
-      label: params["label"],
-      email_address: params["email_address"],
-      imap_host: params["imap_host"],
-      imap_port: params["imap_port"] || 993,
-      smtp_host: params["smtp_host"],
-      smtp_port: params["smtp_port"] || 465,
-      junk_mailbox: params["junk_mailbox"] || "Junk",
-      sent_mailbox: params["sent_mailbox"] || "Sent",
-      ai_config: params["ai_config"] || %{},
-      encrypted_credentials: %{
-        "username" => params["username"] || params["email_address"],
-        "password" => params["password"]
-      }
-    }
+    verify_result =
+      if params["skip_verify"] == true do
+        {:ok, %{}}
+      else
+        Cennad.IMAP.Client.verify_credentials(
+          host: imap_host,
+          port: imap_port,
+          username: username,
+          password: password
+        )
+      end
 
-    case Mail.create_mail_account(user_id, attrs) do
-      {:ok, account} ->
-        if Application.get_env(:cennad, :start_runtime_on_boot, true) do
-          _ =
-            Runtime.ensure_account_started(user_id, account,
-              on_new_uids: &Ingest.process_new_uids/1
-            )
-        end
-
-        conn
-        |> put_status(:created)
-        |> json(%{account: serialize_account(account)})
-
-      {:error, cs} ->
+    case verify_result do
+      {:error, human_error} ->
         conn
         |> put_status(:unprocessable_entity)
-        |> json(%{errors: format_changeset_errors(cs)})
+        |> json(%{error: human_error})
+
+      {:ok, _inbox_info} ->
+        attrs = %{
+          label: params["label"],
+          email_address: email_address,
+          imap_host: imap_host,
+          imap_port: imap_port,
+          smtp_host: smtp_host,
+          smtp_port: smtp_port,
+          junk_mailbox: params["junk_mailbox"] || "Junk",
+          sent_mailbox: params["sent_mailbox"] || "Sent",
+          ai_config: params["ai_config"] || %{},
+          status: "active",
+          last_error: nil,
+          encrypted_credentials: %{
+            "username" => username,
+            "password" => password
+          }
+        }
+
+        case Mail.create_mail_account(user_id, attrs) do
+          {:ok, account} ->
+            if Application.get_env(:cennad, :start_runtime_on_boot, true) do
+              _ =
+                Runtime.ensure_account_started(user_id, account,
+                  on_new_uids: &Ingest.process_new_uids/1
+                )
+            end
+
+            conn
+            |> put_status(:created)
+            |> json(%{account: serialize_account(account)})
+
+          {:error, cs} ->
+            conn
+            |> put_status(:unprocessable_entity)
+            |> json(%{errors: format_changeset_errors(cs)})
+        end
+    end
+  end
+
+  def update_account(conn, %{"id" => account_id} = params) do
+    user_id = conn.assigns.user_id
+
+    with {:ok, _} <- Ecto.UUID.cast(account_id),
+         %Mail.MailAccount{} = existing <- Mail.get_mail_account(user_id, account_id) do
+      imap_host = String.trim(to_string(params["imap_host"] || existing.imap_host))
+      imap_port = parse_non_neg_int(params["imap_port"], existing.imap_port)
+      smtp_host = String.trim(to_string(params["smtp_host"] || existing.smtp_host))
+      smtp_port = parse_non_neg_int(params["smtp_port"], existing.smtp_port)
+      email_address = String.trim(to_string(params["email_address"] || existing.email_address))
+
+      username =
+        String.trim(
+          to_string(
+            params["username"] || existing.encrypted_credentials["username"] || email_address
+          )
+        )
+
+      password =
+        case params["password"] do
+          p when is_binary(p) and p != "" -> p
+          _ -> existing.encrypted_credentials["password"]
+        end
+
+      case Cennad.IMAP.Client.verify_credentials(
+             host: imap_host,
+             port: imap_port,
+             username: username,
+             password: password
+           ) do
+        {:error, human_error} ->
+          conn
+          |> put_status(:unprocessable_entity)
+          |> json(%{error: human_error})
+
+        {:ok, _info} ->
+          Runtime.stop_account(user_id, account_id)
+
+          attrs = %{
+            label: params["label"] || existing.label,
+            email_address: email_address,
+            imap_host: imap_host,
+            imap_port: imap_port,
+            smtp_host: smtp_host,
+            smtp_port: smtp_port,
+            status: "active",
+            last_error: nil,
+            encrypted_credentials: %{
+              "username" => username,
+              "password" => password
+            }
+          }
+
+          case Mail.update_mail_account(user_id, account_id, attrs) do
+            {:ok, updated} ->
+              if Application.get_env(:cennad, :start_runtime_on_boot, true) do
+                _ =
+                  Runtime.ensure_account_started(user_id, updated,
+                    on_new_uids: &Ingest.process_new_uids/1
+                  )
+              end
+
+              json(conn, %{account: serialize_account(updated)})
+
+            {:error, cs} ->
+              conn
+              |> put_status(:unprocessable_entity)
+              |> json(%{errors: format_changeset_errors(cs)})
+          end
+      end
+    else
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def delete_account(conn, %{"id" => account_id}) do
+    user_id = conn.assigns.user_id
+
+    with {:ok, _} <- Ecto.UUID.cast(account_id),
+         :ok <- Runtime.stop_account(user_id, account_id),
+         :ok <- Mail.delete_mail_account(user_id, account_id) do
+      send_resp(conn, 204, "")
+    else
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
     end
   end
 
@@ -411,6 +529,7 @@ defmodule CennadWeb.ApiController do
       smtp_host: acc.smtp_host,
       smtp_port: acc.smtp_port,
       status: acc.status,
+      last_error: acc.last_error,
       junk_mailbox: acc.junk_mailbox,
       sent_mailbox: acc.sent_mailbox,
       ai_config: acc.ai_config

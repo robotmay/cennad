@@ -7,7 +7,8 @@ config :cennad, Cennad.Repo,
   hostname: "localhost",
   database: "cennad_dev",
   stacktrace: true,
-  show_sensitive_data_on_connection_error: true,
+  log: false,
+  show_sensitive_data_on_connection_error: false,
   pool_size: 10
 
 # For development, we disable any cache and enable

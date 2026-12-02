@@ -188,6 +188,25 @@ defmodule Cennad.FakeImapServer do
         :ok = :gen_tcp.send(sock, "* CAPABILITY #{caps}\r\n#{tag} OK CAPABILITY completed\r\n")
         {:cont, sess}
 
+      match = Regex.run(~r/^AUTHENTICATE PLAIN (\S+)\z/i, rest) ->
+        [_, b64] = match
+
+        case Base.decode64(b64) do
+          {:ok, decoded} ->
+            case :binary.split(decoded, <<0>>, [:global]) do
+              [_, u, p] when u == cfg.expected_user and p == cfg.expected_pass ->
+                :ok = :gen_tcp.send(sock, "#{tag} OK AUTHENTICATE completed\r\n")
+
+              _ ->
+                :ok = :gen_tcp.send(sock, "#{tag} NO Authentication failed\r\n")
+            end
+
+          _ ->
+            :ok = :gen_tcp.send(sock, "#{tag} BAD Invalid SASL base64\r\n")
+        end
+
+        {:cont, sess}
+
       match = Regex.run(~r/^LOGIN\s+"([^"]+)"\s+"([^"]+)"\z/i, rest) ->
         [_, u, p] = match
 

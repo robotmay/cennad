@@ -11,152 +11,295 @@ struct AccountSetupView: View {
     @State private var errorText: String?
 
     var body: some View {
-        Form {
-            Section("Cennad Server") {
-                TextField("Server URL", text: $engine.serverURLString)
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                    #endif
-                Picker("Mode", selection: $registerNew) {
-                    Text("Sign In").tag(false)
-                    Text("Create Account").tag(true)
-                }
-                .pickerStyle(.segmented)
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                Text("Cennad")
+                    .font(.largeTitle.weight(.semibold))
+                Text(registerNew ? "Create your Cennad vault login" : "Sign in to your Cennad server")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
+            .padding(.top, 32)
+            .padding(.bottom, 12)
 
-            Section("Credentials") {
-                TextField("Email", text: $email)
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.emailAddress)
-                    #endif
-                SecureField("Password (10+ characters)", text: $password)
-            }
-
-            if let errorText {
-                Section {
-                    Text(errorText)
-                        .foregroundStyle(.red)
-                        .font(.caption)
-                }
-            }
-
-            Section {
-                Button {
-                    Task {
-                        busy = true
-                        errorText = nil
-                        defer { busy = false }
-                        do {
-                            try await engine.login(email: email, password: password, registerNew: registerNew)
-                        } catch {
-                            errorText = error.localizedDescription
-                        }
-                    }
-                } label: {
-                    if busy {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text(registerNew ? "Create Cennad Account" : "Sign In")
-                    }
-                }
-                .disabled(busy || email.isEmpty || password.count < 10)
-            }
-        }
-        .formStyle(.grouped)
-        .frame(maxWidth: 460)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-struct AddMailAccountSheet: View {
-    @Bindable var engine: SyncEngine
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var label: String = ""
-    @State private var emailAddress: String = ""
-    @State private var imapHost: String = ""
-    @State private var imapPort: Int = 993
-    @State private var smtpHost: String = ""
-    @State private var smtpPort: Int = 465
-    @State private var username: String = ""
-    @State private var password: String = ""
-    @State private var busy: Bool = false
-    @State private var errorMessage: String?
-
-    var body: some View {
-        NavigationStack {
             Form {
-                Section("Account Identity") {
-                    TextField("Display Label (e.g. Fastmail)", text: $label)
-                    TextField("Email Address", text: $emailAddress)
+                Section("Server") {
+                    TextField("Server URL", text: $engine.serverURLString)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        #endif
+
+                    Picker("Mode", selection: $registerNew) {
+                        Text("Sign In").tag(false)
+                        Text("Create Account").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section("Cennad Login") {
+                    TextField("Email", text: $email)
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.emailAddress)
                         #endif
-                        .onChange(of: emailAddress) { _, newVal in
-                            autofillProviderHosts(for: newVal)
+                    SecureField("Password (10+ characters)", text: $password)
+                        .onSubmit {
+                            if !busy && !email.isEmpty && password.count >= 10 {
+                                Task { await submitAuth() }
+                            }
                         }
                 }
 
-                Section("IMAP & SMTP (TLS)") {
-                    TextField("IMAP Host (e.g. imap.fastmail.com)", text: $imapHost)
-                    TextField("IMAP Port", value: $imapPort, format: .number)
-                    TextField("SMTP Host (e.g. smtp.fastmail.com)", text: $smtpHost)
-                    TextField("SMTP Port", value: $smtpPort, format: .number)
+                if let errorText {
+                    Section {
+                        Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .font(.subheadline)
+                    }
                 }
 
-                Section("App Password / Login") {
-                    TextField("Username (defaults to email)", text: $username)
-                    SecureField("App Password", text: $password)
+                Section {
+                    HStack {
+                        Spacer()
+                        Button {
+                            Task { await submitAuth() }
+                        } label: {
+                            if busy {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Connecting…")
+                                }
+                            } else {
+                                Text(registerNew ? "Create Account" : "Sign In")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy || email.trimmingCharacters(in: .whitespaces).isEmpty || password.count < 10)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: 480)
+        }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func submitAuth() async {
+        busy = true
+        errorText = nil
+        defer { busy = false }
+        do {
+            try await engine.login(
+                email: email.trimmingCharacters(in: .whitespaces),
+                password: password,
+                registerNew: registerNew
+            )
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+struct MailAccountFormSheet: View {
+    @Bindable var engine: SyncEngine
+    let existingAccount: MailAccountRecord?
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var label: String = ""
+    @State private var imapEmail: String = ""
+    @State private var imapPassword: String = ""
+    @State private var imapHost: String = ""
+    @State private var imapPort: Int = 993
+    @State private var smtpHost: String = ""
+    @State private var smtpPort: Int = 465
+    @State private var busy: Bool = false
+    @State private var errorMessage: String?
+
+    private var isEditing: Bool { existingAccount != nil }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isEditing ? "Edit IMAP Account" : "Add IMAP Account")
+                        .font(.headline)
+                    Text("Cennad verifies your IMAP login before saving.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let existing = existingAccount {
+                    Button("Remove Account", role: .destructive) {
+                        Task {
+                            try? await engine.removeMailAccount(accountId: existing.id)
+                            dismiss()
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 20)
+            .padding(.bottom, 8)
+
+            Form {
+                Section("Account") {
+                    TextField("Account Name", text: $label, prompt: Text("e.g. Personal, Work, Migadu"))
+                        .onChange(of: label) { _, newVal in
+                            autofillFromLabel(newVal)
+                        }
+                }
+
+                Section("Credentials") {
+                    TextField("IMAP Email", text: $imapEmail, prompt: Text("you@example.com"))
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.emailAddress)
+                        #endif
+                        .onChange(of: imapEmail) { _, newVal in
+                            autofillProviderHosts(for: newVal)
+                        }
+
+                    SecureField(
+                        "IMAP Password",
+                        text: $imapPassword,
+                        prompt: Text(isEditing ? "Enter new password (or leave blank to keep current)" : "Required")
+                    )
+                }
+
+                Section("Mail Servers (TLS)") {
+                    TextField("IMAP Server", text: $imapHost, prompt: Text("imap.migadu.com"))
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+
+                    TextField("IMAP Port", value: $imapPort, format: .number)
+
+                    TextField("SMTP Server", text: $smtpHost, prompt: Text("smtp.migadu.com"))
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+
+                    TextField("SMTP Port", value: $smtpPort, format: .number)
                 }
 
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .foregroundStyle(.red)
-                            .font(.caption)
-                    }
-                }
-            }
-            .navigationTitle("Add Mail Account")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Connect") {
-                        Task {
-                            busy = true
-                            errorMessage = nil
-                            defer { busy = false }
-                            let payload = CennadAPIClient.CreateAccountPayload(
-                                label: label,
-                                emailAddress: emailAddress,
-                                imapHost: imapHost,
-                                imapPort: imapPort,
-                                smtpHost: smtpHost,
-                                smtpPort: smtpPort,
-                                username: username.isEmpty ? emailAddress : username,
-                                password: password
-                            )
-                            do {
-                                try await engine.addMailAccount(payload)
-                                dismiss()
-                            } catch {
-                                errorMessage = error.localizedDescription
-                            }
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                            Text(errorMessage)
+                                .foregroundStyle(.red)
+                                .font(.subheadline)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .disabled(busy || label.isEmpty || emailAddress.isEmpty || imapHost.isEmpty || smtpHost.isEmpty || password.isEmpty)
                 }
             }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Button("Cancel") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                if busy {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Verifying IMAP login…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Button(isEditing ? "Verify & Save" : "Verify & Connect") {
+                    Task { await saveAccount() }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSubmit)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 14)
         }
         #if os(macOS)
-        .frame(minWidth: 460, minHeight: 420)
+        .frame(width: 520, height: 500)
         #endif
+        .onAppear(perform: populateExisting)
+    }
+
+    private var canSubmit: Bool {
+        if busy { return false }
+        let hasBasics = !label.trimmingCharacters(in: .whitespaces).isEmpty
+            && !imapEmail.trimmingCharacters(in: .whitespaces).isEmpty
+            && !imapHost.trimmingCharacters(in: .whitespaces).isEmpty
+            && !smtpHost.trimmingCharacters(in: .whitespaces).isEmpty
+        if isEditing {
+            return hasBasics
+        } else {
+            return hasBasics && !imapPassword.isEmpty
+        }
+    }
+
+    private func populateExisting() {
+        guard let acc = existingAccount else { return }
+        label = acc.label
+        imapEmail = acc.emailAddress
+        imapHost = acc.imapHost
+        imapPort = acc.imapPort
+        smtpHost = acc.smtpHost
+        smtpPort = acc.smtpPort
+        errorMessage = acc.lastError
+    }
+
+    private func saveAccount() async {
+        busy = true
+        errorMessage = nil
+        defer { busy = false }
+
+        let cleanEmail = imapEmail.trimmingCharacters(in: .whitespaces)
+        let payload = CennadAPIClient.CreateAccountPayload(
+            label: label.trimmingCharacters(in: .whitespaces),
+            emailAddress: cleanEmail,
+            imapHost: imapHost.trimmingCharacters(in: .whitespaces),
+            imapPort: imapPort,
+            smtpHost: smtpHost.trimmingCharacters(in: .whitespaces),
+            smtpPort: smtpPort,
+            username: cleanEmail,
+            password: imapPassword
+        )
+
+        do {
+            if let existing = existingAccount {
+                try await engine.updateMailAccount(accountId: existing.id, payload: payload)
+            } else {
+                try await engine.addMailAccount(payload)
+            }
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func autofillFromLabel(_ rawLabel: String) {
+        guard imapHost.isEmpty && smtpHost.isEmpty else { return }
+        if rawLabel.lowercased().contains("migadu") {
+            imapHost = "imap.migadu.com"; imapPort = 993
+            smtpHost = "smtp.migadu.com"; smtpPort = 465
+        }
     }
 
     private func autofillProviderHosts(for email: String) {
@@ -164,6 +307,10 @@ struct AddMailAccountSheet: View {
               let domain = email.split(separator: "@").last?.lowercased() else { return }
 
         switch domain {
+        case "migadu.com":
+            imapHost = "imap.migadu.com"; imapPort = 993
+            smtpHost = "smtp.migadu.com"; smtpPort = 465
+            if label.isEmpty { label = "Migadu" }
         case "fastmail.com", "fastmail.fm":
             imapHost = "imap.fastmail.com"; imapPort = 993
             smtpHost = "smtp.fastmail.com"; smtpPort = 465

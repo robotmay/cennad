@@ -338,6 +338,8 @@ struct CennadCoreTests {
         #expect(flag.fired == true)
         #expect(engine.isAuthenticated == true)
         #expect(engine.messages.map(\.id) == ["m-1"])
+        #expect(engine.totalNonJunkCount == 1)
+        #expect(engine.categoryCounts["quarantine"] == 1)
         #expect(serverState.hydratedRequestedIds == [["m-1"]]) // m-junk was NEVER auto-hydrated!
         #expect(engine.messages.first?.isHydrated == true)
 
@@ -390,11 +392,34 @@ struct CennadCoreTests {
         )
 
         let runId = UUID().uuidString.prefix(8).lowercased()
-        try await aliceEngine.login(
-            email: "swift-alice-\(runId)@cennad.wales",
-            password: "swift-alice-password-123",
-            registerNew: true
+        let aliceEmail = "swift-alice-\(runId)@cennad.wales"
+
+        // Flow 1: Register -> Logout -> Sign In -> Cold Session Restore via @Observable tracking
+        final class AuthObserved: @unchecked Sendable { var count = 0 }
+        let obs = AuthObserved()
+        _ = withObservationTracking { aliceEngine.isAuthenticated } onChange: { obs.count += 1 }
+
+        try await aliceEngine.login(email: aliceEmail, password: "swift-alice-password-123", registerNew: true)
+        #expect(obs.count == 1)
+        #expect(aliceEngine.isAuthenticated == true)
+
+        try aliceEngine.logout()
+        #expect(aliceEngine.isAuthenticated == false)
+
+        try await aliceEngine.login(email: aliceEmail, password: "swift-alice-password-123", registerNew: false)
+        #expect(aliceEngine.isAuthenticated == true)
+
+        // Simulate app relaunch reading saved token from CredentialStore
+        let relaunchedEngine = SyncEngine(
+            store: aliceStore,
+            credentials: aliceCreds,
+            serverURLString: liveURL,
+            urlSession: .shared
         )
+        await relaunchedEngine.restoreSessionIfAvailable()
+        #expect(relaunchedEngine.isAuthenticated == true)
+        #expect(relaunchedEngine.currentUser?.email == aliceEmail)
+
         try await bobEngine.login(
             email: "swift-bob-\(runId)@cennad.wales",
             password: "swift-bob-password-123",
@@ -404,7 +429,7 @@ struct CennadCoreTests {
         // Verify seeded categories arrived from real Elixir Postgres
         #expect(aliceEngine.categories.map(\.slug) == ["personal", "transactional", "newsletters", "quarantine"])
 
-        // Create custom category, Playbook edit, and blocking rule over real HTTP
+        // Flow 2: Custom category + Playbook edits
         try await aliceEngine.createCustomCategory(
             CennadAPIClient.CreateCategoryPayload(
                 name: "Welsh Projects",
@@ -419,6 +444,27 @@ struct CennadCoreTests {
         try await aliceEngine.savePlaybook(markdown: "- Quarantine unsolicited dev agencies")
         #expect(aliceEngine.playbook?.version == 1)
 
+        // Flow 3: Adding IMAP account with WRONG password fails synchronously with clear human error!
+        do {
+            try await aliceEngine.addMailAccount(
+                CennadAPIClient.CreateAccountPayload(
+                    label: "Bad Migadu",
+                    emailAddress: "alice@live.test",
+                    imapHost: "127.0.0.1",
+                    imapPort: imapPort,
+                    smtpHost: "127.0.0.1",
+                    smtpPort: 2525,
+                    username: "alice@live.test",
+                    password: "totally-wrong-password"
+                )
+            )
+            Issue.record("Expected wrong IMAP password to fail verification")
+        } catch {
+            #expect(error.localizedDescription.contains("IMAP authentication failed"))
+        }
+        #expect(aliceEngine.accounts.isEmpty)
+
+        // Flow 4: Adding IMAP account with VALID password verifies SASL PLAIN & ingests mail!
         try await aliceEngine.addMailAccount(
             CennadAPIClient.CreateAccountPayload(
                 label: "Live FakeIMAP",
@@ -433,22 +479,45 @@ struct CennadCoreTests {
         )
         #expect(aliceEngine.accounts.count == 1)
 
-        // Wait briefly for Elixir's ImapIdleWorker + Ingest to process the seeded FakeImapServer messages
-        try await Task.sleep(for: .milliseconds(500))
+        try await Task.sleep(for: .milliseconds(600))
         try await aliceEngine.performFullSync()
 
-        // Alice has the legitimate message hydrated locally, while the Instantly spam message was quarantined!
-        #expect(aliceEngine.messages.count == 1)
-        let syncedMsg = try #require(aliceEngine.messages.first)
-        #expect(syncedMsg.subject == "Croeso o Gymru")
+        // Default view (`All Non-Junk`) shows BOTH personal AND transactional emails immediately, hiding quarantine!
+        #expect(aliceEngine.messages.count == 2)
+        #expect(aliceEngine.totalNonJunkCount == 2)
+        #expect(aliceEngine.categoryCounts["quarantine"] == 1)
+
+        let syncedMsg = try #require(aliceEngine.messages.first(where: { $0.subject == "Croeso o Gymru" }))
         #expect(syncedMsg.isHydrated == true)
         #expect((syncedMsg.textPlain ?? "").contains("Live end-to-end Swift-Elixir body!"))
 
+        // Flow 5: Read, Flag, Search, Mark Junk & Rescue, Blocking Rules
+        await aliceEngine.setRead(syncedMsg.id, read: true)
+        await aliceEngine.toggleFlagged(syncedMsg.id)
+        let afterFlag = try #require(try aliceStore.getMessage(id: syncedMsg.id))
+        #expect(afterFlag.isUnread == false)
+        #expect(afterFlag.isFlagged == true)
+
+        aliceEngine.searchQuery = "Gymru"
+        aliceEngine.reloadFromLocalStore()
+        #expect(aliceEngine.messages.map(\.id) == [syncedMsg.id])
+        aliceEngine.searchQuery = ""
+        aliceEngine.reloadFromLocalStore()
+
+        await aliceEngine.markVerdict(messageId: syncedMsg.id, verdict: "junk", categorySlug: "quarantine")
+        #expect(aliceEngine.totalNonJunkCount == 1)
+        await aliceEngine.markVerdict(messageId: syncedMsg.id, verdict: "keep", categorySlug: "personal")
+        #expect(aliceEngine.totalNonJunkCount == 2)
+
         await aliceEngine.refreshPrivacyDashboard()
         #expect(aliceEngine.privacyStats.totalBlocked >= 1)
+        try await aliceEngine.addBlockingRule(ruleType: "tracker_vendor", pattern: "Instantly")
+        #expect(aliceEngine.blockingRules.count == 1)
+        let ruleId = aliceEngine.blockingRules[0].id
+        try await aliceEngine.removeBlockingRule(id: ruleId)
+        #expect(aliceEngine.blockingRules.isEmpty)
 
-        // Cross-tenant safety over live HTTP: Bob sees zero of Alice's messages, categories, or stats,
-        // and cannot hydrate Alice's message ID!
+        // Flow 6: Cross-tenant safety over live HTTP
         try await bobEngine.performFullSync()
         #expect(bobEngine.messages.isEmpty)
         #expect(!bobEngine.categories.contains(where: { $0.slug == "welsh-projects" }))
@@ -457,5 +526,26 @@ struct CennadCoreTests {
         let bobToken = try #require(bobCreds.loadToken(forServer: liveURL))
         let stolenAttempt = try await bobClient.hydrateMessages(token: bobToken, messageIds: [syncedMsg.id])
         #expect(stolenAttempt.isEmpty)
+
+        // Flow 7: Update IMAP account & Remove IMAP account
+        let accId = aliceEngine.accounts[0].id
+        try await aliceEngine.updateMailAccount(
+            accountId: accId,
+            payload: CennadAPIClient.CreateAccountPayload(
+                label: "Renamed Migadu",
+                emailAddress: "alice@live.test",
+                imapHost: "127.0.0.1",
+                imapPort: imapPort,
+                smtpHost: "127.0.0.1",
+                smtpPort: 2525,
+                username: "alice@live.test",
+                password: "live-imap-password"
+            )
+        )
+        #expect(aliceEngine.accounts.first?.label == "Renamed Migadu")
+
+        try await aliceEngine.removeMailAccount(accountId: accId)
+        #expect(aliceEngine.accounts.isEmpty)
+        #expect(aliceEngine.messages.isEmpty)
     }
 }

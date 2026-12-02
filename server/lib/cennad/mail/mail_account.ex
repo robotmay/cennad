@@ -16,7 +16,7 @@ defmodule Cennad.Mail.MailAccount do
     field :imap_port, :integer, default: 993
     field :smtp_host, :string
     field :smtp_port, :integer, default: 465
-    field :encrypted_credentials, Cennad.Vault.Map
+    field :encrypted_credentials, Cennad.Vault.Map, redact: true
     field :status, :string, default: "active"
     field :last_error, :string
     field :inbox_uid_validity, :integer

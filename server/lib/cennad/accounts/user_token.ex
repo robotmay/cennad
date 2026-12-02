@@ -10,7 +10,7 @@ defmodule Cennad.Accounts.UserToken do
     field :token_hash, :binary
     field :context, :string
     field :device_name, :string
-    field :encrypted_apns_token, Cennad.Vault.Binary
+    field :encrypted_apns_token, Cennad.Vault.Binary, redact: true
     field :last_used_at, :utc_datetime_usec
 
     belongs_to :user, Cennad.Accounts.User
