@@ -10,7 +10,7 @@ Privacy-first, AI-triaged email system (`cennad.wales`) built with an Elixir/OTP
 ## Server Commands (`cd server`)
 
 - `mix setup` — install dependencies, create and migrate database, seed defaults
-- `mix phx.server` — start Phoenix server on `http://localhost:4000`
+- `mix phx.server` — start Phoenix server on `http://localhost:4050` (LiveDashboard at `http://localhost:4050/dashboard`)
 - `mix precommit` — compile with `--warnings-as-errors`, check unused deps, format, and run ExUnit
 - `mix test.fullstack` — boot live Bandit + PostgreSQL + `FakeImapServer` and execute the Swift 6 `CennadCoreTests` full-stack wire & cross-tenant safety suite
 

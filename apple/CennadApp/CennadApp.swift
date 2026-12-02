@@ -8,7 +8,7 @@ struct CennadApp: App {
     init() {
         let storeURL = Self.sharedDatabaseURL()
         let mailStore = (try? MailStore(path: storeURL.path)) ?? (try! MailStore())
-        let serverURL = ProcessInfo.processInfo.environment["CENNAD_SERVER_URL"] ?? "http://localhost:4000"
+        let serverURL = ProcessInfo.processInfo.environment["CENNAD_SERVER_URL"] ?? "http://localhost:4050"
         _engine = State(initialValue: SyncEngine(store: mailStore, serverURLString: serverURL))
     }
 

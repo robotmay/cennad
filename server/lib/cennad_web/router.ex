@@ -46,4 +46,27 @@ defmodule CennadWeb.Router do
     put "/triage/playbook", ApiController, :update_playbook
     post "/triage/playbook/distill", ApiController, :distill_playbook
   end
+
+  if Application.compile_env(:cennad, :dev_routes) do
+    import Phoenix.LiveDashboard.Router
+
+    pipeline :browser do
+      plug :accepts, ["html"]
+      plug :fetch_session
+      plug :protect_from_forgery
+      plug :put_secure_browser_headers
+    end
+
+    scope "/" do
+      pipe_through :browser
+
+      get "/", CennadWeb.DevRedirectController, :index
+
+      live_dashboard "/dashboard",
+        metrics: CennadWeb.Telemetry,
+        additional_pages: [
+          cennad_runtime: CennadWeb.RuntimeDashboardPage
+        ]
+    end
+  end
 end
