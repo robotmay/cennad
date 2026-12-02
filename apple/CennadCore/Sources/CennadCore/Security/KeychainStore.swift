@@ -17,13 +17,15 @@ public final class KeychainCredentialStore: CredentialStore, Sendable {
     public func saveToken(_ token: String, forServer serverURL: String) throws {
         deleteToken(forServer: serverURL)
         let data = Data(token.utf8)
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: serverURL,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            kSecValueData as String: data
         ]
+        #if os(iOS)
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        #endif
         let status = SecItemAdd(query as CFDictionary, nil)
         guard status == errSecSuccess else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))

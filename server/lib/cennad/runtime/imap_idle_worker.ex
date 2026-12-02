@@ -12,6 +12,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
   alias Cennad.Runtime
 
   @default_idle_refresh_ms :timer.minutes(24)
+  @initial_backfill_limit 25
   @initial_backoff_ms 1_000
   @max_backoff_ms 60_000
 
@@ -191,12 +192,19 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
     case Client.uid_search(client, "UID #{min_uid}:*") do
       {:ok, client, uids} ->
-        new_uids = uids |> Enum.filter(&(&1 > state.last_uid)) |> Enum.sort()
+        sorted_new = uids |> Enum.filter(&(&1 > state.last_uid)) |> Enum.sort()
+
+        new_uids =
+          if state.last_uid == 0 and length(sorted_new) > @initial_backfill_limit do
+            Enum.take(sorted_new, -@initial_backfill_limit)
+          else
+            sorted_new
+          end
 
         state =
-          if new_uids != [] do
-            max_uid = List.last(new_uids)
-            emit_new_uids(state, new_uids)
+          if sorted_new != [] do
+            max_uid = List.last(sorted_new)
+            if new_uids != [], do: emit_new_uids(state, new_uids)
             %{state | last_uid: max_uid}
           else
             state

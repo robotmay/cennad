@@ -6,7 +6,7 @@ struct AccountSetupView: View {
 
     @State private var email: String = ""
     @State private var password: String = ""
-    @State private var registerNew: Bool = false
+    @State private var registerNew: Bool = true
     @State private var busy: Bool = false
     @State private var errorText: String?
 

@@ -33,34 +33,42 @@ defmodule Cennad.Ingest do
     enqueue_retry? = Keyword.get(opts, :enqueue_retry_on_ai_error, true)
     ai_overrides = Keyword.get(opts, :ai_config)
 
-    with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, account_id),
-         {:ok, fetched_list} <- Runtime.hydrate_messages(user_id, account_id, mailbox, uids) do
+    with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, account_id) do
       effective_ai_cfg = ai_overrides || account.ai_config || %{}
       eff_uid_val = uid_validity || account.inbox_uid_validity || 1
 
       persisted =
-        Enum.flat_map(fetched_list, fn fetched ->
-          raw = get_in(fetched, [:bodies, "BODY[]"]) || ""
+        uids
+        |> Enum.chunk_every(10)
+        |> Enum.flat_map(fn uid_batch ->
+          case Runtime.hydrate_messages(user_id, account_id, mailbox, uid_batch) do
+            {:ok, fetched_list} ->
+              Enum.flat_map(fetched_list, fn fetched ->
+                raw = get_in(fetched, [:bodies, "BODY[]"]) || ""
 
-          case ingest_single_raw(
-                 user_id,
-                 account,
-                 mailbox,
-                 eff_uid_val,
-                 fetched,
-                 raw,
-                 effective_ai_cfg,
-                 enqueue_retry?
-               ) do
-            {:ok, msg} -> [msg]
-            _ -> []
+                case ingest_single_raw(
+                       user_id,
+                       account,
+                       mailbox,
+                       eff_uid_val,
+                       fetched,
+                       raw,
+                       effective_ai_cfg,
+                       enqueue_retry?
+                     ) do
+                  {:ok, msg} -> [msg]
+                  _ -> []
+                end
+              end)
+
+            {:error, _} ->
+              []
           end
         end)
 
       {:ok, persisted}
     else
       nil -> {:error, :account_not_found}
-      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -201,6 +209,19 @@ defmodule Cennad.Ingest do
              ai_reasoning_encrypted: verdict.reasoning
            }, verdict.move_to_junk, verdict.notify_policy}
 
+        {:error, :missing_ai_api_key} ->
+          fallback_cat = Mail.get_category_by_slug(user_id, "personal")
+
+          {%{
+             category_id: fallback_cat && fallback_cat.id,
+             priority: "normal",
+             spam_score: nil,
+             triage_status: "pending",
+             ai_model: "unconfigured",
+             ai_reasoning_encrypted:
+               "AI API key not configured yet; provenance & tracker checks applied"
+           }, false, "silent_badge"}
+
         {:error, _reason} ->
           {%{
              category_id: nil,
@@ -248,7 +269,7 @@ defmodule Cennad.Ingest do
         _ = Mail.record_tracker_detections(user_id, msg.id, privacy.detections)
       end
 
-      if msg.triage_status == "pending" and enqueue_retry? do
+      if msg.triage_status == "pending" and msg.ai_model != "unconfigured" and enqueue_retry? do
         _ =
           TriageRetryWorker.enqueue_safe(%{
             user_id: user_id,
