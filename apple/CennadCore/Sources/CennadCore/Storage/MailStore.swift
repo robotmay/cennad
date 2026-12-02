@@ -195,13 +195,17 @@ public final class MailStore: Sendable {
         try dbWriter.vacuum()
     }
 
-    // MARK: - Per-Sender Format Preferences (HTML vs Plain Text)
+    // MARK: - Per-Sender & General Synced Client Preferences
 
     public static func normalizeSenderKey(_ rawAddress: String) -> String {
         rawAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    public func setSenderPrefersPlainText(_ preferPlainText: Bool, forSender rawAddress: String) throws {
+    public func setSenderPrefersPlainText(
+        _ preferPlainText: Bool,
+        forSender rawAddress: String,
+        queueOffline: Bool = false
+    ) throws {
         let key = Self.normalizeSenderKey(rawAddress)
         guard !key.isEmpty else { return }
         try dbWriter.write { db in
@@ -213,6 +217,19 @@ public final class MailStore: Sendable {
                     """,
                 arguments: [key, preferPlainText]
             )
+
+            if queueOffline {
+                let patch: [String: [String: String]] = [
+                    "sender_formats": [key: preferPlainText ? "plain" : "html"]
+                ]
+                let data = try JSONEncoder().encode(patch)
+                let mut = PendingMutation(
+                    kind: "preferences",
+                    messageId: "sender:\(key)",
+                    payloadJSON: String(data: data, encoding: .utf8) ?? "{}"
+                )
+                try mut.insert(db)
+            }
         }
     }
 
@@ -239,6 +256,117 @@ public final class MailStore: Sendable {
             }
             return map
         }
+    }
+
+    public func setGeneralPreference(_ value: String?, forKey rawKey: String, queueOffline: Bool = false) throws {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        try dbWriter.write { db in
+            var map = Self.readGeneralPreferencesMap(db: db)
+            if let value {
+                map[key] = value
+            } else {
+                map.removeValue(forKey: key)
+            }
+            try Self.writeGeneralPreferencesMap(db: db, map: map)
+
+            if queueOffline {
+                let obj: [String: [String: String?]] = ["general": [key: value]]
+                let data = try JSONEncoder().encode(obj)
+                let mut = PendingMutation(
+                    kind: "preferences",
+                    messageId: "general:\(key)",
+                    payloadJSON: String(data: data, encoding: .utf8) ?? "{}"
+                )
+                try mut.insert(db)
+            }
+        }
+    }
+
+    public func allGeneralPreferences() throws -> [String: String] {
+        try dbWriter.read { db in
+            Self.readGeneralPreferencesMap(db: db)
+        }
+    }
+
+    public func localPreferencesVersion() throws -> Int64 {
+        try dbWriter.read { db in
+            guard let raw = try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'preferences_version'"),
+                  let v = Int64(raw) else {
+                return 0
+            }
+            return v
+        }
+    }
+
+    /// Reconciles server-synced preferences into local SQLite while preserving any un-replayed
+    /// offline `"preferences"` mutations.
+    public func applySyncedPreferences(_ remote: SyncedPreferencesDTO) throws {
+        guard remote.version > 0 else { return }
+        try dbWriter.write { db in
+            // Collect any offline pending sender/general overrides so we don't clobber queued edits
+            let pendingRows = try PendingMutation
+                .filter(Column("kind") == "preferences")
+                .order(Column("id").asc)
+                .fetchAll(db)
+
+            var mergedSenders: [String: Bool] = [:]
+            for (rawAddr, mode) in remote.senderFormats {
+                let norm = Self.normalizeSenderKey(rawAddr)
+                guard !norm.isEmpty else { continue }
+                mergedSenders[norm] = (mode.lowercased() == "plain")
+            }
+            var mergedGeneral = remote.general
+
+            for mut in pendingRows {
+                guard let data = mut.payloadJSON.data(using: .utf8),
+                      let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                if let sf = dict["sender_formats"] as? [String: String] {
+                    for (k, v) in sf {
+                        mergedSenders[Self.normalizeSenderKey(k)] = (v.lowercased() == "plain")
+                    }
+                }
+                if let gen = dict["general"] as? [String: Any] {
+                    for (k, v) in gen {
+                        if let str = v as? String {
+                            mergedGeneral[k] = str
+                        } else if v is NSNull {
+                            mergedGeneral.removeValue(forKey: k)
+                        }
+                    }
+                }
+            }
+
+            try db.execute(sql: "DELETE FROM sender_view_preferences")
+            for (addr, pref) in mergedSenders {
+                try db.execute(
+                    sql: "INSERT INTO sender_view_preferences (sender_address, prefer_plain_text) VALUES (?, ?)",
+                    arguments: [addr, pref]
+                )
+            }
+            try Self.writeGeneralPreferencesMap(db: db, map: mergedGeneral)
+            try db.execute(
+                sql: "INSERT INTO kv_meta (key, value) VALUES ('preferences_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                arguments: [String(remote.version)]
+            )
+        }
+    }
+
+    private static func readGeneralPreferencesMap(db: Database) -> [String: String] {
+        guard let raw = (try? String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'general_preferences_json'")),
+              let data = raw.data(using: .utf8),
+              let map = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return map
+    }
+
+    private static func writeGeneralPreferencesMap(db: Database, map: [String: String]) throws {
+        let json = String(data: try JSONEncoder().encode(map), encoding: .utf8) ?? "{}"
+        try db.execute(
+            sql: "INSERT INTO kv_meta (key, value) VALUES ('general_preferences_json', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            arguments: [json]
+        )
     }
 
     // MARK: - Sync Cursor

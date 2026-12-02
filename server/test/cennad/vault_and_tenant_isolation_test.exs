@@ -250,5 +250,64 @@ defmodule Cennad.VaultAndTenantIsolationTest do
       assert top.example.verdict == "junk"
       assert Mail.similar_triage_examples(ctx.bob.id, [0.95, 0.05, 0.0]) == []
     end
+
+    test "encrypts cross-device user_preferences at rest with Vault.Map and isolates tenants via RLS",
+         ctx do
+      assert Accounts.get_preferences(ctx.alice.id) == %{
+               version: 0,
+               sender_formats: %{},
+               general: %{}
+             }
+
+      {:ok, p1} =
+        Accounts.patch_preferences(ctx.alice.id, %{
+          "sender_formats" => %{"Digest@Cymru.Wales" => "plain"},
+          "general" => %{"reader_zoom" => "110"}
+        })
+
+      assert p1 == %{
+               version: 1,
+               sender_formats: %{"digest@cymru.wales" => "plain"},
+               general: %{"reader_zoom" => "110"}
+             }
+
+      {:ok, p2} =
+        Accounts.patch_preferences(ctx.alice.id, %{
+          "sender_formats" => %{"Receipts@Shop.Wales" => "html"}
+        })
+
+      assert p2 == %{
+               version: 2,
+               sender_formats: %{
+                 "digest@cymru.wales" => "plain",
+                 "receipts@shop.wales" => "html"
+               },
+               general: %{"reader_zoom" => "110"}
+             }
+
+      {:ok, bin_alice_id} = Ecto.UUID.dump(ctx.alice.id)
+
+      %{rows: [[raw_encrypted]]} =
+        Repo.query!(
+          "SELECT encrypted_settings FROM user_preferences WHERE user_id = $1",
+          [bin_alice_id]
+        )
+
+      refute String.contains?(raw_encrypted, "digest@cymru.wales")
+      refute String.contains?(raw_encrypted, "reader_zoom")
+
+      assert Accounts.get_preferences(ctx.bob.id) == %{
+               version: 0,
+               sender_formats: %{},
+               general: %{}
+             }
+
+      {:ok, bob_visible_rows} =
+        Repo.with_tenant(ctx.bob.id, fn ->
+          Repo.query!("SELECT id FROM user_preferences", []).rows
+        end)
+
+      assert bob_visible_rows == []
+    end
   end
 end

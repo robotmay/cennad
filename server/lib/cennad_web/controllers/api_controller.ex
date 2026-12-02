@@ -77,12 +77,14 @@ defmodule CennadWeb.ApiController do
     categories = Mail.list_categories(user_id) |> Enum.map(&serialize_category/1)
     accounts = Mail.list_mail_accounts(user_id) |> Enum.map(&serialize_account/1)
     playbook = Mail.latest_playbook(user_id)
+    preferences = Accounts.get_preferences(user_id)
 
     json(conn, %{
       user: %{id: user.id, email: user.email, sync_seq: user.next_sync_seq},
       categories: categories,
       accounts: accounts,
-      playbook: serialize_playbook(playbook)
+      playbook: serialize_playbook(playbook),
+      preferences: preferences
     })
   end
 
@@ -100,7 +102,8 @@ defmodule CennadWeb.ApiController do
       sync_seq: fresh_user.next_sync_seq,
       has_more: length(changes) == limit,
       messages: Enum.map(changes, &Ingest.serialize_message_metadata(&1, categories_map)),
-      categories: Mail.list_categories(user_id) |> Enum.map(&serialize_category/1)
+      categories: Mail.list_categories(user_id) |> Enum.map(&serialize_category/1),
+      preferences: Accounts.get_preferences(user_id)
     })
   end
 
@@ -557,6 +560,25 @@ defmodule CennadWeb.ApiController do
     case Triage.distill_user_playbook(conn.assigns.user_id) do
       {:ok, pb} -> json(conn, %{playbook: serialize_playbook(pb)})
       {:error, reason} -> conn |> put_status(:bad_gateway) |> json(%{error: inspect(reason)})
+    end
+  end
+
+  # --- Cross-Device Encrypted Preferences ---
+
+  def get_preferences(conn, _params) do
+    json(conn, %{preferences: Accounts.get_preferences(conn.assigns.user_id)})
+  end
+
+  def update_preferences(conn, params) do
+    case Accounts.patch_preferences(conn.assigns.user_id, params) do
+      {:ok, preferences} ->
+        json(conn, %{preferences: preferences})
+
+      {:error, %Ecto.Changeset{} = cs} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{errors: format_changeset_errors(cs)})
+
+      {:error, reason} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{error: inspect(reason)})
     end
   end
 

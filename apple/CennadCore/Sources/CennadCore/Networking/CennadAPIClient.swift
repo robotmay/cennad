@@ -28,6 +28,7 @@ public struct BootstrapResponse: Codable, Sendable {
     public let categories: [CategoryRecord]
     public let accounts: [MailAccountRecord]
     public let playbook: TriagePlaybookDTO?
+    public let preferences: SyncedPreferencesDTO?
 }
 
 public struct SyncDeltaResponse: Codable, Sendable {
@@ -35,12 +36,14 @@ public struct SyncDeltaResponse: Codable, Sendable {
     public let hasMore: Bool
     public let messages: [MessageWireDTO]
     public let categories: [CategoryRecord]
+    public let preferences: SyncedPreferencesDTO?
 
     enum CodingKeys: String, CodingKey {
         case syncSeq = "sync_seq"
         case hasMore = "has_more"
         case messages
         case categories
+        case preferences
     }
 }
 
@@ -58,6 +61,11 @@ public struct LivePushFrame: Codable, Sendable {
         case message
         case hydrated
     }
+}
+
+public enum LiveChannelEvent: Sendable {
+    case mailSynced(LivePushFrame)
+    case preferencesUpdated(SyncedPreferencesDTO)
 }
 
 public final class CennadAPIClient: Sendable {
@@ -402,12 +410,50 @@ public final class CennadAPIClient: Sendable {
         return res.playbook
     }
 
+    // MARK: - Cross-Device Encrypted Preferences
+
+    public func fetchPreferences(token: String) async throws -> SyncedPreferencesDTO {
+        struct Wrapper: Decodable { let preferences: SyncedPreferencesDTO }
+        let res: Wrapper = try await requestJSON(method: "GET", path: "/api/v1/preferences", token: token)
+        return res.preferences
+    }
+
+    public func patchPreferences(
+        token: String,
+        senderFormats: [String: String]? = nil,
+        general: [String: String?]? = nil
+    ) async throws -> SyncedPreferencesDTO {
+        struct Body: Encodable {
+            let sender_formats: [String: String]?
+            let general: [String: String?]?
+        }
+        struct Wrapper: Decodable { let preferences: SyncedPreferencesDTO }
+        let res: Wrapper = try await requestJSON(
+            method: "PATCH",
+            path: "/api/v1/preferences",
+            token: token,
+            body: Body(sender_formats: senderFormats, general: general)
+        )
+        return res.preferences
+    }
+
+    public func patchPreferencesRaw(token: String, bodyData: Data) async throws -> SyncedPreferencesDTO {
+        struct Wrapper: Decodable { let preferences: SyncedPreferencesDTO }
+        let (data, _) = try await rawRequest(
+            method: "PATCH",
+            path: "/api/v1/preferences",
+            token: token,
+            bodyData: bodyData
+        )
+        return try JSONDecoder().decode(Wrapper.self, from: data).preferences
+    }
+
     // MARK: - Phoenix Channel V2 WebSocket Stream
 
     public func connectLiveChannel(
         token: String,
         userId: String,
-        onFrame: @escaping @Sendable (LivePushFrame) -> Void
+        onEvent: @escaping @Sendable (LiveChannelEvent) -> Void
     ) -> Task<Void, Never> {
         Task {
             guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return }
@@ -443,25 +489,53 @@ public final class CennadAPIClient: Sendable {
             while !Task.isCancelled {
                 guard let msg = try? await wsTask.receive() else { break }
                 if case .string(let text) = msg,
-                   let frame = Self.decodePhoenixV2MailSynced(text) {
-                    onFrame(frame)
+                   let event = Self.decodePhoenixV2Event(text) {
+                    onEvent(event)
                 }
             }
         }
     }
 
-    /// Parses Phoenix V2 JSON array `[join_ref, ref, topic, event, payload]` for `"mail_synced"`.
-    public static func decodePhoenixV2MailSynced(_ text: String) -> LivePushFrame? {
+    /// Parses Phoenix V2 JSON array `[join_ref, ref, topic, event, payload]` for `"mail_synced"`
+    /// and `"preferences_updated"`.
+    public static func decodePhoenixV2Event(_ text: String) -> LiveChannelEvent? {
         guard let data = text.data(using: .utf8),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
               arr.count >= 5,
               let event = arr[3] as? String,
-              event == "mail_synced",
               let payloadDict = arr[4] as? [String: Any],
               let payloadData = try? JSONSerialization.data(withJSONObject: payloadDict) else {
             return nil
         }
-        return try? JSONDecoder().decode(LivePushFrame.self, from: payloadData)
+
+        switch event {
+        case "mail_synced":
+            guard let frame = try? JSONDecoder().decode(LivePushFrame.self, from: payloadData) else {
+                return nil
+            }
+            return .mailSynced(frame)
+
+        case "preferences_updated":
+            struct Wrapper: Decodable { let preferences: SyncedPreferencesDTO }
+            if let wrapped = try? JSONDecoder().decode(Wrapper.self, from: payloadData) {
+                return .preferencesUpdated(wrapped.preferences)
+            }
+            if let direct = try? JSONDecoder().decode(SyncedPreferencesDTO.self, from: payloadData) {
+                return .preferencesUpdated(direct)
+            }
+            return nil
+
+        default:
+            return nil
+        }
+    }
+
+    /// Parses Phoenix V2 JSON array `[join_ref, ref, topic, event, payload]` for `"mail_synced"`.
+    public static func decodePhoenixV2MailSynced(_ text: String) -> LivePushFrame? {
+        if case .mailSynced(let frame) = decodePhoenixV2Event(text) {
+            return frame
+        }
+        return nil
     }
 
     // MARK: - Transport Primitives

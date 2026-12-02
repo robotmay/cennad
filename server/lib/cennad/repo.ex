@@ -21,7 +21,8 @@ defmodule Cennad.Repo do
                    "blocking_rules",
                    "trusted_contacts",
                    "triage_examples",
-                   "triage_playbooks"
+                   "triage_playbooks",
+                   "user_preferences"
                  ])
 
   @tenant_process_key {__MODULE__, :current_tenant_user_id}

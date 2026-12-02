@@ -5,9 +5,9 @@ defmodule Cennad.Accounts do
   """
   import Ecto.Query
 
-  alias Cennad.Accounts.{User, UserToken}
+  alias Cennad.Accounts.{User, UserPreference, UserToken}
   alias Cennad.Mail.Category
-  alias Cennad.Repo
+  alias Cennad.{Repo, Runtime}
 
   @api_context "api"
 
@@ -105,6 +105,157 @@ defmodule Cennad.Accounts do
 
     seq
   end
+
+  # --- Encrypted Cross-Device User Preferences ---
+
+  @max_sender_format_entries 5_000
+  @max_general_entries 250
+
+  @spec get_preferences(Ecto.UUID.t()) :: map()
+  def get_preferences(user_id) when is_binary(user_id) do
+    case Repo.one(from(p in UserPreference), user_id: user_id) do
+      %UserPreference{} = pref -> serialize_preference(pref)
+      nil -> %{version: 0, sender_formats: %{}, general: %{}}
+    end
+  end
+
+  @doc """
+  Atomically deep-merges a partial preferences update (`sender_formats` and/or `general`)
+  into the user's AES-256-GCM encrypted preferences document, bumps `version` + `sync_seq`,
+  and broadcasts `"preferences_updated"` over the user's live channel.
+  """
+  @spec patch_preferences(Ecto.UUID.t(), map()) :: {:ok, map()} | {:error, term()}
+  def patch_preferences(user_id, patch) when is_binary(user_id) and is_map(patch) do
+    result =
+      Repo.with_tenant(user_id, fn ->
+        existing =
+          from(p in UserPreference, lock: "FOR UPDATE")
+          |> Repo.one(user_id: user_id)
+
+        prev_settings =
+          (existing && existing.encrypted_settings) ||
+            %{"sender_formats" => %{}, "general" => %{}}
+
+        merged_sender_formats =
+          prev_settings
+          |> Map.get("sender_formats", %{})
+          |> merge_sender_formats(
+            Map.get(patch, "sender_formats") || Map.get(patch, :sender_formats)
+          )
+
+        merged_general =
+          prev_settings
+          |> Map.get("general", %{})
+          |> merge_general_settings(Map.get(patch, "general") || Map.get(patch, :general))
+
+        next_version = if existing, do: existing.version + 1, else: 1
+        _seq = next_sync_seq!(user_id)
+
+        attrs = %{
+          user_id: user_id,
+          version: next_version,
+          encrypted_settings: %{
+            "sender_formats" => merged_sender_formats,
+            "general" => merged_general
+          }
+        }
+
+        target = existing || %UserPreference{}
+
+        case target
+             |> UserPreference.changeset(attrs)
+             |> Repo.insert_or_update(user_id: user_id) do
+          {:ok, saved} -> serialize_preference(saved)
+          {:error, cs} -> Repo.rollback(cs)
+        end
+      end)
+
+    case result do
+      {:ok, serialized} ->
+        Phoenix.PubSub.broadcast(
+          Cennad.PubSub,
+          Runtime.user_topic(user_id),
+          {:preferences_updated, %{user_id: user_id, preferences: serialized}}
+        )
+
+        {:ok, serialized}
+
+      other ->
+        other
+    end
+  end
+
+  defp serialize_preference(%UserPreference{version: version, encrypted_settings: raw}) do
+    map = raw || %{}
+
+    %{
+      version: version,
+      sender_formats: Map.get(map, "sender_formats", %{}),
+      general: Map.get(map, "general", %{})
+    }
+  end
+
+  defp merge_sender_formats(current, incoming) when is_map(incoming) do
+    Enum.reduce(incoming, current || %{}, fn {raw_sender, raw_mode}, acc ->
+      key = raw_sender |> to_string() |> String.trim() |> String.downcase()
+
+      cond do
+        key == "" or byte_size(key) > 320 ->
+          acc
+
+        raw_mode in ["plain", true] ->
+          if map_size(acc) < @max_sender_format_entries or Map.has_key?(acc, key) do
+            Map.put(acc, key, "plain")
+          else
+            acc
+          end
+
+        raw_mode in ["html", false] ->
+          if map_size(acc) < @max_sender_format_entries or Map.has_key?(acc, key) do
+            Map.put(acc, key, "html")
+          else
+            acc
+          end
+
+        raw_mode in [nil, "", "default"] ->
+          Map.delete(acc, key)
+
+        true ->
+          acc
+      end
+    end)
+  end
+
+  defp merge_sender_formats(current, _), do: current || %{}
+
+  defp merge_general_settings(current, incoming) when is_map(incoming) do
+    Enum.reduce(incoming, current || %{}, fn {raw_key, raw_val}, acc ->
+      key = raw_key |> to_string() |> String.trim()
+
+      cond do
+        key == "" or byte_size(key) > 128 ->
+          acc
+
+        is_nil(raw_val) ->
+          Map.delete(acc, key)
+
+        is_binary(raw_val) or is_boolean(raw_val) or is_number(raw_val) ->
+          str_val = to_string(raw_val)
+
+          if byte_size(str_val) <= 2_048 and
+               (map_size(acc) < @max_general_entries or Map.has_key?(acc, key)) do
+            Map.put(acc, key, str_val)
+          else
+            acc
+          end
+
+        true ->
+          acc
+      end
+    end)
+  end
+
+  defp merge_general_settings(current, _), do: current || %{}
 
   defp seed_default_categories!(user_id) do
     for attrs <- Category.default_definitions() do

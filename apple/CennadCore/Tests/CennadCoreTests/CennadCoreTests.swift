@@ -245,6 +245,15 @@ struct CennadCoreTests {
         #expect(decoded?.hydrated?.textPlain == "Live body")
         #expect(decoded?.hydrated?.blockedBeaconCount == 1)
 
+        let prefFrame = #"["1","8","user:u1","preferences_updated",{"user_id":"u1","preferences":{"version":3,"sender_formats":{"digest@wales.org":"plain"},"general":{"density":"compact"}}}]"#
+        if case .preferencesUpdated(let livePrefs) = CennadAPIClient.decodePhoenixV2Event(prefFrame) {
+            #expect(livePrefs.version == 3)
+            #expect(livePrefs.senderFormats["digest@wales.org"] == "plain")
+            #expect(livePrefs.general["density"] == "compact")
+        } else {
+            Issue.record("Expected preferences_updated Phoenix V2 frame to decode")
+        }
+
         // ComposeDraft reply builder & recipient token parser
         let parsedTokens = ComposeDraft.parseRecipientTokens(" alice@wales.org, bob@cymru.wales ;  \n carol@example.com ")
         #expect(parsedTokens == ["alice@wales.org", "bob@cymru.wales", "carol@example.com"])
@@ -623,5 +632,28 @@ struct CennadCoreTests {
         try await aliceEngine.removeMailAccount(accountId: accId)
         #expect(aliceEngine.accounts.isEmpty)
         #expect(aliceEngine.messages.isEmpty)
+
+        // Flow 8: Encrypted Cross-Device Preferences Sync (Mac client -> Elixir Vault -> iOS client)
+        aliceEngine.setPrefersPlainText(true, forSender: "Digest@Cymru.Wales")
+        aliceEngine.setGeneralPreference("comfortable", forKey: "reader_density")
+        try await Task.sleep(for: .milliseconds(200))
+
+        let aliceiOSStore = try MailStore()
+        let aliceiOSCreds = InMemoryCredentialStore()
+        let aliceiOSEngine = SyncEngine(
+            store: aliceiOSStore,
+            credentials: aliceiOSCreds,
+            serverURLString: liveURL,
+            urlSession: .shared
+        )
+        try await aliceiOSEngine.login(
+            email: aliceEmail,
+            password: "swift-alice-password-123",
+            registerNew: false,
+            deviceName: "Alice iPhone"
+        )
+        #expect(aliceiOSEngine.prefersPlainText(forSender: "digest@cymru.wales") == true)
+        #expect(aliceiOSEngine.generalPreference(forKey: "reader_density") == "comfortable")
+        #expect(bobEngine.prefersPlainText(forSender: "digest@cymru.wales") == false)
     }
 }

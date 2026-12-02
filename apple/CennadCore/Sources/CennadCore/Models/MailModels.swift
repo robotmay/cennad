@@ -761,6 +761,28 @@ public struct TriagePlaybookDTO: Codable, Sendable, Equatable {
     }
 }
 
+public struct SyncedPreferencesDTO: Codable, Sendable, Equatable {
+    public var version: Int64
+    public var senderFormats: [String: String]
+    public var general: [String: String]
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case senderFormats = "sender_formats"
+        case general
+    }
+
+    public init(
+        version: Int64 = 0,
+        senderFormats: [String: String] = [:],
+        general: [String: String] = [:]
+    ) {
+        self.version = version
+        self.senderFormats = senderFormats
+        self.general = general
+    }
+}
+
 // MARK: - Compose Window Draft Model
 
 public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
@@ -820,7 +842,7 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
 
         let senderLabel = message.fromName ?? message.fromAddress
         let dateStr = message.envelope?.dateRaw ?? "earlier"
-        let quoted = (message.textPlain ?? message.preview)
+        let quoted = message.readablePlainTextBody
             .components(separatedBy: .newlines)
             .map { "> \($0)" }
             .joined(separator: "\n")

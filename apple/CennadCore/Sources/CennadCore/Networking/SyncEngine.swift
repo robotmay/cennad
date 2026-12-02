@@ -31,6 +31,8 @@ public final class SyncEngine {
     public var loadingAttachmentKeys: Set<String> = []
     /// Per-sender persisted HTML vs Plain Text reader preference (`[normalizedEmail: preferPlainText]`).
     public var senderPlainTextPreferences: [String: Bool] = [:]
+    /// General cross-device client preferences (`[key: value]`).
+    public var generalPreferences: [String: String] = [:]
 
     public let store: MailStore
     public let credentials: any CredentialStore
@@ -87,6 +89,9 @@ public final class SyncEngine {
             playbook = boot.playbook
             try store.saveAccounts(boot.accounts)
             try store.saveCategories(boot.categories)
+            if let prefs = boot.preferences {
+                await reconcilePreferencesOnSync(prefs, client: client, token: token)
+            }
             reloadFromLocalStore()
             isRestoringSession = false
 
@@ -152,6 +157,7 @@ public final class SyncEngine {
         loadedAttachments = [:]
         loadingAttachmentKeys = []
         senderPlainTextPreferences = [:]
+        generalPreferences = [:]
         playbook = nil
         blockingRules = []
         privacyStats = PrivacyStatsResponse()
@@ -175,6 +181,9 @@ public final class SyncEngine {
         playbook = boot.playbook
         try store.saveAccounts(boot.accounts)
         try store.saveCategories(boot.categories)
+        if let prefs = boot.preferences {
+            await reconcilePreferencesOnSync(prefs, client: client, token: token)
+        }
         reloadFromLocalStore()
 
         // 3. Page delta sync from last local cursor
@@ -183,6 +192,9 @@ public final class SyncEngine {
         while hasMore {
             let delta = try await client.syncDelta(token: token, sinceSeq: cursor)
             try store.saveCategories(delta.categories)
+            if let prefs = delta.preferences, prefs.version > 0 {
+                try store.applySyncedPreferences(prefs)
+            }
             try store.upsertMessagesFromWire(delta.messages, newSyncSeq: delta.syncSeq)
             cursor = delta.syncSeq
             hasMore = delta.hasMore && !delta.messages.isEmpty
@@ -341,7 +353,80 @@ public final class SyncEngine {
         let key = MailStore.normalizeSenderKey(rawAddress)
         guard !key.isEmpty else { return }
         senderPlainTextPreferences[key] = preferPlainText
-        try? store.setSenderPrefersPlainText(preferPlainText, forSender: key)
+
+        guard let token = currentToken, let client = try? makeClient() else {
+            try? store.setSenderPrefersPlainText(preferPlainText, forSender: key, queueOffline: true)
+            return
+        }
+
+        try? store.setSenderPrefersPlainText(preferPlainText, forSender: key, queueOffline: false)
+        Task {
+            do {
+                let synced = try await client.patchPreferences(
+                    token: token,
+                    senderFormats: [key: preferPlainText ? "plain" : "html"]
+                )
+                try? self.store.applySyncedPreferences(synced)
+                self.reloadFromLocalStore()
+            } catch {
+                try? self.store.setSenderPrefersPlainText(preferPlainText, forSender: key, queueOffline: true)
+            }
+        }
+    }
+
+    public func generalPreference(forKey key: String) -> String? {
+        generalPreferences[key.trimmingCharacters(in: .whitespacesAndNewlines)]
+    }
+
+    public func setGeneralPreference(_ value: String?, forKey rawKey: String) {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        if let value {
+            generalPreferences[key] = value
+        } else {
+            generalPreferences.removeValue(forKey: key)
+        }
+
+        guard let token = currentToken, let client = try? makeClient() else {
+            try? store.setGeneralPreference(value, forKey: key, queueOffline: true)
+            return
+        }
+
+        try? store.setGeneralPreference(value, forKey: key, queueOffline: false)
+        Task {
+            do {
+                let synced = try await client.patchPreferences(token: token, general: [key: value])
+                try? self.store.applySyncedPreferences(synced)
+                self.reloadFromLocalStore()
+            } catch {
+                try? self.store.setGeneralPreference(value, forKey: key, queueOffline: true)
+            }
+        }
+    }
+
+    private func reconcilePreferencesOnSync(
+        _ remote: SyncedPreferencesDTO,
+        client: CennadAPIClient,
+        token: String
+    ) async {
+        if remote.version == 0 {
+            // Seed server if local store already has pre-existing preferences from this device
+            let localSenders = (try? store.allSenderViewPreferences()) ?? [:]
+            let localGeneral = (try? store.allGeneralPreferences()) ?? [:]
+            if !localSenders.isEmpty || !localGeneral.isEmpty {
+                let senderPayload = localSenders.mapValues { $0 ? "plain" : "html" }
+                let generalPayload: [String: String?] = localGeneral.mapValues { Optional($0) }
+                if let uploaded = try? await client.patchPreferences(
+                    token: token,
+                    senderFormats: senderPayload.isEmpty ? nil : senderPayload,
+                    general: generalPayload.isEmpty ? nil : generalPayload
+                ) {
+                    try? store.applySyncedPreferences(uploaded)
+                }
+            }
+        } else {
+            try? store.applySyncedPreferences(remote)
+        }
     }
 
     // MARK: - Accounts, Custom Categories, Privacy & Playbook
@@ -455,14 +540,23 @@ public final class SyncEngine {
               let client = try? makeClient() else { return }
 
         let storeRef = self.store
-        wsTask = client.connectLiveChannel(token: token, userId: userId) { [weak self] frame in
-            try? storeRef.upsertLiveMessage(frame.message, hydrated: frame.hydrated)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if frame.hydrated == nil && frame.message.categorySlug != "quarantine" {
-                    await self.ensureMessageHydrated(frame.message.id)
-                } else {
-                    self.reloadFromLocalStore()
+        wsTask = client.connectLiveChannel(token: token, userId: userId) { [weak self] event in
+            switch event {
+            case .mailSynced(let frame):
+                try? storeRef.upsertLiveMessage(frame.message, hydrated: frame.hydrated)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if frame.hydrated == nil && frame.message.categorySlug != "quarantine" {
+                        await self.ensureMessageHydrated(frame.message.id)
+                    } else {
+                        self.reloadFromLocalStore()
+                    }
+                }
+
+            case .preferencesUpdated(let prefs):
+                try? storeRef.applySyncedPreferences(prefs)
+                Task { @MainActor [weak self] in
+                    self?.reloadFromLocalStore()
                 }
             }
         }
@@ -472,6 +566,7 @@ public final class SyncEngine {
         accounts = (try? store.listAccounts()) ?? []
         categories = (try? store.listCategories()) ?? []
         senderPlainTextPreferences = (try? store.allSenderViewPreferences()) ?? [:]
+        generalPreferences = (try? store.allGeneralPreferences()) ?? [:]
         if let counts = try? store.sidebarCounts() {
             categoryCounts = counts.byCategory
             totalNonJunkCount = counts.nonJunk
@@ -506,6 +601,11 @@ public final class SyncEngine {
                         let updated = try await client.submitFeedback(token: token, messageId: item.messageId, verdict: verdict, categorySlug: slug)
                         try store.upsertMessagesFromWire([updated], newSyncSeq: updated.syncSeq)
                     }
+                case "preferences":
+                    let synced = try await client.patchPreferencesRaw(token: token, bodyData: data)
+                    try store.removePendingMutation(id: id)
+                    try store.applySyncedPreferences(synced)
+                    continue
                 default:
                     break
                 }

@@ -49,6 +49,10 @@ defmodule CennadWeb.Router do
     get "/triage/playbook", ApiController, :get_playbook
     put "/triage/playbook", ApiController, :update_playbook
     post "/triage/playbook/distill", ApiController, :distill_playbook
+
+    get "/preferences", ApiController, :get_preferences
+    patch "/preferences", ApiController, :update_preferences
+    put "/preferences", ApiController, :update_preferences
   end
 
   if Application.compile_env(:cennad, :dev_routes) do
