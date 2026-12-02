@@ -113,6 +113,36 @@ defmodule Cennad.MIME do
   end
 
   @doc """
+  Decodes an on-demand IMAP `BODY.PEEK[part]` payload using its companion
+  `BODY.PEEK[part.MIME]` (or single-part top-level `BODY.PEEK[HEADER]`) headers.
+  """
+  @spec decode_fetched_part(binary(), binary() | nil, binary() | nil) :: binary()
+  def decode_fetched_part(raw_part, mime_headers_raw \\ nil, top_headers_raw \\ nil)
+      when is_binary(raw_part) do
+    effective_hdr_raw =
+      cond do
+        is_binary(mime_headers_raw) and String.trim(mime_headers_raw) != "" ->
+          mime_headers_raw
+
+        is_binary(top_headers_raw) and String.trim(top_headers_raw) != "" ->
+          top_headers_raw
+
+        true ->
+          nil
+      end
+
+    case effective_hdr_raw do
+      hdr when is_binary(hdr) ->
+        hmap = hdr |> parse_header_block() |> build_header_map()
+        enc = first_header(hmap, "content-transfer-encoding") || "7bit"
+        decode_transfer_encoding(raw_part, enc)
+
+      nil ->
+        raw_part
+    end
+  end
+
+  @doc """
   Decodes RFC 2047 encoded words (`=?charset?B/Q?...?=`) inside header values.
   """
   @spec decode_header_value(String.t()) :: String.t()
@@ -418,6 +448,11 @@ defmodule Cennad.MIME do
         (not is_nil(filename) and media_type not in ["text/plain", "text/html"]) or
         (media_type not in ["text/plain", "text/html"] and is_nil(content_id))
 
+    inline_cid_image? =
+      not is_nil(content_id) and disp_type != "attachment" and
+        String.starts_with?(media_type, "image/") and
+        byte_size(decoded_bytes) <= @max_inline_cid_bytes
+
     [
       %{
         part_id: effective_part_id,
@@ -428,7 +463,11 @@ defmodule Cennad.MIME do
         content_id: content_id,
         is_attachment: is_attachment,
         size_bytes: byte_size(decoded_bytes),
-        bytes: if(include_attachment_bytes? or not is_attachment, do: decoded_bytes, else: nil)
+        bytes:
+          if(include_attachment_bytes? or not is_attachment or inline_cid_image?,
+            do: decoded_bytes,
+            else: nil
+          )
       }
     ]
   end

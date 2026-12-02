@@ -103,9 +103,9 @@ struct PrivacyRulesDetailView: View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Deterministic Blocking Rules")
-                    .font(.title2.weight(.semibold))
+                    .font(.system(size: 20, weight: .semibold))
                 Text("Matching messages are quarantined immediately at zero AI cost before reaching your inbox.")
-                    .font(.subheadline)
+                    .font(.system(size: 14))
                     .foregroundStyle(.secondary)
             }
 
@@ -117,11 +117,11 @@ struct PrivacyRulesDetailView: View {
                     Text("Sender Address").tag("sender")
                 }
                 .labelsHidden()
-                .frame(width: 160)
+                .frame(width: 170)
 
                 TextField("", text: $rulePattern, prompt: Text("e.g. Instantly, Apollo, try-appdevs.co"))
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 14.5))
 
                 Button("Add Rule") {
                     Task {
@@ -145,11 +145,11 @@ struct PrivacyRulesDetailView: View {
                 List {
                     ForEach(engine.blockingRules) { rule in
                         HStack {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text(rule.pattern)
-                                    .font(.system(size: 14, weight: .medium).monospaced())
+                                    .font(.system(size: 14.5, weight: .medium, design: .monospaced))
                                 Text("\(rule.ruleType.replacingOccurrences(of: "_", with: " ").capitalized) · \(rule.action.capitalized)")
-                                    .font(.system(size: 12))
+                                    .font(.system(size: 13))
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()

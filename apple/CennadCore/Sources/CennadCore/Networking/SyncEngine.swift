@@ -26,6 +26,9 @@ public final class SyncEngine {
 
     /// Per-message resolved proxy image Data URIs (`[messageId: [proxyToken: dataURI]]`).
     public var loadedRemoteImages: [String: [String: String]] = [:]
+    /// Per-attachment cached binary payloads (`["\(messageId):\(partId)": Data]`) for inline viewing.
+    public var loadedAttachments: [String: Data] = [:]
+    public var loadingAttachmentKeys: Set<String> = []
 
     public let store: MailStore
     public let credentials: any CredentialStore
@@ -144,6 +147,8 @@ public final class SyncEngine {
         totalUrgentCount = 0
         selectedMessageId = nil
         loadedRemoteImages = [:]
+        loadedAttachments = [:]
+        loadingAttachmentKeys = []
         playbook = nil
         blockingRules = []
         privacyStats = PrivacyStatsResponse()
@@ -292,6 +297,36 @@ public final class SyncEngine {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         let client = try makeClient()
         return try await client.downloadAttachment(token: token, messageId: messageId, partId: partId)
+    }
+
+    public static func attachmentCacheKey(messageId: String, partId: String) -> String {
+        "\(messageId):\(partId)"
+    }
+
+    @discardableResult
+    public func loadAttachmentInline(messageId: String, partId: String) async -> Data? {
+        let key = Self.attachmentCacheKey(messageId: messageId, partId: partId)
+        if let cached = loadedAttachments[key] {
+            return cached
+        }
+        guard !loadingAttachmentKeys.contains(key) else { return nil }
+        loadingAttachmentKeys.insert(key)
+        defer { loadingAttachmentKeys.remove(key) }
+
+        guard let data = try? await downloadAttachment(messageId: messageId, partId: partId) else {
+            return nil
+        }
+        loadedAttachments[key] = data
+        return data
+    }
+
+    public func preloadInlineAttachments(
+        for message: StoredMessage,
+        maxAutoInlineBytes: Int = 20 * 1024 * 1024
+    ) async {
+        for att in message.attachments where att.sizeBytes <= maxAutoInlineBytes {
+            _ = await loadAttachmentInline(messageId: message.id, partId: att.partId)
+        }
     }
 
     // MARK: - Accounts, Custom Categories, Privacy & Playbook

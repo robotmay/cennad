@@ -86,6 +86,7 @@ struct SidebarView: View {
                 } label: {
                     Label("Compose", systemImage: "square.and.pencil")
                 }
+                .help("Compose New Message (⌘N)")
                 .keyboardShortcut("n", modifiers: [.command])
 
                 Button {
@@ -93,6 +94,7 @@ struct SidebarView: View {
                 } label: {
                     Label("Sync", systemImage: "arrow.clockwise")
                 }
+                .help("Sync All Mail Accounts Now (⇧⌘R)")
                 .keyboardShortcut("r", modifiers: [.command, .shift])
             }
         }

@@ -157,13 +157,13 @@ private struct CategoryEditorDetailPane: View {
                             in: RoundedRectangle(cornerRadius: 12)
                         )
 
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(name.trimmingCharacters(in: .whitespaces).isEmpty ? (isEditing ? "Category" : "New Custom Category") : name)
-                            .font(.title2.weight(.semibold))
+                            .font(.system(size: 20, weight: .semibold))
                         Text(isEditing
                              ? (existingCategory?.isSystem == true ? "Built-in category — customize notifications and AI routing criteria" : "Custom category")
                              : "Define a custom inbox bucket and tell the AI what belongs inside.")
-                            .font(.subheadline)
+                            .font(.system(size: 14))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -174,17 +174,17 @@ private struct CategoryEditorDetailPane: View {
                 // Category Name
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Category Name")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                     TextField("", text: $name, prompt: Text("e.g. Photography Clients, Orders, Hosting Alerts"))
                         .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 14))
+                        .font(.system(size: 14.5))
                         .disabled(existingCategory?.isSystem == true)
                 }
 
                 // Visual Icon Picker + Color Swatches side-by-side / stacked cleanly
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Icon")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
 
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 8), spacing: 8) {
                         ForEach(Self.iconChoices, id: \.self) { iconName in
@@ -219,7 +219,7 @@ private struct CategoryEditorDetailPane: View {
                     // Color Swatches
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Accent Color")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
 
                         HStack(spacing: 10) {
                             ForEach(CategoryPalette.colorNames, id: \.self) { colorKey in
@@ -249,7 +249,7 @@ private struct CategoryEditorDetailPane: View {
                     // Notification Policy
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Notifications")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
 
                         Picker("Notifications", selection: $notifyPolicy) {
                             Text("Immediate Push").tag("push")
@@ -265,15 +265,15 @@ private struct CategoryEditorDetailPane: View {
                 // AI Routing Description
                 VStack(alignment: .leading, spacing: 6) {
                     Text("AI Classification Rule")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                     Text("Describe in 1–2 plain-English sentences which emails belong in this category. This is injected directly into the cached Hetzner triage prompt.")
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 13.5))
                         .foregroundStyle(.secondary)
 
                     ZStack(alignment: .topLeading) {
                         if aiDescription.isEmpty {
                             Text("e.g. Print enquiries, portrait bookings, gallery delivery replies, and Stripe order notifications for my photography shop.")
-                                .font(.system(size: 13.5))
+                                .font(.system(size: 14.5))
                                 .foregroundStyle(.tertiary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 10)
@@ -281,7 +281,7 @@ private struct CategoryEditorDetailPane: View {
                         }
 
                         TextEditor(text: $aiDescription)
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 14.5))
                             .scrollContentBackground(.hidden)
                             .padding(6)
                     }
@@ -403,15 +403,15 @@ private struct PlaybookEditorDetailPane: View {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Personal Triage Playbook")
-                        .font(.title2.weight(.semibold))
+                        .font(.system(size: 20, weight: .semibold))
                     Text("Plain-English guidance synthesized from your Junk/Keep decisions and cached in Hetzner's system prompt.")
-                        .font(.subheadline)
+                        .font(.system(size: 14))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if let pb = engine.playbook {
                     Text("v\(pb.version) · \(pb.distilledByModel ?? "custom")")
-                        .font(.caption.monospaced())
+                        .font(.system(size: 13, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -420,7 +420,7 @@ private struct PlaybookEditorDetailPane: View {
             }
 
             TextEditor(text: $draft)
-                .font(.system(size: 13.5, design: .monospaced))
+                .font(.system(size: 14.5, design: .monospaced))
                 .scrollContentBackground(.hidden)
                 .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -448,7 +448,7 @@ private struct PlaybookEditorDetailPane: View {
 
                 if let statusBanner {
                     Text(statusBanner)
-                        .font(.caption)
+                        .font(.system(size: 13.5))
                         .foregroundStyle(.secondary)
                         .padding(.leading, 8)
                 }

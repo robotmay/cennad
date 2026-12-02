@@ -194,12 +194,27 @@ struct CennadCoreTests {
         #expect(withAttemptedSVG.contains(HardenedHTMLBuilder.strictCSP))
         #expect(!withAttemptedSVG.contains("image/svg+xml"))
 
-        // PNG data URI is injected cleanly
+        // PNG data URI is injected cleanly + inline image attachments render inside cennad-att-gallery
         let withPNG = HardenedHTMLBuilder.wrapSanitizedBody(
             sanitized,
-            resolvedProxyDataURIs: ["tok-123": "data:image/png;base64,iVBORw0KGgo="]
+            resolvedProxyDataURIs: ["tok-123": "data:image/png;base64,iVBORw0KGgo="],
+            inlineImageAttachments: [
+                InlineImageAttachment(filename: "proof.jpg", sizeDescription: "42 KB", dataURI: "data:image/jpeg;base64,/9j/4AAQ="),
+                InlineImageAttachment(filename: "evil.svg", sizeDescription: "2 KB", dataURI: "data:image/svg+xml;base64,PHN2Zy8+")
+            ]
         )
         #expect(withPNG.contains(#"src="data:image/png;base64,iVBORw0KGgo=""#))
+        #expect(withPNG.contains("cennad-att-gallery"))
+        #expect(withPNG.contains("proof.jpg"))
+        #expect(!withPNG.contains("evil.svg"))
+
+        // AttachmentItem MIME type fallback for generic application/octet-stream attachments
+        let octetPDF = AttachmentItem(partId: "2", filename: "invoice.pdf", contentType: "application/octet-stream", sizeBytes: 12000)
+        #expect(octetPDF.isPDF == true)
+        #expect(octetPDF.effectiveMimeType == "application/pdf")
+        let octetJPEG = AttachmentItem(partId: "3", filename: "scan.JPG", contentType: "application/octet-stream", sizeBytes: 84000)
+        #expect(octetJPEG.isInlineWebImage == true)
+        #expect(octetJPEG.isInlineNativeImage == true)
 
         // Phoenix V2 WebSocket frame parsing
         let msgDTO = sampleWireMessage(id: "ws-1", uid: 99, subject: "Live Push", syncSeq: 44)

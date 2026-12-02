@@ -8,6 +8,18 @@ import Foundation
 /// - Remote content images remain inert (`data-cennad-remote-url` / `data-cennad-proxy-token`)
 ///   until the user explicitly requests proxied images, at which point `CennadAPIClient` fetches
 ///   them via authenticated Elixir SSRF-safe proxy and injects `data:image/...;base64,...` URIs.
+public struct InlineImageAttachment: Sendable, Equatable {
+    public let filename: String
+    public let sizeDescription: String
+    public let dataURI: String
+
+    public init(filename: String, sizeDescription: String, dataURI: String) {
+        self.filename = filename
+        self.sizeDescription = sizeDescription
+        self.dataURI = dataURI
+    }
+}
+
 public enum HardenedHTMLBuilder {
     public static let strictCSP =
         "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none';"
@@ -33,10 +45,12 @@ public enum HardenedHTMLBuilder {
     }
 
     /// Builds the final CSP-wrapped HTML string, optionally substituting `resolvedProxyDataURIs`
-    /// (`[proxyToken: "data:image/png;base64,..."]`) into matching `<img>` tags.
+    /// (`[proxyToken: "data:image/png;base64,..."]`) into matching `<img>` tags and appending
+    /// inline image attachments at the bottom of the document.
     public static func wrapSanitizedBody(
         _ sanitizedHTML: String,
-        resolvedProxyDataURIs: [String: String] = [:]
+        resolvedProxyDataURIs: [String: String] = [:],
+        inlineImageAttachments: [InlineImageAttachment] = []
     ) -> String {
         var body = sanitizedHTML
 
@@ -44,6 +58,32 @@ public enum HardenedHTMLBuilder {
             let needle = "data-cennad-proxy-token=\"\(token)\""
             let replacement = "src=\"\(escapeAttribute(dataURI))\" \(needle)"
             body = body.replacingOccurrences(of: needle, with: replacement)
+        }
+
+        let attachmentGalleryHTML: String
+        let safeImages = inlineImageAttachments.filter {
+            $0.dataURI.hasPrefix("data:image/") && !$0.dataURI.hasPrefix("data:image/svg")
+        }
+        if safeImages.isEmpty {
+            attachmentGalleryHTML = ""
+        } else {
+            let cards = safeImages.map { img in
+                """
+                <figure class="cennad-att-card">
+                  <figcaption class="cennad-att-caption">
+                    <span class="cennad-att-name">\(escapeText(img.filename))</span>
+                    <span class="cennad-att-size">\(escapeText(img.sizeDescription))</span>
+                  </figcaption>
+                  <img src="\(escapeAttribute(img.dataURI))" alt="\(escapeAttribute(img.filename))">
+                </figure>
+                """
+            }.joined(separator: "\n")
+
+            attachmentGalleryHTML = """
+            <section class="cennad-att-gallery">
+              \(cards)
+            </section>
+            """
         }
 
         return """
@@ -57,29 +97,53 @@ public enum HardenedHTMLBuilder {
             :root { color-scheme: light dark; }
             html, body {
               margin: 0;
-              padding: 12px 16px;
+              padding: 16px 20px;
               font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-              font-size: 15px;
-              line-height: 1.5;
+              font-size: 16px;
+              line-height: 1.55;
               word-wrap: break-word;
               overflow-wrap: anywhere;
             }
-            img { max-width: 100%; height: auto; border-radius: 4px; }
+            img { max-width: 100%; height: auto; border-radius: 6px; }
             img[data-cennad-remote-url]:not([src]) {
               display: inline-block;
               min-height: 28px;
               padding: 4px 8px;
               border: 1px dashed rgba(128, 128, 128, 0.45);
-              font-size: 12px;
+              font-size: 13px;
               color: gray;
             }
             blockquote {
-              margin: 8px 0;
-              padding-left: 12px;
+              margin: 10px 0;
+              padding-left: 14px;
               border-left: 3px solid rgba(128, 128, 128, 0.4);
             }
-            pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+            pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
             a { color: #2563eb; }
+            .cennad-att-gallery {
+              margin-top: 20px;
+              padding-top: 16px;
+              border-top: 1px solid rgba(128, 128, 128, 0.25);
+              display: flex;
+              flex-direction: column;
+              gap: 16px;
+            }
+            .cennad-att-card {
+              margin: 0;
+              padding: 12px;
+              border-radius: 10px;
+              border: 1px solid rgba(128, 128, 128, 0.22);
+              background: rgba(128, 128, 128, 0.06);
+            }
+            .cennad-att-caption {
+              display: flex;
+              justify-content: space-between;
+              align-items: baseline;
+              margin-bottom: 10px;
+              font-size: 13.5px;
+            }
+            .cennad-att-name { font-weight: 600; }
+            .cennad-att-size { opacity: 0.65; font-size: 12.5px; }
             @media (prefers-color-scheme: dark) {
               body { background-color: transparent; color: #f2f2f7; }
               a { color: #60a5fa; }
@@ -88,6 +152,7 @@ public enum HardenedHTMLBuilder {
         </head>
         <body>
         \(body)
+        \(attachmentGalleryHTML)
         </body>
         </html>
         """
@@ -97,6 +162,13 @@ public enum HardenedHTMLBuilder {
         val
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func escapeText(_ val: String) -> String {
+        val
+            .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
     }

@@ -208,5 +208,42 @@ defmodule Cennad.MimeAndProvenanceTest do
       assert imp_prov.trust_level == "suspicious"
       assert Enum.any?(imp_prov.warnings, &(&1 =~ "matches a known contact"))
     end
+
+    test "embeds inline cid images even when filename is present and decodes base64 IMAP part fetches" do
+      tiny_png = <<137, 80, 78, 71, 13, 10, 26, 10>>
+
+      raw =
+        Enum.join(
+          [
+            "From: Studio <hello@cambria.example>",
+            "To: alex@cennad.example",
+            "Subject: Inline proof",
+            "MIME-Version: 1.0",
+            "Content-Type: multipart/related; boundary=\"rel-1\"",
+            "",
+            "--rel-1",
+            "Content-Type: text/html; charset=utf-8",
+            "",
+            "<p>See proof: <img src=\"cid:proof_01\"></p>",
+            "--rel-1",
+            "Content-Type: image/png; name=\"proof.png\"",
+            "Content-Disposition: inline; filename=\"proof.png\"",
+            "Content-ID: <proof_01>",
+            "Content-Transfer-Encoding: base64",
+            "",
+            Base.encode64(tiny_png),
+            "--rel-1--"
+          ],
+          "\r\n"
+        )
+
+      parsed = MIME.parse(raw)
+      assert Map.has_key?(parsed.inline_cids, "proof_01")
+      assert parsed.inline_cids["proof_01"] == "data:image/png;base64," <> Base.encode64(tiny_png)
+
+      raw_part_b64 = Base.encode64("PDF-BINARY-BYTES") <> "\r\n"
+      part_mime_hdr = "Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n"
+      assert MIME.decode_fetched_part(raw_part_b64, part_mime_hdr, nil) == "PDF-BINARY-BYTES"
+    end
   end
 end

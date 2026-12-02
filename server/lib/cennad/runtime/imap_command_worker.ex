@@ -60,13 +60,30 @@ defmodule Cennad.Runtime.ImapCommandWorker do
   end
 
   def handle_call({:fetch_part, _user_id, {mailbox, uid, part_spec}}, _from, state) do
-    section = "BODY.PEEK[#{part_spec}]"
-    norm_key = "BODY[#{String.upcase(part_spec)}]"
+    up_spec = String.upcase(part_spec)
+
+    items = [
+      "UID",
+      "BODY.PEEK[#{part_spec}]",
+      "BODY.PEEK[#{part_spec}.MIME]",
+      "BODY.PEEK[HEADER]"
+    ]
 
     run_with_mailbox(state, mailbox, fn client ->
-      case Client.uid_fetch(client, [uid], ["UID", section]) do
+      case Client.uid_fetch(client, [uid], items) do
         {:ok, client, [msg | _]} ->
-          {:ok, client, get_in(msg, [:bodies, norm_key])}
+          raw_part = get_in(msg, [:bodies, "BODY[#{up_spec}]"])
+          mime_hdr = get_in(msg, [:bodies, "BODY[#{up_spec}.MIME]"])
+          top_hdr = if part_spec == "1", do: get_in(msg, [:bodies, "BODY[HEADER]"]), else: nil
+
+          decoded =
+            if is_binary(raw_part) do
+              Cennad.MIME.decode_fetched_part(raw_part, mime_hdr, top_hdr)
+            else
+              nil
+            end
+
+          {:ok, client, decoded}
 
         {:ok, client, []} ->
           {:ok, client, nil}

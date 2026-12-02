@@ -340,6 +340,49 @@ public struct AttachmentItem: Codable, Sendable, Equatable, Identifiable {
         self.sizeBytes = sizeBytes
         self.inline = inline
     }
+
+    public var effectiveMimeType: String {
+        let lower = contentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lower.isEmpty && lower != "application/octet-stream" {
+            return lower
+        }
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "heic": return "image/heic"
+        case "bmp": return "image/bmp"
+        case "tif", "tiff": return "image/tiff"
+        case "pdf": return "application/pdf"
+        case "txt", "log": return "text/plain"
+        case "md", "markdown": return "text/markdown"
+        case "csv": return "text/csv"
+        case "json": return "application/json"
+        case "ics": return "text/calendar"
+        default: return lower.isEmpty ? "application/octet-stream" : lower
+        }
+    }
+
+    public var isInlineWebImage: Bool {
+        let mime = effectiveMimeType
+        return ["image/jpeg", "image/jpg", "image/png", "image/gif", "image/webp", "image/bmp"].contains(mime)
+    }
+
+    public var isInlineNativeImage: Bool {
+        let mime = effectiveMimeType
+        return mime.hasPrefix("image/") && !mime.contains("svg")
+    }
+
+    public var isPDF: Bool {
+        effectiveMimeType == "application/pdf"
+    }
+
+    public var isInlineTextRenderable: Bool {
+        let mime = effectiveMimeType
+        return mime.hasPrefix("text/") || mime == "application/json" || mime == "application/xml"
+    }
 }
 
 public struct MessageWireDTO: Codable, Sendable, Equatable {

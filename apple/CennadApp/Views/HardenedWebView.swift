@@ -12,14 +12,24 @@ import CennadCore
 public struct HardenedWebView: View {
     public let sanitizedHTML: String
     public let resolvedProxyImages: [String: String]
+    public let inlineImageAttachments: [InlineImageAttachment]
 
-    public init(sanitizedHTML: String, resolvedProxyImages: [String: String] = [:]) {
+    public init(
+        sanitizedHTML: String,
+        resolvedProxyImages: [String: String] = [:],
+        inlineImageAttachments: [InlineImageAttachment] = []
+    ) {
         self.sanitizedHTML = sanitizedHTML
         self.resolvedProxyImages = resolvedProxyImages
+        self.inlineImageAttachments = inlineImageAttachments
     }
 
     private var wrappedHTML: String {
-        HardenedHTMLBuilder.wrapSanitizedBody(sanitizedHTML, resolvedProxyDataURIs: resolvedProxyImages)
+        HardenedHTMLBuilder.wrapSanitizedBody(
+            sanitizedHTML,
+            resolvedProxyDataURIs: resolvedProxyImages,
+            inlineImageAttachments: inlineImageAttachments
+        )
     }
 
     public var body: some View {
@@ -61,6 +71,7 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
     static func makeLockedDownWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        config.preferences.minimumFontSize = 14
 
         let pagePrefs = WKWebpagePreferences()
         pagePrefs.allowsContentJavaScript = false
