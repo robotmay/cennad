@@ -39,7 +39,7 @@ defmodule Cennad.MIME do
 
     {text_parts, html_parts, inline_cids, attachments} = classify_parts(parts)
 
-    text_plain =
+    raw_text_plain =
       case text_parts do
         [] -> nil
         list -> Enum.join(list, "\n\n")
@@ -50,6 +50,8 @@ defmodule Cennad.MIME do
         [] -> nil
         list -> Enum.join(list, "\n")
       end
+
+    text_plain = resolve_effective_plain_text(raw_text_plain, html_raw)
 
     envelope = build_envelope(header_map, text_plain, html_raw)
 
@@ -591,6 +593,71 @@ defmodule Cennad.MIME do
       thread_key: thread_key,
       preview: preview
     }
+  end
+
+  defp resolve_effective_plain_text(raw_text_plain, html_raw) do
+    trimmed_plain = if is_binary(raw_text_plain), do: String.trim(raw_text_plain), else: ""
+
+    html_plain =
+      if is_binary(html_raw) and String.trim(html_raw) != "" do
+        html_to_plain_text(html_raw)
+      else
+        ""
+      end
+
+    cond do
+      trimmed_plain != "" and
+          not (String.length(trimmed_plain) < 120 and
+                   String.length(html_plain) > String.length(trimmed_plain) * 3) ->
+        raw_text_plain
+
+      html_plain != "" ->
+        html_plain
+
+      trimmed_plain != "" ->
+        raw_text_plain
+
+      true ->
+        nil
+    end
+  end
+
+  @doc """
+  Extracts full, structured plain text from an HTML body (preserving paragraph/line breaks
+  and stripping `<style>`/`<script>`/`<head>` blocks without truncating length).
+  """
+  @spec html_to_plain_text(String.t()) :: String.t()
+  def html_to_plain_text(html_raw) when is_binary(html_raw) do
+    cleaned_html =
+      html_raw
+      |> String.replace(~r/<(?:style|script|head)\b[^>]*>[\s\S]*?<\/(?:style|script|head)>/i, "")
+      |> String.replace(~r/<br\s*\/?>/i, "\n")
+      |> String.replace(~r/<li\b[^>]*>/i, "\n• ")
+      |> String.replace(~r/<\/(?:td|th)>/i, "  ")
+      |> String.replace(
+        ~r/<\/(?:p|div|tr|h[1-6]|blockquote|section|article|header|footer|ul|ol|table)>/i,
+        "\n\n"
+      )
+
+    raw_text =
+      case Floki.parse_document(cleaned_html) do
+        {:ok, tree} ->
+          tree
+          |> Floki.filter_out("style, script, head")
+          |> Floki.text()
+
+        _ ->
+          String.replace(cleaned_html, ~r/<[^>]+>/, "")
+      end
+
+    raw_text
+    |> String.replace("\r\n", "\n")
+    |> String.replace("\r", "\n")
+    |> String.split("\n")
+    |> Enum.map(fn line -> line |> String.replace(~r/[ \t]+/, " ") |> String.trim() end)
+    |> Enum.join("\n")
+    |> String.replace(~r/\n{3,}/, "\n\n")
+    |> String.trim()
   end
 
   defp build_preview(text_plain, html_raw) do

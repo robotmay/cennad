@@ -172,4 +172,94 @@ public enum HardenedHTMLBuilder {
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
     }
+
+    /// Converts sanitized HTML into full, structured plain text (preserving line/paragraph breaks,
+    /// list items, and decoded entities) for HTML-only emails or stub `text/plain` parts.
+    public static func extractPlainText(fromHTML html: String) -> String {
+        guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+
+        var s = html
+        // Remove <style>, <script>, and <head> blocks if any remain
+        s = s.replacingOccurrences(
+            of: #"<(?i:style|script|head)\b[^>]*>[\s\S]*?</(?i:style|script|head)>"#,
+            with: "",
+            options: .regularExpression
+        )
+        // Line and block breaks
+        s = s.replacingOccurrences(of: #"<(?i:br)\s*/?>"#, with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"<(?i:hr)\b[^>]*>"#, with: "\n────────────────────\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"<(?i:li)\b[^>]*>"#, with: "\n• ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"</(?i:td|th)>"#, with: "  ", options: .regularExpression)
+        s = s.replacingOccurrences(
+            of: #"</(?i:p|div|tr|h[1-6]|blockquote|section|article|header|footer|ul|ol|table)>"#,
+            with: "\n\n",
+            options: .regularExpression
+        )
+        // Strip remaining tags
+        s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        s = decodeHTMLEntities(s)
+
+        // Normalize per-line horizontal whitespace while preserving intentional paragraph breaks
+        let lines = s
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+            .map { line in
+                line.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+            }
+
+        return lines
+            .joined(separator: "\n")
+            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func decodeHTMLEntities(_ text: String) -> String {
+        var out = text
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&#160;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&rsquo;", with: "’")
+            .replacingOccurrences(of: "&lsquo;", with: "‘")
+            .replacingOccurrences(of: "&rdquo;", with: "”")
+            .replacingOccurrences(of: "&ldquo;", with: "“")
+            .replacingOccurrences(of: "&mdash;", with: "—")
+            .replacingOccurrences(of: "&ndash;", with: "–")
+            .replacingOccurrences(of: "&hellip;", with: "…")
+            .replacingOccurrences(of: "&bull;", with: "•")
+            .replacingOccurrences(of: "&pound;", with: "£")
+            .replacingOccurrences(of: "&euro;", with: "€")
+            .replacingOccurrences(of: "&copy;", with: "©")
+
+        if let decRegex = try? NSRegularExpression(pattern: #"&#(\d{1,7});"#) {
+            let matches = decRegex.matches(in: out, range: NSRange(out.startIndex..<out.endIndex, in: out)).reversed()
+            for m in matches {
+                if let full = Range(m.range, in: out),
+                   let numR = Range(m.range(at: 1), in: out),
+                   let code = UInt32(out[numR]),
+                   let scalar = UnicodeScalar(code) {
+                    out.replaceSubrange(full, with: String(scalar))
+                }
+            }
+        }
+        if let hexRegex = try? NSRegularExpression(pattern: #"&#[xX]([0-9a-fA-F]{1,6});"#) {
+            let matches = hexRegex.matches(in: out, range: NSRange(out.startIndex..<out.endIndex, in: out)).reversed()
+            for m in matches {
+                if let full = Range(m.range, in: out),
+                   let hexR = Range(m.range(at: 1), in: out),
+                   let code = UInt32(out[hexR], radix: 16),
+                   let scalar = UnicodeScalar(code) {
+                    out.replaceSubrange(full, with: String(scalar))
+                }
+            }
+        }
+        return out
+    }
 }

@@ -244,6 +244,17 @@ defmodule Cennad.MimeAndProvenanceTest do
       raw_part_b64 = Base.encode64("PDF-BINARY-BYTES") <> "\r\n"
       part_mime_hdr = "Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n"
       assert MIME.decode_fetched_part(raw_part_b64, part_mime_hdr, nil) == "PDF-BINARY-BYTES"
+
+      long_html_only =
+        "From: Shop <shop@example.com>\r\nTo: alex@cennad.example\r\nSubject: Order\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" <>
+          "<html><head><style>.x{color:red}</style></head><body><p>" <>
+          String.duplicate("Full paragraph text without 200-char truncation. ", 12) <>
+          "</p><p>Final footer line.</p></body></html>"
+
+      parsed_html_only = MIME.parse(long_html_only)
+      assert String.length(parsed_html_only.text_plain) > 500
+      assert parsed_html_only.text_plain =~ "Final footer line."
+      refute parsed_html_only.text_plain =~ ".x{color:red}"
     end
   end
 end

@@ -216,6 +216,15 @@ struct CennadCoreTests {
         #expect(octetJPEG.isInlineWebImage == true)
         #expect(octetJPEG.isInlineNativeImage == true)
 
+        // Full HTML-to-plain-text extraction for HTML-only & stub text/plain emails (no 200-char preview truncation)
+        let longHTML = "<style>body{font-size:12px}</style><p>" + String(repeating: "Detailed order line item description. ", count: 12) + "</p><p>Closing signature &amp; thanks.</p>"
+        var htmlOnlyStored = try! StoredMessage.fromWire(sampleWireMessage(id: "m-html-only", uid: 55, subject: "HTML Only"))
+        htmlOnlyStored.textPlain = "View this email in your browser." // 32-char stub
+        htmlOnlyStored.htmlSanitized = longHTML
+        #expect(htmlOnlyStored.readablePlainTextBody.count > 400)
+        #expect(htmlOnlyStored.readablePlainTextBody.contains("Closing signature & thanks."))
+        #expect(!htmlOnlyStored.readablePlainTextBody.contains("font-size:12px"))
+
         // Phoenix V2 WebSocket frame parsing
         let msgDTO = sampleWireMessage(id: "ws-1", uid: 99, subject: "Live Push", syncSeq: 44)
         let msgData = try! JSONEncoder().encode(msgDTO)

@@ -118,6 +118,7 @@ struct MessageReaderView: View {
                                 .font(.system(size: 15.5))
                                 .lineSpacing(4)
                                 .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                             if !message.attachments.isEmpty {
@@ -281,13 +282,11 @@ struct MessageReaderView: View {
     }
 
     private var plainBodyDisplayText: String {
-        if let plain = message.textPlain, !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return plain
+        let full = message.readablePlainTextBody
+        if !full.isEmpty {
+            return full
         }
-        if !message.preview.isEmpty {
-            return message.preview
-        }
-        return "(No plain-text alternative included in this message)"
+        return "(Empty message body)"
     }
 
     private func openQuickLook(attachment: AttachmentItem, data: Data) {

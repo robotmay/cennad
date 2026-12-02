@@ -560,6 +560,29 @@ public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, Fetchab
         return items
     }
 
+    /// Returns the full plain-text representation of the email: uses `textPlain` when present and
+    /// substantive, or extracts structured plain text from `htmlSanitized` when the email is HTML-only
+    /// or only includes a tiny `"View in browser"` stub `text/plain` part (never falling back to the
+    /// 200-char list `preview` unless neither body exists).
+    public var readablePlainTextBody: String {
+        let trimmedPlain = (textPlain ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let htmlFallback: String = {
+            guard let html = htmlSanitized, !html.isEmpty else { return "" }
+            return HardenedHTMLBuilder.extractPlainText(fromHTML: html)
+        }()
+
+        if !trimmedPlain.isEmpty {
+            if trimmedPlain.count < 120 && htmlFallback.count > trimmedPlain.count * 3 {
+                return htmlFallback
+            }
+            return trimmedPlain
+        }
+        if !htmlFallback.isEmpty {
+            return htmlFallback
+        }
+        return preview
+    }
+
     public static func fromWire(_ dto: MessageWireDTO, existingBody: StoredMessage? = nil) throws -> StoredMessage {
         let encoder = JSONEncoder()
         let flagsStr = String(data: try encoder.encode(dto.flags), encoding: .utf8) ?? "[]"

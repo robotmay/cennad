@@ -521,7 +521,7 @@ public final class MailStore: Sendable {
     private static func reindexFTS(db: Database, message: StoredMessage) throws {
         try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [message.id])
         let senderField = [message.fromName, message.fromAddress].compactMap { $0 }.joined(separator: " ")
-        let bodyField = message.textPlain ?? message.preview
+        let bodyField = message.readablePlainTextBody
         try db.execute(
             sql: "INSERT INTO messages_fts (message_id, subject, sender, body) VALUES (?, ?, ?, ?)",
             arguments: [message.id, message.subject, senderField, bodyField]
