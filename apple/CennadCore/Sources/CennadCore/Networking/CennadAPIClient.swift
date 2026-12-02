@@ -214,6 +214,21 @@ public final class CennadAPIClient: Sendable {
         return res.category
     }
 
+    public func updateCategory(token: String, categoryId: String, payload: CreateCategoryPayload) async throws -> CategoryRecord {
+        struct Wrapper: Decodable { let category: CategoryRecord }
+        let res: Wrapper = try await requestJSON(
+            method: "PUT",
+            path: "/api/v1/categories/\(categoryId)",
+            token: token,
+            body: payload
+        )
+        return res.category
+    }
+
+    public func deleteCategory(token: String, categoryId: String) async throws {
+        _ = try await rawRequest(method: "DELETE", path: "/api/v1/categories/\(categoryId)", token: token)
+    }
+
     // MARK: - Mutations, Feedback, Unsubscribe & Outbound Send
 
     public func updateFlags(token: String, messageId: String, mode: String, flags: [String]) async throws -> MessageWireDTO {

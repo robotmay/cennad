@@ -6,6 +6,7 @@ struct SidebarView: View {
     @Binding var selection: SidebarDestination?
     @Binding var showingAddAccount: Bool
     @Binding var editingAccount: MailAccountRecord?
+    let onAddCategory: () -> Void
     let onComposeNew: () -> Void
 
     var body: some View {
@@ -29,6 +30,13 @@ struct SidebarView: View {
                     }
                     .badge(engine.categoryCounts[category.slug] ?? 0)
                 }
+
+                Button {
+                    onAddCategory()
+                } label: {
+                    Label("Add Category…", systemImage: "plus")
+                }
+                .buttonStyle(.plain)
             }
 
             Section("Intelligence & Security") {

@@ -16,6 +16,7 @@ public struct RootSplitView: View {
     #endif
 
     @State private var destination: SidebarDestination? = .allInbox
+    @State private var studioSelection: TriageStudioItem? = .newCategory
     @State private var iOSComposeDraft: ComposeDraft?
     @State private var showingAddAccount: Bool = false
     @State private var editingAccount: MailAccountRecord?
@@ -44,6 +45,10 @@ public struct RootSplitView: View {
                         selection: $destination,
                         showingAddAccount: $showingAddAccount,
                         editingAccount: $editingAccount,
+                        onAddCategory: {
+                            studioSelection = .newCategory
+                            destination = .triageStudio
+                        },
                         onComposeNew: {
                             triggerCompose(.newMessage(defaultAccountId: engine.accounts.first?.id))
                         }
@@ -58,7 +63,7 @@ public struct RootSplitView: View {
 
                         switch destination {
                         case .triageStudio:
-                            TriageStudioView(engine: engine)
+                            TriageStudioListView(engine: engine, selectedItem: $studioSelection)
                         case .privacyDashboard:
                             PrivacyDashboardView(engine: engine)
                         default:
@@ -68,31 +73,38 @@ public struct RootSplitView: View {
                     .navigationSplitViewColumnWidth(min: 315, ideal: 370, max: 480)
                 } detail: {
                     Group {
-                        if let selected = engine.selectedMessage {
-                            MessageReaderView(
-                                engine: engine,
-                                message: selected,
-                                onReply: { msg in
-                                    triggerCompose(.reply(to: msg))
+                        switch destination {
+                        case .triageStudio:
+                            TriageStudioDetailView(engine: engine, selectedItem: $studioSelection)
+                        case .privacyDashboard:
+                            PrivacyRulesDetailView(engine: engine)
+                        default:
+                            if let selected = engine.selectedMessage {
+                                MessageReaderView(
+                                    engine: engine,
+                                    message: selected,
+                                    onReply: { msg in
+                                        triggerCompose(.reply(to: msg))
+                                    }
+                                )
+                            } else if engine.accounts.isEmpty {
+                                ContentUnavailableView {
+                                    Label("Connect Your First Mail Account", systemImage: "tray.and.arrow.down")
+                                } description: {
+                                    Text("Add an IMAP/SMTP account to start live True-Origin verification, tracker stripping, and Hetzner AI triage.")
+                                } actions: {
+                                    Button("Add IMAP Account") {
+                                        showingAddAccount = true
+                                    }
+                                    .buttonStyle(.borderedProminent)
                                 }
-                            )
-                        } else if engine.accounts.isEmpty {
-                            ContentUnavailableView {
-                                Label("Connect Your First Mail Account", systemImage: "tray.and.arrow.down")
-                            } description: {
-                                Text("Add an IMAP/SMTP account to start live True-Origin verification, tracker stripping, and Hetzner AI triage.")
-                            } actions: {
-                                Button("Add IMAP Account") {
-                                    showingAddAccount = true
-                                }
-                                .buttonStyle(.borderedProminent)
+                            } else {
+                                ContentUnavailableView(
+                                    "No Message Selected",
+                                    systemImage: "envelope",
+                                    description: Text("Choose a message from the list to inspect its provenance and contents.")
+                                )
                             }
-                        } else {
-                            ContentUnavailableView(
-                                "No Message Selected",
-                                systemImage: "envelope",
-                                description: Text("Choose a message from the list to inspect its provenance and contents.")
-                            )
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 480, ideal: 680)

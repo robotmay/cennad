@@ -446,7 +446,7 @@ struct CennadCoreTests {
         // Verify seeded categories arrived from real Elixir Postgres
         #expect(aliceEngine.categories.map(\.slug) == ["personal", "transactional", "newsletters", "quarantine"])
 
-        // Flow 2: Custom category + Playbook edits
+        // Flow 2: Custom category create + edit + delete + Playbook edits
         try await aliceEngine.createCustomCategory(
             CennadAPIClient.CreateCategoryPayload(
                 name: "Welsh Projects",
@@ -456,7 +456,18 @@ struct CennadCoreTests {
                 notifyPolicy: "push"
             )
         )
-        #expect(aliceEngine.categories.contains(where: { $0.slug == "welsh-projects" }))
+        let customCat = try #require(aliceEngine.categories.first(where: { $0.slug == "welsh-projects" }))
+        try await aliceEngine.updateCategory(
+            categoryId: customCat.id,
+            payload: CennadAPIClient.CreateCategoryPayload(
+                name: "Welsh Projects & Art",
+                icon: "camera",
+                color: "indigo",
+                aiDescription: "Updates on Welsh software and photography projects",
+                notifyPolicy: "silent_badge"
+            )
+        )
+        #expect(aliceEngine.categories.first(where: { $0.id == customCat.id })?.name == "Welsh Projects & Art")
 
         try await aliceEngine.savePlaybook(markdown: "- Quarantine unsolicited dev agencies")
         #expect(aliceEngine.playbook?.version == 1)

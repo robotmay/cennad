@@ -30,6 +30,8 @@ defmodule CennadWeb.Router do
 
     get "/categories", ApiController, :list_categories
     post "/categories", ApiController, :create_category
+    put "/categories/:id", ApiController, :update_category
+    delete "/categories/:id", ApiController, :delete_category
 
     post "/messages/hydrate", ApiController, :hydrate_messages
     post "/messages/send", ApiController, :send_message

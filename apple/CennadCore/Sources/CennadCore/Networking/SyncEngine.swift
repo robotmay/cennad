@@ -340,6 +340,20 @@ public final class SyncEngine {
         try await performFullSync()
     }
 
+    public func updateCategory(categoryId: String, payload: CennadAPIClient.CreateCategoryPayload) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        _ = try await client.updateCategory(token: token, categoryId: categoryId, payload: payload)
+        try await performFullSync()
+    }
+
+    public func removeCategory(categoryId: String) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        try await client.deleteCategory(token: token, categoryId: categoryId)
+        try await performFullSync()
+    }
+
     public func sendOutboundEmail(_ payload: CennadAPIClient.SendEmailPayload) async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         let client = try makeClient()

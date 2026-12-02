@@ -1,110 +1,86 @@
 import SwiftUI
 import CennadCore
 
+/// Middle-column telemetry overview for Tracker Shield.
 struct PrivacyDashboardView: View {
     @Bindable var engine: SyncEngine
 
-    @State private var ruleType: String = "tracker_vendor"
-    @State private var rulePattern: String = ""
-
     var body: some View {
         List {
-            Section("Tracker Shield Telemetry") {
-                LabeledContent("Total Spy Beacons & Trackers Stripped", value: "\(engine.privacyStats.totalBlocked)")
-                    .font(.headline)
+            Section("Tracker Shield Summary") {
+                HStack {
+                    Label("Trackers Stripped", systemImage: "shield.lefthalf.filled")
+                        .font(.system(size: 14, weight: .semibold))
+                    Spacer()
+                    Text("\(engine.privacyStats.totalBlocked)")
+                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                        .foregroundStyle(.teal)
+                }
+                .padding(.vertical, 4)
 
                 ForEach(engine.privacyStats.byKind.keys.sorted(), id: \.self) { kind in
-                    LabeledContent(kind.replacingOccurrences(of: "_", with: " ").capitalized, value: "\(engine.privacyStats.byKind[kind] ?? 0)")
-                        .font(.subheadline)
+                    HStack {
+                        Text(kind.replacingOccurrences(of: "_", with: " ").capitalized)
+                            .font(.system(size: 13))
+                        Spacer()
+                        Text("\(engine.privacyStats.byKind[kind] ?? 0)")
+                            .font(.system(size: 13).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
-            Section("Top Tracking Networks Detected") {
+            Section("Top Tracking Networks") {
                 if engine.privacyStats.topVendors.isEmpty {
-                    Text("No tracking networks logged yet.")
-                        .font(.caption)
+                    Text("No spy pixels or link wrappers detected yet.")
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(engine.privacyStats.topVendors) { item in
                         HStack {
                             Text(item.vendor)
-                                .font(.subheadline.weight(.medium))
+                                .font(.system(size: 13.5, weight: .medium))
                             Spacer()
                             Text("\(item.count)")
-                                .font(.caption.monospaced())
+                                .font(.system(size: 12.5).monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            Button("Auto-Quarantine") {
+                            Button("Quarantine") {
                                 Task {
                                     try? await engine.addBlockingRule(ruleType: "tracker_vendor", pattern: item.vendor)
                                 }
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .controlSize(.small)
                         }
+                        .padding(.vertical, 2)
                     }
                 }
             }
 
-            Section("Most Aggressive Tracking Senders") {
+            Section("Most Aggressive Senders") {
                 if engine.privacyStats.topOffendingSenders.isEmpty {
                     Text("No offending sender domains logged yet.")
-                        .font(.caption)
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(engine.privacyStats.topOffendingSenders) { sender in
                         HStack {
                             Text(sender.senderDomain)
-                                .font(.subheadline.monospaced())
+                                .font(.system(size: 13).monospaced())
+                                .lineLimit(1)
                             Spacer()
-                            Text("\(sender.count) tracker(s)")
-                                .font(.caption)
+                            Text("\(sender.count)")
+                                .font(.system(size: 12.5).monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            Button("Block Domain") {
+                            Button("Block") {
                                 Task {
                                     try? await engine.addBlockingRule(ruleType: "domain", pattern: sender.senderDomain)
                                 }
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .controlSize(.small)
                         }
-                    }
-                }
-            }
-
-            Section("Active Deterministic Blocking Rules") {
-                HStack {
-                    Picker("Type", selection: $ruleType) {
-                        Text("Tracker Vendor").tag("tracker_vendor")
-                        Text("Tracker Domain").tag("tracker_domain")
-                        Text("Sender Domain").tag("domain")
-                        Text("Sender Email").tag("sender")
-                    }
-                    TextField("Pattern (e.g. Instantly, try-appdevs.co)", text: $rulePattern)
-                    Button("Add") {
-                        Task {
-                            try? await engine.addBlockingRule(ruleType: ruleType, pattern: rulePattern)
-                            rulePattern = ""
-                        }
-                    }
-                    .disabled(rulePattern.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-
-                ForEach(engine.blockingRules) { rule in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text("\(rule.ruleType): \(rule.pattern)")
-                                .font(.subheadline.monospaced())
-                            Text("Action: \(rule.action)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button(role: .destructive) {
-                            Task { try? await engine.removeBlockingRule(id: rule.id) }
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .buttonStyle(.borderless)
+                        .padding(.vertical, 2)
                     }
                 }
             }
@@ -113,5 +89,84 @@ struct PrivacyDashboardView: View {
         .task {
             await engine.refreshPrivacyDashboard()
         }
+    }
+}
+
+/// Spacious right-column Blocking Rules inspector for Tracker Shield.
+struct PrivacyRulesDetailView: View {
+    @Bindable var engine: SyncEngine
+
+    @State private var ruleType: String = "tracker_vendor"
+    @State private var rulePattern: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Deterministic Blocking Rules")
+                    .font(.title2.weight(.semibold))
+                Text("Matching messages are quarantined immediately at zero AI cost before reaching your inbox.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                Picker("Match Type", selection: $ruleType) {
+                    Text("Tracker Vendor").tag("tracker_vendor")
+                    Text("Tracker Domain").tag("tracker_domain")
+                    Text("Sender Domain").tag("domain")
+                    Text("Sender Address").tag("sender")
+                }
+                .labelsHidden()
+                .frame(width: 160)
+
+                TextField("", text: $rulePattern, prompt: Text("e.g. Instantly, Apollo, try-appdevs.co"))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 13.5))
+
+                Button("Add Rule") {
+                    Task {
+                        try? await engine.addBlockingRule(ruleType: ruleType, pattern: rulePattern)
+                        rulePattern = ""
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(rulePattern.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+
+            Divider()
+
+            if engine.blockingRules.isEmpty {
+                ContentUnavailableView(
+                    "No Blocking Rules Yet",
+                    systemImage: "shield.lefthalf.filled",
+                    description: Text("Add a tracker vendor, tracker domain, or sender rule above, or block directly from any message's Provenance header.")
+                )
+            } else {
+                List {
+                    ForEach(engine.blockingRules) { rule in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rule.pattern)
+                                    .font(.system(size: 14, weight: .medium).monospaced())
+                                Text("\(rule.ruleType.replacingOccurrences(of: "_", with: " ").capitalized) · \(rule.action.capitalized)")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                Task { try? await engine.removeBlockingRule(id: rule.id) }
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }

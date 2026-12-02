@@ -97,6 +97,38 @@ defmodule Cennad.Mail do
     |> Repo.insert(user_id: user_id)
   end
 
+  @spec update_category(Ecto.UUID.t(), Ecto.UUID.t(), map()) ::
+          {:ok, Category.t()} | {:error, :not_found | Ecto.Changeset.t()}
+  def update_category(user_id, category_id, attrs) when is_map(attrs) do
+    case Repo.get(Category, category_id, user_id: user_id) do
+      %Category{} = cat ->
+        allowed = Map.drop(attrs, [:slug, "slug", :is_system, "is_system", :user_id, "user_id"])
+
+        cat
+        |> Category.changeset(allowed)
+        |> Repo.update(user_id: user_id)
+
+      nil ->
+        {:error, :not_found}
+    end
+  end
+
+  @spec delete_category(Ecto.UUID.t(), Ecto.UUID.t()) ::
+          :ok | {:error, :not_found | :system_category}
+  def delete_category(user_id, category_id) do
+    case Repo.get(Category, category_id, user_id: user_id) do
+      %Category{is_system: true} ->
+        {:error, :system_category}
+
+      %Category{} = cat ->
+        Repo.delete!(cat, user_id: user_id)
+        :ok
+
+      nil ->
+        {:error, :not_found}
+    end
+  end
+
   @doc """
   Upserts message envelope + triage metadata (never body content) and stamps a new
   per-user `sync_seq` so connected devices pick up the delta immediately.

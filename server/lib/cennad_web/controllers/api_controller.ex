@@ -296,6 +296,49 @@ defmodule CennadWeb.ApiController do
     end
   end
 
+  def update_category(conn, %{"id" => cat_id} = params) do
+    user_id = conn.assigns.user_id
+
+    attrs =
+      %{}
+      |> maybe_put_param(:name, params["name"])
+      |> maybe_put_param(:icon, params["icon"])
+      |> maybe_put_param(:color, params["color"])
+      |> maybe_put_param(:ai_description, params["ai_description"])
+      |> maybe_put_param(:notify_policy, params["notify_policy"])
+
+    with {:ok, _} <- Ecto.UUID.cast(cat_id),
+         {:ok, cat} <- Mail.update_category(user_id, cat_id, attrs) do
+      json(conn, %{category: serialize_category(cat)})
+    else
+      {:error, %Ecto.Changeset{} = cs} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{errors: format_changeset_errors(cs)})
+
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def delete_category(conn, %{"id" => cat_id}) do
+    user_id = conn.assigns.user_id
+
+    with {:ok, _} <- Ecto.UUID.cast(cat_id),
+         :ok <- Mail.delete_category(user_id, cat_id) do
+      send_resp(conn, 204, "")
+    else
+      {:error, :system_category} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{
+          error:
+            "Built-in categories cannot be deleted, though their AI description and notifications can be edited."
+        })
+
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
   # --- Hydration, Attachment Streaming, Flags, Feedback, Unsubscribe & Send ---
 
   def hydrate_messages(conn, %{"message_ids" => ids}) when is_list(ids) do
@@ -588,6 +631,9 @@ defmodule CennadWeb.ApiController do
   defp parse_flag_mode("remove"), do: :remove
   defp parse_flag_mode("set"), do: :set
   defp parse_flag_mode(_), do: :add
+
+  defp maybe_put_param(map, _key, nil), do: map
+  defp maybe_put_param(map, key, val), do: Map.put(map, key, val)
 
   defp format_changeset_errors(changeset) do
     Ecto.Changeset.traverse_errors(changeset, fn {msg, opts} ->
