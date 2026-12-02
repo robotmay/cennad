@@ -50,7 +50,29 @@ struct SidebarView: View {
                 } label: {
                     Label("Add IMAP Account", systemImage: "plus.circle")
                 }
+                .buttonStyle(.borderless)
             }
+        }
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                Button {
+                    showingAddAccount = true
+                } label: {
+                    Label("Add Account", systemImage: "plus.circle")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                Spacer()
+                if let email = engine.currentUser?.email {
+                    Text(email)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.bar)
         }
         .navigationTitle("Cennad")
         .toolbar {

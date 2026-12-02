@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Testing
 @testable import CennadCore
 
@@ -322,9 +323,19 @@ struct CennadCoreTests {
             urlSession: mockSession
         )
 
-        // 1. Login triggers bootstrap + delta sync + selective non-junk hydration
+        // 1. Verify @Observable tracking fires on `isAuthenticated` from cold unauthenticated state!
+        final class ChangeFlag: @unchecked Sendable { var fired = false }
+        let flag = ChangeFlag()
+        _ = withObservationTracking {
+            engine.isAuthenticated
+        } onChange: {
+            flag.fired = true
+        }
+
+        // 2. Login triggers bootstrap + delta sync + selective non-junk hydration
         try await engine.login(email: "alex@cennad.example", password: "password-12345", registerNew: false)
 
+        #expect(flag.fired == true)
         #expect(engine.isAuthenticated == true)
         #expect(engine.messages.map(\.id) == ["m-1"])
         #expect(serverState.hydratedRequestedIds == [["m-1"]]) // m-junk was NEVER auto-hydrated!

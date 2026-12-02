@@ -4,7 +4,9 @@ import Observation
 @MainActor
 @Observable
 public final class SyncEngine {
+    public var authToken: String?
     public var currentUser: CennadUser?
+    public var isRestoringSession: Bool = false
     public var serverURLString: String
     public var accounts: [MailAccountRecord] = []
     public var categories: [CategoryRecord] = []
@@ -28,7 +30,7 @@ public final class SyncEngine {
     private var wsTask: Task<Void, Never>?
 
     public var isAuthenticated: Bool {
-        currentToken != nil && currentUser != nil
+        authToken != nil && currentUser != nil
     }
 
     public var selectedMessage: StoredMessage? {
@@ -37,7 +39,7 @@ public final class SyncEngine {
     }
 
     private var currentToken: String? {
-        credentials.loadToken(forServer: serverURLString)
+        authToken
     }
 
     public init(
@@ -50,7 +52,25 @@ public final class SyncEngine {
         self.credentials = credentials
         self.serverURLString = serverURLString
         self.urlSession = urlSession
+        self.authToken = credentials.loadToken(forServer: serverURLString)
         reloadFromLocalStore()
+    }
+
+    public func restoreSessionIfAvailable() async {
+        if authToken == nil {
+            authToken = credentials.loadToken(forServer: serverURLString)
+        }
+        guard authToken != nil, currentUser == nil else { return }
+        isRestoringSession = true
+        defer { isRestoringSession = false }
+        do {
+            try await performFullSync()
+            startLiveSocket()
+        } catch CennadAPIError.unauthorized {
+            try? logout()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
     }
 
     private func makeClient() throws -> CennadAPIClient {
@@ -64,12 +84,20 @@ public final class SyncEngine {
 
     public func login(email: String, password: String, registerNew: Bool, deviceName: String = "Cennad Apple Client") async throws {
         let client = try makeClient()
-        let auth = registerNew
-            ? try await client.register(email: email, password: password, deviceName: deviceName)
-            : try await client.login(email: email, password: password, deviceName: deviceName)
+        let auth: AuthSessionResponse
+        if registerNew {
+            do {
+                auth = try await client.register(email: email, password: password, deviceName: deviceName)
+            } catch CennadAPIError.serverError(422, let detail) where detail.contains("has already been taken") {
+                auth = try await client.login(email: email, password: password, deviceName: deviceName)
+            }
+        } else {
+            auth = try await client.login(email: email, password: password, deviceName: deviceName)
+        }
 
         try store.bindToUser(auth.user.id)
         try credentials.saveToken(auth.token, forServer: serverURLString)
+        self.authToken = auth.token
         self.currentUser = auth.user
         self.lastErrorMessage = nil
 
@@ -83,6 +111,7 @@ public final class SyncEngine {
         credentials.deleteToken(forServer: serverURLString)
         try store.wipeAllUserData()
 
+        authToken = nil
         currentUser = nil
         accounts = []
         categories = []

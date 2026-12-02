@@ -6,7 +6,7 @@ struct AccountSetupView: View {
 
     @State private var email: String = ""
     @State private var password: String = ""
-    @State private var registerNew: Bool = true
+    @State private var registerNew: Bool = false
     @State private var busy: Bool = false
     @State private var errorText: String?
 
@@ -91,10 +91,14 @@ struct AddMailAccountSheet: View {
                 Section("Account Identity") {
                     TextField("Display Label (e.g. Fastmail)", text: $label)
                     TextField("Email Address", text: $emailAddress)
+                        .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.emailAddress)
                         #endif
+                        .onChange(of: emailAddress) { _, newVal in
+                            autofillProviderHosts(for: newVal)
+                        }
                 }
 
                 Section("IMAP & SMTP (TLS)") {
@@ -153,5 +157,27 @@ struct AddMailAccountSheet: View {
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 420)
         #endif
+    }
+
+    private func autofillProviderHosts(for email: String) {
+        guard imapHost.isEmpty && smtpHost.isEmpty,
+              let domain = email.split(separator: "@").last?.lowercased() else { return }
+
+        switch domain {
+        case "fastmail.com", "fastmail.fm":
+            imapHost = "imap.fastmail.com"; imapPort = 993
+            smtpHost = "smtp.fastmail.com"; smtpPort = 465
+            if label.isEmpty { label = "Fastmail" }
+        case "icloud.com", "me.com", "mac.com":
+            imapHost = "imap.mail.me.com"; imapPort = 993
+            smtpHost = "smtp.mail.me.com"; smtpPort = 587
+            if label.isEmpty { label = "iCloud" }
+        case "gmail.com", "googlemail.com":
+            imapHost = "imap.gmail.com"; imapPort = 993
+            smtpHost = "smtp.gmail.com"; smtpPort = 465
+            if label.isEmpty { label = "Gmail" }
+        default:
+            break
+        }
     }
 }

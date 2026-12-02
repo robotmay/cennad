@@ -22,7 +22,10 @@ public struct RootSplitView: View {
 
     public var body: some View {
         Group {
-            if engine.isAuthenticated {
+            if engine.isRestoringSession {
+                ProgressView("Restoring Cennad session…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if engine.isAuthenticated {
                 NavigationSplitView {
                     SidebarView(
                         engine: engine,
@@ -52,6 +55,17 @@ public struct RootSplitView: View {
                                 showingCompose = true
                             }
                         )
+                    } else if engine.accounts.isEmpty {
+                        ContentUnavailableView {
+                            Label("Connect Your First Mail Account", systemImage: "tray.and.arrow.down")
+                        } description: {
+                            Text("Add an IMAP/SMTP account to start live True-Origin verification, tracker stripping, and Hetzner AI triage.")
+                        } actions: {
+                            Button("Add IMAP Account") {
+                                showingAddAccount = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
                     } else {
                         ContentUnavailableView(
                             "No Message Selected",
@@ -89,6 +103,9 @@ public struct RootSplitView: View {
             } else {
                 AccountSetupView(engine: engine)
             }
+        }
+        .task {
+            await engine.restoreSessionIfAvailable()
         }
     }
 }
