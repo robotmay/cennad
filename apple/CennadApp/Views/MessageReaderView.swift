@@ -14,7 +14,6 @@ struct MessageReaderView: View {
     let message: StoredMessage
     let onReply: (StoredMessage) -> Void
 
-    @State private var preferPlainText: Bool = false
     @State private var showProvenanceDetails: Bool = false
     @State private var unsubscribeStatus: String?
     @State private var quickLookURL: URL?
@@ -23,14 +22,20 @@ struct MessageReaderView: View {
         !(message.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var senderPrefersPlainText: Bool {
+        engine.prefersPlainText(forSender: message.fromAddress)
+    }
+
     private var showingPlainText: Bool {
-        preferPlainText || !hasHTMLBody
+        senderPrefersPlainText || !hasHTMLBody
     }
 
     private var effectivePlainTextBinding: Binding<Bool> {
         Binding(
             get: { showingPlainText },
-            set: { preferPlainText = $0 }
+            set: { newValue in
+                engine.setPrefersPlainText(newValue, forSender: message.fromAddress)
+            }
         )
     }
 
@@ -339,7 +344,7 @@ private struct ProvenanceHeaderBanner: View {
                 .disabled(!hasHTMLBody)
                 .help(
                     hasHTMLBody
-                        ? "Toggle between sanitized HTML and plain-text email views"
+                        ? "Toggle HTML or Plain Text (saved as default for \(message.fromAddress))"
                         : "This message was sent as plain text only"
                 )
             }

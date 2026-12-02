@@ -123,6 +123,13 @@ public final class MailStore: Sendable {
             }
         }
 
+        migrator.registerMigration("v3_sender_view_preferences") { db in
+            try db.create(table: "sender_view_preferences") { t in
+                t.primaryKey("sender_address", .text)
+                t.column("prefer_plain_text", .boolean).notNull()
+            }
+        }
+
         return migrator
     }
 
@@ -178,6 +185,7 @@ public final class MailStore: Sendable {
     public func wipeAllUserData() throws {
         try dbWriter.write { db in
             try db.execute(sql: "DELETE FROM pending_mutations")
+            try db.execute(sql: "DELETE FROM sender_view_preferences")
             try db.execute(sql: "DELETE FROM messages_fts")
             try db.execute(sql: "DELETE FROM messages")
             try db.execute(sql: "DELETE FROM categories")
@@ -185,6 +193,52 @@ public final class MailStore: Sendable {
             try db.execute(sql: "DELETE FROM kv_meta")
         }
         try dbWriter.vacuum()
+    }
+
+    // MARK: - Per-Sender Format Preferences (HTML vs Plain Text)
+
+    public static func normalizeSenderKey(_ rawAddress: String) -> String {
+        rawAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public func setSenderPrefersPlainText(_ preferPlainText: Bool, forSender rawAddress: String) throws {
+        let key = Self.normalizeSenderKey(rawAddress)
+        guard !key.isEmpty else { return }
+        try dbWriter.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO sender_view_preferences (sender_address, prefer_plain_text)
+                    VALUES (?, ?)
+                    ON CONFLICT(sender_address) DO UPDATE SET prefer_plain_text = excluded.prefer_plain_text
+                    """,
+                arguments: [key, preferPlainText]
+            )
+        }
+    }
+
+    public func senderPrefersPlainText(forSender rawAddress: String) throws -> Bool? {
+        let key = Self.normalizeSenderKey(rawAddress)
+        guard !key.isEmpty else { return nil }
+        return try dbWriter.read { db in
+            try Bool.fetchOne(
+                db,
+                sql: "SELECT prefer_plain_text FROM sender_view_preferences WHERE sender_address = ?",
+                arguments: [key]
+            )
+        }
+    }
+
+    public func allSenderViewPreferences() throws -> [String: Bool] {
+        try dbWriter.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT sender_address, prefer_plain_text FROM sender_view_preferences")
+            var map: [String: Bool] = [:]
+            for row in rows {
+                let addr: String = row["sender_address"]
+                let pref: Bool = row["prefer_plain_text"]
+                map[addr] = pref
+            }
+            return map
+        }
     }
 
     // MARK: - Sync Cursor

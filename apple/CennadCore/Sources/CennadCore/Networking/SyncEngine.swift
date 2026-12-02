@@ -29,6 +29,8 @@ public final class SyncEngine {
     /// Per-attachment cached binary payloads (`["\(messageId):\(partId)": Data]`) for inline viewing.
     public var loadedAttachments: [String: Data] = [:]
     public var loadingAttachmentKeys: Set<String> = []
+    /// Per-sender persisted HTML vs Plain Text reader preference (`[normalizedEmail: preferPlainText]`).
+    public var senderPlainTextPreferences: [String: Bool] = [:]
 
     public let store: MailStore
     public let credentials: any CredentialStore
@@ -149,6 +151,7 @@ public final class SyncEngine {
         loadedRemoteImages = [:]
         loadedAttachments = [:]
         loadingAttachmentKeys = []
+        senderPlainTextPreferences = [:]
         playbook = nil
         blockingRules = []
         privacyStats = PrivacyStatsResponse()
@@ -329,6 +332,18 @@ public final class SyncEngine {
         }
     }
 
+    public func prefersPlainText(forSender rawAddress: String) -> Bool {
+        let key = MailStore.normalizeSenderKey(rawAddress)
+        return senderPlainTextPreferences[key] ?? false
+    }
+
+    public func setPrefersPlainText(_ preferPlainText: Bool, forSender rawAddress: String) {
+        let key = MailStore.normalizeSenderKey(rawAddress)
+        guard !key.isEmpty else { return }
+        senderPlainTextPreferences[key] = preferPlainText
+        try? store.setSenderPrefersPlainText(preferPlainText, forSender: key)
+    }
+
     // MARK: - Accounts, Custom Categories, Privacy & Playbook
 
     public func addMailAccount(_ payload: CennadAPIClient.CreateAccountPayload) async throws {
@@ -456,6 +471,7 @@ public final class SyncEngine {
     public func reloadFromLocalStore() {
         accounts = (try? store.listAccounts()) ?? []
         categories = (try? store.listCategories()) ?? []
+        senderPlainTextPreferences = (try? store.allSenderViewPreferences()) ?? [:]
         if let counts = try? store.sidebarCounts() {
             categoryCounts = counts.byCategory
             totalNonJunkCount = counts.nonJunk

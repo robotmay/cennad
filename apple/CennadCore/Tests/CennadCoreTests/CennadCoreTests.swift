@@ -90,7 +90,7 @@ struct CennadCoreTests {
     }
 
     @Test("Secure multi-user isolation & SQLite VACUUM page scrubbing on user switch / logout")
-    func multiUserSwitchAndVacuumScrubsDiskBytes() throws {
+    func multiUserSwitchAndVacuumScrubsDiskBytes() async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -110,6 +110,14 @@ struct CennadCoreTests {
             )
         ])
         try store.applyLocalFlagUpdate(messageId: "msg-alice-1", mode: "add", flags: ["\\Flagged"], queueOffline: true)
+        try store.setSenderPrefersPlainText(true, forSender: "  News@Wales.org ")
+        #expect(try store.senderPrefersPlainText(forSender: "news@wales.org") == true)
+        #expect(try store.senderPrefersPlainText(forSender: "other@wales.org") == nil)
+
+        // Re-opening a fresh SyncEngine loads persisted per-sender view preferences immediately
+        let reopenedEngine = await MainActor.run { SyncEngine(store: store, credentials: InMemoryCredentialStore()) }
+        #expect(await MainActor.run { reopenedEngine.prefersPlainText(forSender: "NEWS@wales.org") } == true)
+        #expect(await MainActor.run { reopenedEngine.prefersPlainText(forSender: "other@wales.org") } == false)
 
         #expect(try store.listMessages(categorySlug: "personal").count == 1)
         #expect(try store.searchMessages(query: "CANARY").count == 1)
@@ -123,6 +131,7 @@ struct CennadCoreTests {
         #expect(try store.listMessages(categorySlug: "personal").isEmpty)
         #expect(try store.searchMessages(query: "CANARY").isEmpty)
         #expect(try store.listPendingMutations().isEmpty)
+        #expect(try store.allSenderViewPreferences().isEmpty)
 
         // Verify SQLite file + WAL after checkpoint/VACUUM does not retain Alice's secret canary bytes
         let rawSQLiteBytes = try Data(contentsOf: URL(fileURLWithPath: dbPath))
