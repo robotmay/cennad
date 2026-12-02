@@ -89,6 +89,15 @@ public final class CennadAPIClient: Sendable {
         return try await requestJSON(method: "POST", path: "/api/v1/auth/login", token: nil, body: body)
     }
 
+    public func logoutRemote(token: String) async throws {
+        _ = try await rawRequest(
+            method: "POST",
+            path: "/api/v1/auth/logout",
+            token: token,
+            bodyData: Data("{}".utf8)
+        )
+    }
+
     // MARK: - Sync & Hydration
 
     public func bootstrap(token: String) async throws -> BootstrapResponse {

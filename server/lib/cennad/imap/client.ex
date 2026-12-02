@@ -7,6 +7,9 @@ defmodule Cennad.IMAP.Client do
   """
 
   alias Cennad.IMAP.{Transport, Wire}
+  alias Cennad.Privacy.ImageProxy
+
+  @compile_env Mix.env()
 
   @enforce_keys [:transport, :socket]
   defstruct [
@@ -100,29 +103,40 @@ defmodule Cennad.IMAP.Client do
 
     connect_opts = [host: host, port: port, transport: transport, timeout: 10_000]
 
-    case connect(connect_opts) do
-      {:ok, client} ->
-        try do
-          with {:ok, client} <- login(client, username, password),
-               {:ok, _client, info} <- select(client, "INBOX") do
-            {:ok, info}
-          else
-            {:error, {:imap_command_failed, :no, text}} ->
-              {:error,
-               "IMAP authentication failed (#{text}). Check your IMAP email and password."}
+    with :ok <- ImageProxy.validate_mail_endpoint(host, port, [993, 143]) do
+      case connect(connect_opts) do
+        {:ok, client} ->
+          try do
+            with {:ok, client} <- login(client, username, password),
+                 {:ok, _client, info} <- select(client, "INBOX") do
+              {:ok, info}
+            else
+              {:error, {:imap_command_failed, :no, text}} ->
+                {:error,
+                 "IMAP authentication failed (#{text}). Check your IMAP email and password."}
 
-            {:error, {:imap_command_failed, _status, text}} ->
-              {:error, "IMAP server rejected login: #{text}"}
+              {:error, {:imap_command_failed, _status, text}} ->
+                {:error, "IMAP server rejected login: #{text}"}
 
-            {:error, reason} ->
-              {:error, "IMAP verification failed: #{format_conn_error(reason, host, port)}"}
+              {:error, reason} ->
+                {:error, "IMAP verification failed: #{format_conn_error(reason, host, port)}"}
+            end
+          after
+            close(client)
           end
-        after
-          close(client)
-        end
 
-      {:error, reason} ->
-        {:error, format_conn_error(reason, host, port)}
+        {:error, reason} ->
+          {:error, format_conn_error(reason, host, port)}
+      end
+    else
+      {:error, :disallowed_mail_port} ->
+        {:error, "Unsupported IMAP port #{port}. Use port 993 (IMAPS) or 143."}
+
+      {:error, :private_ip_blocked} ->
+        {:error, "Private or loopback IMAP server addresses are not permitted."}
+
+      {:error, _} ->
+        {:error, "Could not resolve or validate IMAP server '#{host}'."}
     end
   end
 
@@ -131,7 +145,7 @@ defmodule Cennad.IMAP.Client do
       custom = Application.get_env(:cennad, :imap_transport) ->
         custom
 
-      Mix.env() == :test and host in ["127.0.0.1", "localhost"] ->
+      @compile_env == :test and host in ["127.0.0.1", "localhost"] ->
         Transport.TCP
 
       true ->
@@ -222,19 +236,23 @@ defmodule Cennad.IMAP.Client do
   def uid_store_flags(%__MODULE__{} = client, [], _op, _flags), do: {:ok, client}
 
   def uid_store_flags(%__MODULE__{} = client, uids, op, flags) when is_list(flags) do
-    mode =
-      case op do
-        :add -> "+FLAGS.SILENT"
-        :remove -> "-FLAGS.SILENT"
-        :set -> "FLAGS.SILENT"
+    if Enum.all?(flags, &Wire.valid_flag_atom?/1) do
+      mode =
+        case op do
+          :add -> "+FLAGS.SILENT"
+          :remove -> "-FLAGS.SILENT"
+          :set -> "FLAGS.SILENT"
+        end
+
+      flags_str = "(" <> Enum.join(flags, " ") <> ")"
+      cmd = "UID STORE #{format_uid_set(uids)} #{mode} #{flags_str}"
+
+      case execute_command(client, cmd) do
+        {:ok, client, _untagged, _text} -> {:ok, client}
+        {:error, reason, _client} -> {:error, reason}
       end
-
-    flags_str = "(" <> Enum.join(flags, " ") <> ")"
-    cmd = "UID STORE #{format_uid_set(uids)} #{mode} #{flags_str}"
-
-    case execute_command(client, cmd) do
-      {:ok, client, _untagged, _text} -> {:ok, client}
-      {:error, reason, _client} -> {:error, reason}
+    else
+      {:error, :invalid_imap_flag}
     end
   end
 

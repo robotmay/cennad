@@ -96,6 +96,10 @@ struct MessageReaderView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .quickLookPreview($quickLookURL)
+        .onDisappear {
+            quickLookURL = nil
+            MailStore.purgeQuickLookTempFiles()
+        }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {

@@ -17,25 +17,31 @@ defmodule CennadWeb.ApiController do
   end
 
   def register(conn, %{"email" => email, "password" => password} = params) do
-    case Accounts.register_user(%{email: email, password: password}) do
-      {:ok, user} ->
-        {:ok, token, _} =
-          Accounts.issue_api_token(user,
-            device_name: params["device_name"],
-            apns_token: params["apns_token"]
-          )
+    if System.get_env("CENNAD_ALLOW_REGISTRATION", "true") in ["false", "0"] do
+      conn
+      |> put_status(:forbidden)
+      |> json(%{error: "New user registration is disabled on this server."})
+    else
+      case Accounts.register_user(%{email: email, password: password}) do
+        {:ok, user} ->
+          {:ok, token, _} =
+            Accounts.issue_api_token(user,
+              device_name: params["device_name"],
+              apns_token: params["apns_token"]
+            )
 
-        conn
-        |> put_status(:created)
-        |> json(%{
-          user: %{id: user.id, email: user.email, sync_seq: user.next_sync_seq},
-          token: token
-        })
+          conn
+          |> put_status(:created)
+          |> json(%{
+            user: %{id: user.id, email: user.email, sync_seq: user.next_sync_seq},
+            token: token
+          })
 
-      {:error, changeset} ->
-        conn
-        |> put_status(:unprocessable_entity)
-        |> json(%{errors: format_changeset_errors(changeset)})
+        {:error, changeset} ->
+          conn
+          |> put_status(:unprocessable_entity)
+          |> json(%{errors: format_changeset_errors(changeset)})
+      end
     end
   end
 
@@ -62,6 +68,15 @@ defmodule CennadWeb.ApiController do
         |> put_status(:unauthorized)
         |> json(%{error: "invalid_credentials"})
     end
+  end
+
+  def logout(conn, _params) do
+    case get_req_header(conn, "authorization") do
+      ["Bearer " <> token] -> Accounts.revoke_api_token(String.trim(token))
+      _ -> :ok
+    end
+
+    send_resp(conn, 204, "")
   end
 
   # --- Bootstrap & Delta Sync ---
@@ -125,15 +140,29 @@ defmodule CennadWeb.ApiController do
     password = to_string(params["password"] || "")
 
     verify_result =
-      if params["skip_verify"] == true do
-        {:ok, %{}}
-      else
-        Cennad.IMAP.Client.verify_credentials(
-          host: imap_host,
-          port: imap_port,
-          username: username,
-          password: password
-        )
+      with :ok <-
+             map_mail_endpoint_error(
+               ImageProxy.validate_mail_endpoint(imap_host, imap_port, [993, 143]),
+               "IMAP",
+               imap_port
+             ),
+           :ok <-
+             map_mail_endpoint_error(
+               ImageProxy.validate_mail_endpoint(smtp_host, smtp_port, [465, 587]),
+               "SMTP",
+               smtp_port
+             ) do
+        if params["skip_verify"] == true and
+             Application.get_env(:cennad, :allow_local_mail_endpoints, false) do
+          {:ok, %{}}
+        else
+          Cennad.IMAP.Client.verify_credentials(
+            host: imap_host,
+            port: imap_port,
+            username: username,
+            password: password
+          )
+        end
       end
 
     case verify_result do
@@ -206,12 +235,28 @@ defmodule CennadWeb.ApiController do
           _ -> existing.encrypted_credentials["password"]
         end
 
-      case Cennad.IMAP.Client.verify_credentials(
-             host: imap_host,
-             port: imap_port,
-             username: username,
-             password: password
-           ) do
+      verify_update =
+        with :ok <-
+               map_mail_endpoint_error(
+                 ImageProxy.validate_mail_endpoint(imap_host, imap_port, [993, 143]),
+                 "IMAP",
+                 imap_port
+               ),
+             :ok <-
+               map_mail_endpoint_error(
+                 ImageProxy.validate_mail_endpoint(smtp_host, smtp_port, [465, 587]),
+                 "SMTP",
+                 smtp_port
+               ) do
+          Cennad.IMAP.Client.verify_credentials(
+            host: imap_host,
+            port: imap_port,
+            username: username,
+            password: password
+          )
+        end
+
+      case verify_update do
         {:error, human_error} ->
           conn
           |> put_status(:unprocessable_entity)
@@ -352,16 +397,20 @@ defmodule CennadWeb.ApiController do
   def download_attachment(conn, %{"id" => msg_id, "part_id" => part_id}) do
     user_id = conn.assigns.user_id
 
-    with {:ok, _} <- Ecto.UUID.cast(msg_id),
-         %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
-         {:ok, raw_part} when is_binary(raw_part) <-
-           Runtime.fetch_part(user_id, msg.account_id, msg.mailbox, msg.uid, part_id) do
-      conn
-      |> put_resp_content_type("application/octet-stream")
-      |> send_resp(200, raw_part)
+    if not Cennad.IMAP.Wire.valid_part_spec?(part_id) do
+      conn |> put_status(:bad_request) |> json(%{error: "invalid_part_id"})
     else
-      _ ->
-        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+      with {:ok, _} <- Ecto.UUID.cast(msg_id),
+           %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
+           {:ok, raw_part} when is_binary(raw_part) <-
+             Runtime.fetch_part(user_id, msg.account_id, msg.mailbox, msg.uid, part_id) do
+        conn
+        |> put_resp_content_type("application/octet-stream")
+        |> send_resp(200, raw_part)
+      else
+        _ ->
+          conn |> put_status(:not_found) |> json(%{error: "not_found"})
+      end
     end
   end
 
@@ -370,40 +419,44 @@ defmodule CennadWeb.ApiController do
     user_id = conn.assigns.user_id
     mode = parse_flag_mode(mode_str)
 
-    with {:ok, _} <- Ecto.UUID.cast(msg_id),
-         %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
-         {:ok, :ok} <-
-           Runtime.store_flags(user_id, msg.account_id, msg.mailbox, [msg.uid], mode, flags) do
-      new_flags =
-        case mode do
-          :add -> Enum.uniq(msg.flags ++ flags)
-          :remove -> msg.flags -- flags
-          :set -> flags
-        end
-
-      {:ok, updated} =
-        Mail.upsert_message_metadata(user_id, %{
-          account_id: msg.account_id,
-          mailbox: msg.mailbox,
-          uid: msg.uid,
-          uid_validity: msg.uid_validity,
-          category_id: msg.category_id,
-          flags: new_flags,
-          encrypted_envelope: msg.encrypted_envelope,
-          priority: msg.priority,
-          spam_score: msg.spam_score,
-          triage_status: msg.triage_status,
-          ai_model: msg.ai_model,
-          ai_reasoning_encrypted: msg.ai_reasoning_encrypted,
-          provenance: msg.provenance,
-          tracker_count: msg.tracker_count
-        })
-
-      categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
-      json(conn, %{message: Ingest.serialize_message_metadata(updated, categories_map)})
+    if not Enum.all?(flags, &Cennad.IMAP.Wire.valid_flag_atom?/1) do
+      conn |> put_status(:unprocessable_entity) |> json(%{error: "invalid_imap_flag"})
     else
-      _ ->
-        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+      with {:ok, _} <- Ecto.UUID.cast(msg_id),
+           %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
+           {:ok, :ok} <-
+             Runtime.store_flags(user_id, msg.account_id, msg.mailbox, [msg.uid], mode, flags) do
+        new_flags =
+          case mode do
+            :add -> Enum.uniq(msg.flags ++ flags)
+            :remove -> msg.flags -- flags
+            :set -> flags
+          end
+
+        {:ok, updated} =
+          Mail.upsert_message_metadata(user_id, %{
+            account_id: msg.account_id,
+            mailbox: msg.mailbox,
+            uid: msg.uid,
+            uid_validity: msg.uid_validity,
+            category_id: msg.category_id,
+            flags: new_flags,
+            encrypted_envelope: msg.encrypted_envelope,
+            priority: msg.priority,
+            spam_score: msg.spam_score,
+            triage_status: msg.triage_status,
+            ai_model: msg.ai_model,
+            ai_reasoning_encrypted: msg.ai_reasoning_encrypted,
+            provenance: msg.provenance,
+            tracker_count: msg.tracker_count
+          })
+
+        categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+        json(conn, %{message: Ingest.serialize_message_metadata(updated, categories_map)})
+      else
+        _ ->
+          conn |> put_status(:not_found) |> json(%{error: "not_found"})
+      end
     end
   end
 
@@ -456,11 +509,19 @@ defmodule CennadWeb.ApiController do
     with {:ok, _} <- Ecto.UUID.cast(msg_id),
          %Message{unsubscribe_info: %{"url" => url, "one_click" => true}} <-
            Repo.get(Message, msg_id, user_id: user_id),
-         :ok <- ImageProxy.validate_public_url(url),
+         {:ok, %{uri: uri, host: host, pinned_ip: pinned_ip}} <-
+           ImageProxy.resolve_validated_public_target(url),
+         pinned_host = format_pinned_ip(pinned_ip),
+         pinned_url = URI.to_string(%{uri | host: pinned_host}),
          {:ok, %Req.Response{status: status}} when status in 200..299 <-
-           Req.post(url,
+           Req.post(pinned_url,
              body: "List-Unsubscribe=One-Click",
-             headers: [{"content-type", "application/x-www-form-urlencoded"}],
+             connect_options: [hostname: host],
+             headers: [
+               {"host", host},
+               {"content-type", "application/x-www-form-urlencoded"}
+             ],
+             receive_timeout: 10_000,
              redirect: false
            ) do
       json(conn, %{status: "unsubscribed"})
@@ -662,6 +723,20 @@ defmodule CennadWeb.ApiController do
   defp parse_flag_mode("remove"), do: :remove
   defp parse_flag_mode("set"), do: :set
   defp parse_flag_mode(_), do: :add
+
+  defp map_mail_endpoint_error(:ok, _proto, _port), do: :ok
+
+  defp map_mail_endpoint_error({:error, :disallowed_mail_port}, proto, port),
+    do: {:error, "Unsupported #{proto} port #{port}."}
+
+  defp map_mail_endpoint_error({:error, :private_ip_blocked}, proto, _port),
+    do: {:error, "Private or loopback #{proto} server addresses are not permitted."}
+
+  defp map_mail_endpoint_error({:error, _}, proto, _port),
+    do: {:error, "Invalid or unresolvable #{proto} server hostname."}
+
+  defp format_pinned_ip({_, _, _, _} = v4), do: :inet.ntoa(v4) |> to_string()
+  defp format_pinned_ip(v6), do: "[#{:inet.ntoa(v6)}]"
 
   defp maybe_put_param(map, _key, nil), do: map
   defp maybe_put_param(map, key, val), do: Map.put(map, key, val)

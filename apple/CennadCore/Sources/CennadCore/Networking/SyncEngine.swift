@@ -143,6 +143,9 @@ public final class SyncEngine {
     public func logout() throws {
         wsTask?.cancel()
         wsTask = nil
+        if let oldToken = authToken, let client = try? makeClient() {
+            Task { try? await client.logoutRemote(token: oldToken) }
+        }
         credentials.deleteToken(forServer: serverURLString)
         try store.wipeAllUserData()
 

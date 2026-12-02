@@ -59,12 +59,23 @@ if config_env() == :prod do
   maybe_ipv6 = if System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: []
 
   config :cennad, Cennad.Repo,
-    # ssl: true,
+    ssl: System.get_env("DATABASE_SSL") in ~w(true 1),
     url: database_url,
     pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
-    # For machines with several cores, consider starting multiple pools of `pool_size`
-    # pool_count: 4,
     socket_options: maybe_ipv6
+
+  vault_key =
+    System.get_env("VAULT_KEY") ||
+      raise """
+      environment variable VAULT_KEY is missing.
+      Set a dedicated 32+ byte secret (separate from SECRET_KEY_BASE) for AES-256-GCM Vault encryption.
+      """
+
+  config :cennad, :vault_key, vault_key
+
+  if blind_key = System.get_env("BLIND_INDEX_KEY") do
+    config :cennad, :blind_index_key, blind_key
+  end
 
   # The secret key base is used to sign/encrypt cookies and other secrets.
   # A default value is used in config/dev.exs and config/test.exs but you

@@ -60,38 +60,42 @@ defmodule Cennad.Runtime.ImapCommandWorker do
   end
 
   def handle_call({:fetch_part, _user_id, {mailbox, uid, part_spec}}, _from, state) do
-    up_spec = String.upcase(part_spec)
+    if not Cennad.IMAP.Wire.valid_part_spec?(part_spec) do
+      {:reply, {:error, :invalid_part_spec}, state, :hibernate}
+    else
+      up_spec = String.upcase(part_spec)
 
-    items = [
-      "UID",
-      "BODY.PEEK[#{part_spec}]",
-      "BODY.PEEK[#{part_spec}.MIME]",
-      "BODY.PEEK[HEADER]"
-    ]
+      items = [
+        "UID",
+        "BODY.PEEK[#{part_spec}]",
+        "BODY.PEEK[#{part_spec}.MIME]",
+        "BODY.PEEK[HEADER]"
+      ]
 
-    run_with_mailbox(state, mailbox, fn client ->
-      case Client.uid_fetch(client, [uid], items) do
-        {:ok, client, [msg | _]} ->
-          raw_part = get_in(msg, [:bodies, "BODY[#{up_spec}]"])
-          mime_hdr = get_in(msg, [:bodies, "BODY[#{up_spec}.MIME]"])
-          top_hdr = if part_spec == "1", do: get_in(msg, [:bodies, "BODY[HEADER]"]), else: nil
+      run_with_mailbox(state, mailbox, fn client ->
+        case Client.uid_fetch(client, [uid], items) do
+          {:ok, client, [msg | _]} ->
+            raw_part = get_in(msg, [:bodies, "BODY[#{up_spec}]"])
+            mime_hdr = get_in(msg, [:bodies, "BODY[#{up_spec}.MIME]"])
+            top_hdr = if part_spec == "1", do: get_in(msg, [:bodies, "BODY[HEADER]"]), else: nil
 
-          decoded =
-            if is_binary(raw_part) do
-              Cennad.MIME.decode_fetched_part(raw_part, mime_hdr, top_hdr)
-            else
-              nil
-            end
+            decoded =
+              if is_binary(raw_part) do
+                Cennad.MIME.decode_fetched_part(raw_part, mime_hdr, top_hdr)
+              else
+                nil
+              end
 
-          {:ok, client, decoded}
+            {:ok, client, decoded}
 
-        {:ok, client, []} ->
-          {:ok, client, nil}
+          {:ok, client, []} ->
+            {:ok, client, nil}
 
-        {:error, reason} ->
-          {:error, reason}
-      end
-    end)
+          {:error, reason} ->
+            {:error, reason}
+        end
+      end)
+    end
   end
 
   def handle_call({:store_flags, _user_id, {mailbox, uids, mode, flags}}, _from, state) do

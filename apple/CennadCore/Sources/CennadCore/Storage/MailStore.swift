@@ -20,6 +20,12 @@ public final class MailStore: Sendable {
             let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             self.dbWriter = try DatabasePool(path: path, configuration: config)
+            #if os(iOS)
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: path
+            )
+            #endif
         } else {
             self.dbWriter = try DatabaseQueue()
         }
@@ -193,6 +199,13 @@ public final class MailStore: Sendable {
             try db.execute(sql: "DELETE FROM kv_meta")
         }
         try dbWriter.vacuum()
+        Self.purgeQuickLookTempFiles()
+    }
+
+    public static func purgeQuickLookTempFiles() {
+        let previewDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CennadInlinePreview", isDirectory: true)
+        try? FileManager.default.removeItem(at: previewDir)
     }
 
     // MARK: - Per-Sender & General Synced Client Preferences

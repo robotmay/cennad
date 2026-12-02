@@ -43,6 +43,28 @@ defmodule Cennad.IMAP.Wire do
   end
 
   @doc """
+  Validates an IMAP flag atom (`\\Seen`, `\\Flagged`, `$NotJunk`, etc.) to prevent
+  CR/LF or parenthesized IMAP command injection inside `UID STORE`.
+  """
+  @spec valid_flag_atom?(term()) :: boolean()
+  def valid_flag_atom?(flag) when is_binary(flag) do
+    Regex.match?(~r/\A\\?[A-Za-z0-9_$-]{1,64}\z/, flag)
+  end
+
+  def valid_flag_atom?(_), do: false
+
+  @doc """
+  Validates an IMAP MIME section number (`"1"`, `"1.2"`, `"2.1.3"`) to prevent
+  command or item-list injection inside `BODY.PEEK[...]`.
+  """
+  @spec valid_part_spec?(term()) :: boolean()
+  def valid_part_spec?(spec) when is_binary(spec) do
+    Regex.match?(~r/\A\d+(?:\.\d+){0,15}\z/, spec)
+  end
+
+  def valid_part_spec?(_), do: false
+
+  @doc """
   Extracts all complete IMAP responses from `buffer`, returning `{frames, rest_buffer}`.
   If a response declares a `{N}` literal whose bytes have not all arrived yet, leaves
   the entire incomplete response in `rest_buffer`.

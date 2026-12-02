@@ -11,24 +11,71 @@ defmodule Cennad.Privacy.TrackerInspector do
   alias Cennad.Provenance
   alias Cennad.Privacy.ImageProxy
 
-  @dangerous_tags MapSet.new([
-                    "script",
-                    "iframe",
-                    "frame",
-                    "frameset",
-                    "object",
-                    "embed",
-                    "applet",
-                    "form",
-                    "input",
-                    "button",
-                    "select",
-                    "textarea",
-                    "base",
-                    "video",
-                    "audio",
-                    "source"
-                  ])
+  @allowed_tags MapSet.new([
+                  "html",
+                  "head",
+                  "body",
+                  "div",
+                  "span",
+                  "p",
+                  "br",
+                  "hr",
+                  "a",
+                  "img",
+                  "table",
+                  "thead",
+                  "tbody",
+                  "tfoot",
+                  "tr",
+                  "td",
+                  "th",
+                  "caption",
+                  "colgroup",
+                  "col",
+                  "ul",
+                  "ol",
+                  "li",
+                  "dl",
+                  "dt",
+                  "dd",
+                  "h1",
+                  "h2",
+                  "h3",
+                  "h4",
+                  "h5",
+                  "h6",
+                  "blockquote",
+                  "pre",
+                  "code",
+                  "b",
+                  "strong",
+                  "i",
+                  "em",
+                  "u",
+                  "s",
+                  "del",
+                  "ins",
+                  "sub",
+                  "sup",
+                  "small",
+                  "mark",
+                  "abbr",
+                  "time",
+                  "section",
+                  "article",
+                  "header",
+                  "footer",
+                  "main",
+                  "nav",
+                  "aside",
+                  "figure",
+                  "figcaption",
+                  "details",
+                  "summary",
+                  "center",
+                  "font",
+                  "style"
+                ])
 
   @tracking_params MapSet.new([
                      "utm_source",
@@ -175,15 +222,13 @@ defmodule Cennad.Privacy.TrackerInspector do
     lower_tag = String.downcase(tag)
 
     cond do
-      MapSet.member?(@dangerous_tags, lower_tag) ->
-        {:drop, acc}
-
-      lower_tag == "meta" and meta_refresh?(attrs) ->
-        {:drop, acc}
-
       lower_tag == "link" ->
         # External stylesheets leak recipient IP and enable CSS beacons
         acc = maybe_record_external_link_beacon(attrs, acc)
+        {:drop, acc}
+
+      not MapSet.member?(@allowed_tags, lower_tag) ->
+        # Strict allowlist: drops <script>, <iframe>, <svg>, <math>, <picture>, <form>, <meta>, <base>, etc.
         {:drop, acc}
 
       lower_tag == "style" ->
@@ -509,13 +554,19 @@ defmodule Cennad.Privacy.TrackerInspector do
   end
 
   defp sanitize_css(css, acc) when is_binary(css) do
+    # Strip CSS comments and backslash escapes first so `\75rl(...)` or `u/**/rl(...)` cannot evade inspection
+    normalized_css =
+      css
+      |> String.replace(~r/\/\*[\s\S]*?\*\//, "")
+      |> String.replace("\\", "")
+
     # Detect any remote url(...) or @import beacons before stripping them
     urls =
-      Regex.scan(~r/url\(\s*['"]?(https?:\/\/[^'")\s]+)['"]?\s*\)/i, css)
+      Regex.scan(~r/url\(\s*['"]?(https?:\/\/[^'")\s]+)['"]?\s*\)/i, normalized_css)
       |> Enum.map(fn [_, u] -> u end)
 
     imports =
-      Regex.scan(~r/@import\s+(?:url\()?['"]?(https?:\/\/[^'");\s]+)['"]?\)?/i, css)
+      Regex.scan(~r/@import\s+(?:url\()?['"]?(https?:\/\/[^'");\s]+)['"]?\)?/i, normalized_css)
       |> Enum.map(fn [_, u] -> u end)
 
     acc =
@@ -524,10 +575,11 @@ defmodule Cennad.Privacy.TrackerInspector do
       end)
 
     clean =
-      css
+      normalized_css
       |> String.replace(~r/@import[^;]+;?/i, "")
       |> String.replace(~r/url\(\s*['"]?(?!data:image\/(?:png|jpeg|gif|webp))[^)]*\)/i, "none")
       |> String.replace(~r/expression\s*\([^)]*\)/i, "none")
+      |> String.replace(~r/position\s*:\s*fixed/i, "position: static")
 
     {clean, acc}
   end
@@ -574,13 +626,6 @@ defmodule Cennad.Privacy.TrackerInspector do
     }
 
     %{acc | detections: [det | acc.detections]}
-  end
-
-  defp meta_refresh?(attrs) do
-    case get_attr(attrs, "http-equiv") do
-      v when is_binary(v) -> String.downcase(String.trim(v)) == "refresh"
-      _ -> false
-    end
   end
 
   defp dangerous_scheme?(val) when is_binary(val) do

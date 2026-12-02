@@ -5,6 +5,10 @@ defmodule CennadWeb.Router do
     plug :accepts, ["json"]
   end
 
+  pipeline :auth_rate_limited do
+    plug CennadWeb.Plugs.AuthRateLimiter
+  end
+
   pipeline :authenticated do
     plug CennadWeb.Plugs.RequireAuth
   end
@@ -13,6 +17,11 @@ defmodule CennadWeb.Router do
     pipe_through :api
 
     get "/health", ApiController, :health
+  end
+
+  scope "/api/v1", CennadWeb do
+    pipe_through [:api, :auth_rate_limited]
+
     post "/auth/register", ApiController, :register
     post "/auth/login", ApiController, :login
   end
@@ -20,6 +29,7 @@ defmodule CennadWeb.Router do
   scope "/api/v1", CennadWeb do
     pipe_through [:api, :authenticated]
 
+    post "/auth/logout", ApiController, :logout
     get "/bootstrap", ApiController, :bootstrap
     get "/sync", ApiController, :sync
 

@@ -44,7 +44,11 @@ defmodule Cennad.AiTriageAndLearningTest do
               ]
             }
           else
-            [_, email_block] = Regex.run(~r/<email_content>(.*)<\/email_content>/s, usr)
+            [_, email_block] =
+              Regex.run(
+                ~r/<email_content(?:_[a-f0-9]+)?>(.*)<\/email_content(?:_[a-f0-9]+)?>/s,
+                usr
+              )
 
             is_spam =
               String.contains?(String.downcase(email_block), [

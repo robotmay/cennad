@@ -17,14 +17,18 @@ public final class KeychainCredentialStore: CredentialStore, Sendable {
     public func saveToken(_ token: String, forServer serverURL: String) throws {
         deleteToken(forServer: serverURL)
         let data = Data(token.utf8)
-        var query: [String: Any] = [
+        let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: serverURL,
-            kSecValueData as String: data
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
         ]
-        #if os(iOS)
-        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        #if os(macOS)
+        var dpQuery = query
+        dpQuery[kSecUseDataProtectionKeychain as String] = true
+        let dpStatus = SecItemAdd(dpQuery as CFDictionary, nil)
+        if dpStatus == errSecSuccess { return }
         #endif
         let status = SecItemAdd(query as CFDictionary, nil)
         guard status == errSecSuccess else {
@@ -33,26 +37,40 @@ public final class KeychainCredentialStore: CredentialStore, Sendable {
     }
 
     public func loadToken(forServer serverURL: String) -> String? {
-        let query: [String: Any] = [
+        let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: serverURL,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
+        #if os(macOS)
+        var dpQuery = baseQuery
+        dpQuery[kSecUseDataProtectionKeychain as String] = true
+        var dpResult: AnyObject?
+        if SecItemCopyMatching(dpQuery as CFDictionary, &dpResult) == errSecSuccess,
+           let data = dpResult as? Data {
+            return String(data: data, encoding: .utf8)
+        }
+        #endif
         var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = SecItemCopyMatching(baseQuery as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
     public func deleteToken(forServer serverURL: String) {
-        let query: [String: Any] = [
+        let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: serverURL
         ]
-        SecItemDelete(query as CFDictionary)
+        #if os(macOS)
+        var dpQuery = baseQuery
+        dpQuery[kSecUseDataProtectionKeychain as String] = true
+        SecItemDelete(dpQuery as CFDictionary)
+        #endif
+        SecItemDelete(baseQuery as CFDictionary)
     }
 }
 

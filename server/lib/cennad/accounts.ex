@@ -10,6 +10,7 @@ defmodule Cennad.Accounts do
   alias Cennad.{Repo, Runtime}
 
   @api_context "api"
+  @token_max_age_days 90
 
   @spec register_user(map()) :: {:ok, User.t()} | {:error, Ecto.Changeset.t()}
   def register_user(attrs) when is_map(attrs) do
@@ -78,7 +79,9 @@ defmodule Cennad.Accounts do
       query =
         from t in UserToken,
           join: u in assoc(t, :user),
-          where: t.context == ^@api_context and t.token_hash == ^token_hash,
+          where:
+            t.context == ^@api_context and t.token_hash == ^token_hash and
+              t.inserted_at > ago(@token_max_age_days, "day"),
           select: u
 
       case Repo.one(query) do
@@ -87,6 +90,22 @@ defmodule Cennad.Accounts do
       end
     else
       _ -> :error
+    end
+  end
+
+  @spec revoke_api_token(String.t()) :: :ok
+  def revoke_api_token(encoded_token) when is_binary(encoded_token) do
+    case Base.url_decode64(encoded_token, padding: false) do
+      {:ok, raw_bytes} ->
+        token_hash = :crypto.hash(:sha256, raw_bytes)
+
+        from(t in UserToken, where: t.context == ^@api_context and t.token_hash == ^token_hash)
+        |> Repo.delete_all()
+
+        :ok
+
+      _ ->
+        :ok
     end
   end
 

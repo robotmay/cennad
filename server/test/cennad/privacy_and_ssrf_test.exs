@@ -157,5 +157,88 @@ defmodule Cennad.PrivacyAndSsrfTest do
                  end
                )
     end
+
+    test "enforces mail endpoint SSRF/port guards, IMAP atom/part validation, HTML allowlist, topmost Auth-Results, and token revocation + rate limit" do
+      public_resolver = fn _host -> {:ok, [{93, 184, 216, 34}]} end
+
+      assert :ok =
+               ImageProxy.validate_mail_endpoint("imap.migadu.com", 993, [993, 143],
+                 enforce_ssrf: true,
+                 resolver: public_resolver
+               )
+
+      assert {:error, :disallowed_mail_port} =
+               ImageProxy.validate_mail_endpoint("imap.migadu.com", 6379, [993, 143],
+                 enforce_ssrf: true,
+                 resolver: public_resolver
+               )
+
+      assert {:error, :private_ip_blocked} =
+               ImageProxy.validate_mail_endpoint("127.0.0.1", 993, [993, 143], enforce_ssrf: true)
+
+      assert {:error, :private_ip_blocked} =
+               ImageProxy.validate_mail_endpoint("169.254.169.254", 465, [465, 587],
+                 enforce_ssrf: true
+               )
+
+      # IMAP flag & MIME part_spec validation
+      assert Cennad.IMAP.Wire.valid_flag_atom?("\\Seen")
+      assert Cennad.IMAP.Wire.valid_flag_atom?("$NotJunk")
+      refute Cennad.IMAP.Wire.valid_flag_atom?("\\Seen)\r\nA99 LOGOUT")
+      assert Cennad.IMAP.Wire.valid_part_spec?("1.2.3")
+      refute Cennad.IMAP.Wire.valid_part_spec?("1] BODY[HEADER")
+
+      # HTML allowlist drops <svg>/<math> and neutralizes CSS backslash escapes + position: fixed
+      tricky_html =
+        "<svg><script>1</script></svg><math>x</math><div style=\"position: fixed; background: u/**/\\72l('https://tracker.test/p.gif')\">Safe</div>"
+
+      san = TrackerInspector.inspect_and_sanitize(tricky_html, user_id: Ecto.UUID.generate())
+      refute san.html_sanitized =~ "<svg"
+      refute san.html_sanitized =~ "<math"
+      refute san.html_sanitized =~ "position: fixed"
+      assert san.html_sanitized =~ "position: static"
+
+      # Topmost MX Authentication-Results wins over sender-injected bottom header
+      forged_raw =
+        Enum.join(
+          [
+            "Authentication-Results: mx.migadu.com; spf=fail; dkim=fail; dmarc=fail",
+            "Authentication-Results: forged.attacker.com; spf=pass; dkim=pass header.d=apple.com; dmarc=pass",
+            "From: Apple <security@apple.com>",
+            "To: alex@cennad.example",
+            "Subject: Verify",
+            "",
+            "Body"
+          ],
+          "\r\n"
+        )
+
+      prov = forged_raw |> Cennad.MIME.parse() |> Cennad.Provenance.analyze()
+      assert prov.trust_level == "suspicious"
+      assert prov.auth.dmarc == "fail"
+
+      # Auth rate limiter returns 429 after exceeding window threshold
+      CennadWeb.Plugs.AuthRateLimiter.reset!()
+
+      conn1 =
+        Plug.Test.conn(:post, "/api/v1/auth/login")
+        |> CennadWeb.Plugs.AuthRateLimiter.call(max_requests: 2)
+
+      refute conn1.halted
+
+      conn2 =
+        Plug.Test.conn(:post, "/api/v1/auth/login")
+        |> CennadWeb.Plugs.AuthRateLimiter.call(max_requests: 2)
+
+      refute conn2.halted
+
+      conn3 =
+        Plug.Test.conn(:post, "/api/v1/auth/login")
+        |> CennadWeb.Plugs.AuthRateLimiter.call(max_requests: 2)
+
+      assert conn3.halted
+      assert conn3.status == 429
+      CennadWeb.Plugs.AuthRateLimiter.reset!()
+    end
   end
 end

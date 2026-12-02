@@ -207,18 +207,26 @@ defmodule Cennad.Provenance do
   # Internal forensics helpers
 
   defp extract_authentication(header_map, from_org) do
-    auth_headers =
-      Map.get(header_map, "authentication-results", []) ++
-        Map.get(header_map, "arc-authentication-results", [])
+    # Trust ONLY the topmost Authentication-Results header written by the receiving MX
+    # so sender-prepended downstream headers cannot forge spf=pass / dmarc=pass!
+    primary_auth_header =
+      case Map.get(header_map, "authentication-results", []) do
+        [topmost | _] ->
+          topmost
 
-    combined = Enum.join(auth_headers, " ; ")
+        [] ->
+          case Map.get(header_map, "arc-authentication-results", []) do
+            [topmost_arc | _] -> topmost_arc
+            [] -> ""
+          end
+      end
 
-    spf = extract_verdict(combined, "spf")
-    dkim = extract_verdict(combined, "dkim")
-    dmarc = extract_verdict(combined, "dmarc")
+    spf = extract_verdict(primary_auth_header, "spf")
+    dkim = extract_verdict(primary_auth_header, "dkim")
+    dmarc = extract_verdict(primary_auth_header, "dmarc")
 
     auth_dkim_domains =
-      Regex.scan(~r/header\.d=([a-z0-9._-]+)/i, combined)
+      Regex.scan(~r/header\.d=([a-z0-9._-]+)/i, primary_auth_header)
       |> Enum.map(fn [_, d] -> String.downcase(String.trim_leading(d, "@")) end)
 
     sig_dkim_domains =

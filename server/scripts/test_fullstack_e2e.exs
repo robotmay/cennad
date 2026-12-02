@@ -15,7 +15,8 @@ ai_plug = fn conn ->
 
       "/v1/chat/completions" ->
         usr = List.last(payload["messages"])["content"]
-        [_, blk] = Regex.run(~r/<email_content>(.*)<\/email_content>/s, usr)
+        [_, blk] =
+          Regex.run(~r/<email_content(?:_[a-f0-9]+)?>(.*)<\/email_content(?:_[a-f0-9]+)?>/s, usr)
 
         verdict =
           cond do
@@ -53,6 +54,7 @@ ai_plug = fn conn ->
 end
 
 Application.put_env(:cennad, :imap_transport, Cennad.IMAP.Transport.TCP)
+Application.put_env(:cennad, :allow_local_mail_endpoints, true)
 Application.put_env(:cennad, :start_runtime_on_boot, true)
 
 Application.put_env(:cennad, :ai,
