@@ -95,14 +95,26 @@ struct SidebarView: View {
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
             }
-
-            ToolbarItem(placement: .automatic) {
-                Button(role: .destructive) {
-                    try? engine.logout()
-                } label: {
-                    Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
-                }
-            }
         }
+        #if os(iOS)
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                if let email = engine.currentUser?.email {
+                    Text(email)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button("Sign Out", role: .destructive) {
+                    try? engine.logout()
+                }
+                .font(.caption)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(.bar)
+        }
+        #endif
     }
 }

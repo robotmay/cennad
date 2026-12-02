@@ -18,6 +18,16 @@ struct CennadApp: App {
         }
         #if os(macOS)
         .defaultSize(width: 1300, height: 820)
+        .commands {
+            CommandGroup(after: .appSettings) {
+                if engine.isAuthenticated {
+                    Divider()
+                    Button("Sign Out of Cennad") {
+                        try? engine.logout()
+                    }
+                }
+            }
+        }
         #endif
 
         #if os(macOS)
