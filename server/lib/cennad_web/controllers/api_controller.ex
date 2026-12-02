@@ -421,7 +421,9 @@ defmodule CennadWeb.ApiController do
            Triage.record_feedback(user_id, msg, verdict, target_slug,
              ai_config: account.ai_config || %{},
              user_note: params["user_note"],
-             priority: params["priority"]
+             body_excerpt: params["body_excerpt"],
+             priority: params["priority"],
+             record_in_guide: params["record_in_guide"] == true
            ) do
       # Sync upstream mailbox move on Junk or Rescue
       cond do

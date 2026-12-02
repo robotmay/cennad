@@ -1,4 +1,5 @@
 import SwiftUI
+import ImageIO
 import PDFKit
 import QuickLook
 import UniformTypeIdentifiers
@@ -13,7 +14,7 @@ struct MessageReaderView: View {
     @Bindable var engine: SyncEngine
     let message: StoredMessage
     let onReply: (StoredMessage) -> Void
-    let onCorrectAI: (StoredMessage) -> Void
+    let onReclassify: (StoredMessage) -> Void
 
     @State private var showProvenanceDetails: Bool = false
     @State private var unsubscribeStatus: String?
@@ -44,38 +45,6 @@ struct MessageReaderView: View {
         engine.loadedRemoteImages[message.id] ?? [:]
     }
 
-    /// Web-compatible image attachments already loaded in memory, injected directly at the bottom
-    /// of the HTML reader so they scroll continuously with the HTML body.
-    private var htmlInlineImageAttachments: [InlineImageAttachment] {
-        message.attachments.compactMap { att in
-            guard att.isInlineWebImage else { return nil }
-            let key = SyncEngine.attachmentCacheKey(messageId: message.id, partId: att.partId)
-            guard let data = engine.loadedAttachments[key] else { return nil }
-            let sizeText = ByteCountFormatter.string(fromByteCount: Int64(att.sizeBytes), countStyle: .file)
-            let dataURI = "data:\(att.effectiveMimeType);base64,\(data.base64EncodedString())"
-            return InlineImageAttachment(filename: att.filename, sizeDescription: sizeText, dataURI: dataURI)
-        }
-    }
-
-    /// Attachments requiring native inline cards beneath HTML (PDFs, text/CSV/JSON, HEIC/TIFF, binary files,
-    /// or image attachments still loading from IMAP).
-    private var htmlCompanionAttachments: [AttachmentItem] {
-        message.attachments.filter { att in
-            if !att.isInlineWebImage { return true }
-            let key = SyncEngine.attachmentCacheKey(messageId: message.id, partId: att.partId)
-            return engine.loadedAttachments[key] == nil
-        }
-    }
-
-    /// Image attachments currently rendered inside the HTML scroll view (shown as compact Quick Look / Save controls).
-    private var htmlEmbeddedImageAttachments: [AttachmentItem] {
-        message.attachments.filter { att in
-            guard att.isInlineWebImage else { return false }
-            let key = SyncEngine.attachmentCacheKey(messageId: message.id, partId: att.partId)
-            return engine.loadedAttachments[key] != nil
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             MessageHeaderView(
@@ -87,12 +56,12 @@ struct MessageReaderView: View {
                 preferPlainText: effectivePlainTextBinding,
                 showDetails: $showProvenanceDetails,
                 unsubscribeStatus: $unsubscribeStatus,
-                onCorrectAI: { onCorrectAI(message) }
+                onReclassify: { onReclassify(message) }
             )
 
             Divider()
 
-            // Body + Inline Attachments Reader
+            // Body + Non-Blocking Inline Attachments Reader
             Group {
                 if !message.isHydrated {
                     ProgressView("Fetching message over IMAP…")
@@ -121,16 +90,12 @@ struct MessageReaderView: View {
                         .padding(20)
                     }
                 } else if let html = message.htmlSanitized {
-                    htmlReaderWithInlineAttachments(html: html)
+                    htmlReaderWithAttachments(html: html)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .quickLookPreview($quickLookURL)
-        .task(id: "\(message.id):\(message.isHydrated):\(message.attachments.count)") {
-            guard message.isHydrated, !message.attachments.isEmpty else { return }
-            await engine.preloadInlineAttachments(for: message)
-        }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
@@ -163,9 +128,9 @@ struct MessageReaderView: View {
 
                 Menu {
                     Button {
-                        onCorrectAI(message)
+                        onReclassify(message)
                     } label: {
-                        Label("Correct AI Triage & Explain Why…", systemImage: "sparkles")
+                        Label("Reclassify Message…", systemImage: "arrow.triangle.branch")
                     }
 
                     Divider()
@@ -185,9 +150,9 @@ struct MessageReaderView: View {
                         }
                     }
                 } label: {
-                    Label("Move / Train AI", systemImage: "tray.and.arrow.down")
+                    Label("Move to Category", systemImage: "folder")
                 }
-                .help("Move to Category or Correct AI Triage")
+                .help("Move to Category or Reclassify Message")
 
                 Button(role: .destructive) {
                     Task {
@@ -206,55 +171,31 @@ struct MessageReaderView: View {
     }
 
     @ViewBuilder
-    private func htmlReaderWithInlineAttachments(html: String) -> some View {
+    private func htmlReaderWithAttachments(html: String) -> some View {
         let webView = HardenedWebView(
             sanitizedHTML: html,
-            resolvedProxyImages: resolvedImages,
-            inlineImageAttachments: htmlInlineImageAttachments
+            resolvedProxyImages: resolvedImages
         )
 
-        if htmlCompanionAttachments.isEmpty {
-            VStack(spacing: 0) {
-                webView
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if !htmlEmbeddedImageAttachments.isEmpty {
-                    Divider()
-                    EmbeddedImageActionStrip(
-                        engine: engine,
-                        messageId: message.id,
-                        attachments: htmlEmbeddedImageAttachments,
-                        onQuickLook: openQuickLook
-                    )
-                }
-            }
+        if message.attachments.isEmpty {
+            webView
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             #if os(macOS)
             VSplitView {
                 webView
-                    .frame(minHeight: 160, maxHeight: .infinity)
+                    .frame(minHeight: 170, maxHeight: .infinity)
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        InlineAttachmentDeckView(
-                            engine: engine,
-                            messageId: message.id,
-                            attachments: htmlCompanionAttachments,
-                            onQuickLook: openQuickLook
-                        )
-
-                        if !htmlEmbeddedImageAttachments.isEmpty {
-                            EmbeddedImageActionStrip(
-                                engine: engine,
-                                messageId: message.id,
-                                attachments: htmlEmbeddedImageAttachments,
-                                onQuickLook: openQuickLook
-                            )
-                        }
-                    }
+                    InlineAttachmentDeckView(
+                        engine: engine,
+                        messageId: message.id,
+                        attachments: message.attachments,
+                        onQuickLook: openQuickLook
+                    )
                     .padding(18)
                 }
-                .frame(minHeight: 240, idealHeight: 360, maxHeight: .infinity)
+                .frame(minHeight: 220, idealHeight: 340, maxHeight: .infinity)
             }
             #else
             VStack(spacing: 0) {
@@ -265,12 +206,12 @@ struct MessageReaderView: View {
                     InlineAttachmentDeckView(
                         engine: engine,
                         messageId: message.id,
-                        attachments: htmlCompanionAttachments,
+                        attachments: message.attachments,
                         onQuickLook: openQuickLook
                     )
                     .padding(16)
                 }
-                .frame(maxHeight: 320)
+                .frame(maxHeight: 300)
             }
             #endif
         }
@@ -278,10 +219,7 @@ struct MessageReaderView: View {
 
     private var plainBodyDisplayText: String {
         let full = message.readablePlainTextBody
-        if !full.isEmpty {
-            return full
-        }
-        return "(Empty message body)"
+        return full.isEmpty ? "(Empty message body)" : full
     }
 
     private func openQuickLook(attachment: AttachmentItem, data: Data) {
@@ -306,7 +244,7 @@ private struct MessageHeaderView: View {
     @Binding var preferPlainText: Bool
     @Binding var showDetails: Bool
     @Binding var unsubscribeStatus: String?
-    let onCorrectAI: () -> Void
+    let onReclassify: () -> Void
 
     private var prov: MessageProvenance { message.provenance }
 
@@ -416,7 +354,7 @@ private struct MessageHeaderView: View {
                     .background(trustColor.opacity(0.13), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("Inspect SPF, DKIM, DMARC, Return-Path, relay hops, and AI triage details")
+                .help("Inspect SPF, DKIM, DMARC, Return-Path, relay hops, and category details")
 
                 if message.trackerCount > 0 {
                     HStack(spacing: 4) {
@@ -485,13 +423,13 @@ private struct MessageHeaderView: View {
                 )
             }
 
-            // Expandable Origin & AI Inspector Card
+            // Expandable Origin & Category Inspector Card
             if showDetails {
                 OriginInspectorCard(
                     engine: engine,
                     message: message,
                     prov: prov,
-                    onCorrectAI: onCorrectAI
+                    onReclassify: onReclassify
                 )
             }
         }
@@ -597,7 +535,12 @@ private struct OriginInspectorCard: View {
     @Bindable var engine: SyncEngine
     let message: StoredMessage
     let prov: MessageProvenance
-    let onCorrectAI: () -> Void
+    let onReclassify: () -> Void
+
+    private var categoryDisplayName: String {
+        engine.categories.first(where: { $0.slug == message.categorySlug })?.name
+            ?? message.categorySlug.capitalized
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -634,21 +577,19 @@ private struct OriginInspectorCard: View {
                     }
                 }
 
-                if let aiModel = message.aiModel {
-                    GridRow {
-                        InspectorLabel("AI Triage")
-                        Text("\(message.categorySlug) (\(aiModel))\(aiReasonSuffix)")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
-                    }
+                GridRow {
+                    InspectorLabel("Category")
+                    Text("\(categoryDisplayName) · \(message.priority.capitalized)\(reasonSuffix)")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
                 }
             }
 
             HStack(spacing: 8) {
                 Button {
-                    onCorrectAI()
+                    onReclassify()
                 } label: {
-                    Label("Correct AI Triage…", systemImage: "sparkles")
+                    Label("Reclassify…", systemImage: "arrow.triangle.branch")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -684,7 +625,7 @@ private struct OriginInspectorCard: View {
         .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 9))
     }
 
-    private var aiReasonSuffix: String {
+    private var reasonSuffix: String {
         guard let reason = message.aiReasoning?.trimmingCharacters(in: .whitespacesAndNewlines),
               !reason.isEmpty else {
             return ""
@@ -705,7 +646,19 @@ private struct InspectorLabel: View {
     }
 }
 
-// MARK: - Inline Attachment Deck (Images, PDFs, Text/Code/CSV, & Quick Look Cards)
+// MARK: - Non-Blocking Off-Main-Thread Inline Attachment Deck
+
+private enum DecodedAttachmentContent: @unchecked Sendable {
+    case image(CGImage)
+    case pdf(PDFDocument)
+    case text(String)
+    case binary
+}
+
+private struct PreparedAttachment: @unchecked Sendable {
+    let rawData: Data
+    let content: DecodedAttachmentContent
+}
 
 private struct InlineAttachmentDeckView: View {
     @Bindable var engine: SyncEngine
@@ -737,16 +690,13 @@ private struct InlineAttachmentCard: View {
     let attachment: AttachmentItem
     let onQuickLook: (AttachmentItem, Data) -> Void
 
+    @State private var prepared: PreparedAttachment?
+    @State private var isLoading: Bool = false
+
+    private static let maxAutoLoadBytes = 20 * 1024 * 1024
+
     private var cacheKey: String {
         SyncEngine.attachmentCacheKey(messageId: messageId, partId: attachment.partId)
-    }
-
-    private var loadedData: Data? {
-        engine.loadedAttachments[cacheKey]
-    }
-
-    private var isLoading: Bool {
-        engine.loadingAttachmentKeys.contains(cacheKey)
     }
 
     var body: some View {
@@ -770,21 +720,21 @@ private struct InlineAttachmentCard: View {
                 if isLoading {
                     ProgressView()
                         .controlSize(.small)
-                } else if let data = loadedData {
+                } else if let prepared {
                     Button {
-                        onQuickLook(attachment, data)
+                        onQuickLook(attachment, prepared.rawData)
                     } label: {
                         Label("Quick Look", systemImage: "eye")
                             .font(.system(size: 12.5))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("Open inline Quick Look preview")
+                    .help("Open Quick Look preview")
 
-                    AttachmentSaveButton(attachment: attachment, data: data)
+                    AttachmentSaveButton(attachment: attachment, data: prepared.rawData)
                 } else {
-                    Button("Load Inline") {
-                        Task { await engine.loadAttachmentInline(messageId: messageId, partId: attachment.partId) }
+                    Button("Load Preview") {
+                        Task { await fetchAndDecodeOffMainThread(delayMs: 0) }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -794,20 +744,20 @@ private struct InlineAttachmentCard: View {
             .padding(.vertical, 10)
             .background(.quaternary.opacity(0.28))
 
-            // Inline Rendered Content
-            if let data = loadedData {
+            // Pre-decoded Inline Content (0 ms main-thread rendering)
+            if let prepared {
                 Divider()
-                inlineBody(for: data)
+                renderedBody(for: prepared)
             } else if isLoading {
                 Divider()
                 HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Loading \(attachment.filename) inline…")
+                    Text("Loading \(attachment.filename)…")
                         .font(.system(size: 13.5))
                         .foregroundStyle(.secondary)
                 }
-                .padding(18)
+                .padding(16)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -815,36 +765,94 @@ private struct InlineAttachmentCard: View {
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 1)
         }
+        .task(id: cacheKey) {
+            prepared = nil
+            guard attachment.sizeBytes <= Self.maxAutoLoadBytes else { return }
+            // Yield briefly if not already cached so message selection & HTML layout render instantaneously
+            let alreadyCached = await engine.cachedAttachmentBytes(messageId: messageId, partId: attachment.partId) != nil
+            await fetchAndDecodeOffMainThread(delayMs: alreadyCached ? 0 : 120)
+        }
+    }
+
+    private func fetchAndDecodeOffMainThread(delayMs: Int) async {
+        guard !isLoading, prepared == nil else { return }
+        if delayMs > 0 {
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled else { return }
+        }
+
+        isLoading = true
+        defer { isLoading = false }
+
+        guard let data = try? await engine.downloadAttachment(messageId: messageId, partId: attachment.partId),
+              !Task.isCancelled else {
+            return
+        }
+
+        let attCopy = attachment
+        let decoded = await Task.detached(priority: .utility) { () -> PreparedAttachment in
+            if attCopy.isInlineNativeImage, let cgImg = Self.decodeDownsampledCGImage(from: data, maxDimension: 1600) {
+                return PreparedAttachment(rawData: data, content: .image(cgImg))
+            }
+            if attCopy.isPDF, let pdfDoc = PDFDocument(data: data) {
+                return PreparedAttachment(rawData: data, content: .pdf(pdfDoc))
+            }
+            if attCopy.isInlineTextRenderable,
+               let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+                return PreparedAttachment(rawData: data, content: .text(String(text.prefix(50_000))))
+            }
+            return PreparedAttachment(rawData: data, content: .binary)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        self.prepared = decoded
+    }
+
+    private nonisolated static func decodeDownsampledCGImage(from data: Data, maxDimension: Int) -> CGImage? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) else {
+            return nil
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary)
     }
 
     @ViewBuilder
-    private func inlineBody(for data: Data) -> some View {
-        if attachment.isInlineNativeImage, let img = makePlatformImage(from: data) {
-            img
+    private func renderedBody(for item: PreparedAttachment) -> some View {
+        switch item.content {
+        case .image(let cgImg):
+            Image(decorative: cgImg, scale: 2.0)
                 .resizable()
                 .scaledToFit()
                 .frame(maxWidth: .infinity, maxHeight: 560, alignment: .leading)
                 .padding(14)
                 .onTapGesture {
-                    onQuickLook(attachment, data)
+                    onQuickLook(attachment, item.rawData)
                 }
-        } else if attachment.isPDF, PDFDocument(data: data) != nil {
-            InlinePDFPreviewView(data: data)
+
+        case .pdf(let pdfDoc):
+            InlinePDFPreviewView(attachmentKey: cacheKey, document: pdfDoc)
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: 380, idealHeight: 460)
-        } else if attachment.isInlineTextRenderable,
-                  let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+
+        case .text(let snippet):
             ScrollView {
-                Text(text.prefix(50_000))
+                Text(snippet)
                     .font(.system(size: 13.5, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
             }
             .frame(maxHeight: 300)
-        } else {
+
+        case .binary:
             HStack(spacing: 10) {
-                Text("Loaded in memory (\(attachment.effectiveMimeType)) — click Quick Look to inspect without saving to disk.")
+                Text("Loaded (\(attachment.effectiveMimeType)) — click Quick Look to inspect without saving to disk.")
                     .font(.system(size: 13.5))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -858,56 +866,6 @@ private struct InlineAttachmentCard: View {
         if attachment.isPDF { return "doc.richtext" }
         if attachment.isInlineTextRenderable { return "doc.text" }
         return "paperclip"
-    }
-
-    private func makePlatformImage(from data: Data) -> Image? {
-        #if os(macOS)
-        guard let nsImg = NSImage(data: data) else { return nil }
-        return Image(nsImage: nsImg)
-        #elseif os(iOS)
-        guard let uiImg = UIImage(data: data) else { return nil }
-        return Image(uiImage: uiImg)
-        #endif
-    }
-}
-
-/// Compact action bar shown beneath HTML when image attachments are already rendered inline inside the HTML document.
-private struct EmbeddedImageActionStrip: View {
-    @Bindable var engine: SyncEngine
-    let messageId: String
-    let attachments: [AttachmentItem]
-    let onQuickLook: (AttachmentItem, Data) -> Void
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 12) {
-                ForEach(attachments) { att in
-                    let key = SyncEngine.attachmentCacheKey(messageId: messageId, partId: att.partId)
-                    if let data = engine.loadedAttachments[key] {
-                        HStack(spacing: 8) {
-                            Button {
-                                onQuickLook(att, data)
-                            } label: {
-                                Label(
-                                    "\(att.filename) (\(ByteCountFormatter.string(fromByteCount: Int64(att.sizeBytes), countStyle: .file)))",
-                                    systemImage: "photo"
-                                )
-                                .font(.system(size: 13))
-                            }
-                            .buttonStyle(.plain)
-                            .help("Click to Quick Look \(att.filename)")
-
-                            AttachmentSaveButton(attachment: att, data: data)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 7))
-                    }
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 8)
-        }
     }
 }
 
@@ -970,44 +928,60 @@ private struct RawDataFileDocument: FileDocument {
 }
 #endif
 
-// MARK: - Cross-Platform Inline PDFKit Viewer
+// MARK: - Zero-Reallocation PDFKit Viewer
 
 #if os(macOS)
 private struct InlinePDFPreviewView: NSViewRepresentable {
-    let data: Data
+    let attachmentKey: String
+    let document: PDFDocument
+
+    final class Coordinator {
+        var loadedKey: String = ""
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> PDFView {
         let pdfView = PDFView()
         pdfView.autoScales = true
         pdfView.displayMode = .singlePageContinuous
         pdfView.displaysPageBreaks = true
-        pdfView.document = PDFDocument(data: data)
+        pdfView.document = document
+        context.coordinator.loadedKey = attachmentKey
         return pdfView
     }
 
     func updateNSView(_ pdfView: PDFView, context: Context) {
-        if pdfView.document?.dataRepresentation() != data {
-            pdfView.document = PDFDocument(data: data)
-        }
+        guard context.coordinator.loadedKey != attachmentKey else { return }
+        context.coordinator.loadedKey = attachmentKey
+        pdfView.document = document
     }
 }
 #elseif os(iOS)
 private struct InlinePDFPreviewView: UIViewRepresentable {
-    let data: Data
+    let attachmentKey: String
+    let document: PDFDocument
+
+    final class Coordinator {
+        var loadedKey: String = ""
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> PDFView {
         let pdfView = PDFView()
         pdfView.autoScales = true
         pdfView.displayMode = .singlePageContinuous
         pdfView.displaysPageBreaks = true
-        pdfView.document = PDFDocument(data: data)
+        pdfView.document = document
+        context.coordinator.loadedKey = attachmentKey
         return pdfView
     }
 
     func updateUIView(_ pdfView: PDFView, context: Context) {
-        if pdfView.document?.dataRepresentation() != data {
-            pdfView.document = PDFDocument(data: data)
-        }
+        guard context.coordinator.loadedKey != attachmentKey else { return }
+        context.coordinator.loadedKey = attachmentKey
+        pdfView.document = document
     }
 }
 #endif

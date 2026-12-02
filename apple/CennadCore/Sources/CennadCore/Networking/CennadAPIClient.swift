@@ -262,25 +262,38 @@ public final class CennadAPIClient: Sendable {
         verdict: String,
         categorySlug: String,
         userNote: String? = nil,
-        priority: String? = nil
+        bodyExcerpt: String? = nil,
+        priority: String? = nil,
+        recordInGuide: Bool = false
     ) async throws -> FeedbackResponse {
         struct Body: Encodable {
             let verdict: String
             let categorySlug: String
             let userNote: String?
+            let bodyExcerpt: String?
             let priority: String?
+            let recordInGuide: Bool
             enum CodingKeys: String, CodingKey {
                 case verdict
                 case categorySlug = "category_slug"
                 case userNote = "user_note"
+                case bodyExcerpt = "body_excerpt"
                 case priority
+                case recordInGuide = "record_in_guide"
             }
         }
         return try await requestJSON(
             method: "POST",
             path: "/api/v1/messages/\(messageId)/feedback",
             token: token,
-            body: Body(verdict: verdict, categorySlug: categorySlug, userNote: userNote, priority: priority)
+            body: Body(
+                verdict: verdict,
+                categorySlug: categorySlug,
+                userNote: userNote,
+                bodyExcerpt: bodyExcerpt,
+                priority: priority,
+                recordInGuide: recordInGuide
+            )
         )
     }
 

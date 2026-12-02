@@ -9,7 +9,7 @@ import UIKit
 struct MessageListView: View {
     @Bindable var engine: SyncEngine
     let onCompose: (ComposeDraft) -> Void
-    let onCorrectAI: (StoredMessage) -> Void
+    let onReclassify: (StoredMessage) -> Void
 
     private var myAccountAddresses: Set<String> {
         Set(engine.accounts.map { $0.emailAddress.lowercased() })
@@ -135,9 +135,9 @@ struct MessageListView: View {
         Divider()
 
         Button {
-            onCorrectAI(msg)
+            onReclassify(msg)
         } label: {
-            Label("Correct AI Triage…", systemImage: "sparkles")
+            Label("Reclassify Message…", systemImage: "arrow.triangle.branch")
         }
 
         Menu {
@@ -227,9 +227,9 @@ struct MessageListView: View {
     }
 }
 
-// MARK: - Correct AI Triage & Explanation Sheet
+// MARK: - Reclassify Message Sheet
 
-struct CorrectAITriageSheet: View {
+struct ReclassifyMessageSheet: View {
     @Bindable var engine: SyncEngine
     let message: StoredMessage
 
@@ -240,62 +240,99 @@ struct CorrectAITriageSheet: View {
     @State private var explanationNote: String = ""
     @State private var isSubmitting: Bool = false
 
+    private var currentCategory: CategoryRecord? {
+        engine.categories.first(where: { $0.slug == message.categorySlug })
+    }
+
     private var currentCategoryName: String {
-        engine.categories.first(where: { $0.slug == message.categorySlug })?.name
-            ?? message.categorySlug.capitalized
+        currentCategory?.name ?? message.categorySlug.capitalized
+    }
+
+    private var currentCategoryColor: Color {
+        CategoryPalette.swiftUIColor(for: currentCategory?.color ?? "blue")
     }
 
     private var selectedCategory: CategoryRecord? {
         engine.categories.first(where: { $0.slug == selectedCategorySlug })
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            // Header
-            VStack(alignment: .leading, spacing: 4) {
-                Label("Correct AI Triage", systemImage: "sparkles")
-                    .font(.system(size: 18, weight: .semibold))
-                Text(message.cleanSubject)
-                    .font(.system(size: 14, weight: .medium))
-                    .lineLimit(1)
-                Text("From \(message.fromName ?? message.fromAddress) · \(message.fromAddress)")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+    private var senderSummary: String {
+        if let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty,
+           name.lowercased() != message.fromAddress.lowercased() {
+            return "\(name) · \(message.fromAddress)"
+        }
+        return message.fromAddress
+    }
 
-            // What AI originally chose
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text("Current verdict:")
-                        .font(.system(size: 12.5, weight: .semibold))
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text("Reclassify Message")
+                .font(.system(size: 19, weight: .semibold))
+
+            // Clean, structured summary card (Message + Current Sorting)
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(message.cleanSubject)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text(senderSummary)
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
-                    Text(currentCategoryName)
-                        .font(.system(size: 12.5, weight: .semibold))
-                    Text("· \(message.priority.capitalized)")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                    if let model = message.aiModel, !model.isEmpty {
-                        Text("(\(model))")
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                    }
+                        .lineLimit(1)
                 }
-                if let reason = message.aiReasoning, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text("“\(reason)”")
-                        .font(.system(size: 12.5))
+
+                Divider()
+
+                HStack(spacing: 8) {
+                    Text("Currently sorted as")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+
+                    Spacer()
+
+                    HStack(spacing: 5) {
+                        Image(systemName: currentCategory?.icon ?? "folder")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(currentCategoryName)
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .foregroundStyle(currentCategoryColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(currentCategoryColor.opacity(0.14), in: Capsule())
+
+                    Text("\(message.priority.capitalized) Priority")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(message.priority == "urgent" ? .orange : .secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            (message.priority == "urgent" ? Color.orange : Color.secondary).opacity(0.12),
+                            in: Capsule()
+                        )
+                }
+
+                if let reason = cleanedCurrentReason {
+                    Text(reason)
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(11)
+            .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 8))
+            .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
+            }
 
-            // Correct Category Selection
+            // Category Selection
             VStack(alignment: .leading, spacing: 8) {
-                Text("Where should this email go?")
-                    .font(.system(size: 13.5, weight: .semibold))
+                Text("Move to Category")
+                    .font(.system(size: 14, weight: .semibold))
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                     ForEach(engine.categories) { cat in
@@ -345,7 +382,7 @@ struct CorrectAITriageSheet: View {
             // Priority Override
             HStack(spacing: 12) {
                 Text("Priority")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                 Spacer()
                 Picker("Priority", selection: $selectedPriority) {
                     Text("Urgent").tag("urgent")
@@ -358,18 +395,18 @@ struct CorrectAITriageSheet: View {
                 .disabled(selectedCategory?.moveToJunk == true)
             }
 
-            // Optional Why / Explanation Field
+            // Optional Sorting Note
             VStack(alignment: .leading, spacing: 6) {
-                Text("Why was the AI wrong? (Optional)")
-                    .font(.system(size: 13.5, weight: .semibold))
-                Text("Plain-English notes are saved to your encrypted few-shot memory and Personal Triage Playbook so similar emails are classified accurately next time.")
+                Text("Sorting Note (Optional)")
+                    .font(.system(size: 14, weight: .semibold))
+                Text("Cennad saves this email's subject and content snippet alongside your choice so only similar messages from this sender are matched — not every email they send.")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 ZStack(alignment: .topLeading) {
                     if explanationNote.isEmpty {
-                        Text("e.g. Print lab invoices from this supplier are transactional orders, not marketing newsletters.")
+                        Text("e.g. Monthly statement notifications aren't urgent, though payout failures from this sender still are.")
                             .font(.system(size: 13.5))
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 10)
@@ -400,7 +437,7 @@ struct CorrectAITriageSheet: View {
 
                 Spacer()
 
-                Button("Save & Train AI") {
+                Button("Save Changes") {
                     Task { await submitCorrection() }
                 }
                 .buttonStyle(.borderedProminent)
@@ -409,11 +446,19 @@ struct CorrectAITriageSheet: View {
             }
         }
         .padding(24)
-        .frame(minWidth: 480, idealWidth: 520)
+        .frame(minWidth: 500, idealWidth: 540)
         .onAppear {
             selectedCategorySlug = message.categorySlug
             selectedPriority = message.priority
         }
+    }
+
+    private var cleanedCurrentReason: String? {
+        guard let raw = message.aiReasoning?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
     }
 
     private func submitCorrection() async {
@@ -423,13 +468,16 @@ struct CorrectAITriageSheet: View {
         let targetCat = selectedCategory
         let verdict = (targetCat?.moveToJunk == true || selectedCategorySlug == "quarantine") ? "junk" : "keep"
         let trimmedNote = explanationNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let excerpt = String(message.readablePlainTextBody.prefix(320))
 
         await engine.markVerdict(
             messageId: message.id,
             verdict: verdict,
             categorySlug: selectedCategorySlug,
             userNote: trimmedNote.isEmpty ? nil : trimmedNote,
-            priority: selectedPriority
+            bodyExcerpt: excerpt,
+            priority: selectedPriority,
+            recordInGuide: true
         )
         dismiss()
     }

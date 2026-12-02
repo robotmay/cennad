@@ -54,9 +54,9 @@ struct TriageStudioListView: View {
                     .tag(TriageStudioItem.newCategory)
             }
 
-            Section("AI Context Memory") {
+            Section("Sorting Guide") {
                 VStack(alignment: .leading, spacing: 3) {
-                    Label("Personal Triage Playbook", systemImage: "doc.text.magnifyingglass")
+                    Label("Inbox Sorting Guide", systemImage: "doc.text.magnifyingglass")
                         .font(.system(size: 13.5, weight: .medium))
                     Text(playbookSubtitle)
                         .font(.system(size: 12))
@@ -66,14 +66,14 @@ struct TriageStudioListView: View {
                 .tag(TriageStudioItem.playbook)
             }
         }
-        .navigationTitle("Triage Studio")
+        .navigationTitle("Sorting & Rules")
     }
 
     private var playbookSubtitle: String {
         if let pb = engine.playbook {
-            return "Version \(pb.version) · \(pb.overridesSinceDistill) override(s) since last distill"
+            return "Revision \(pb.version) · \(pb.overridesSinceDistill) update(s) since last rebuild"
         }
-        return "Self-distilled rules guiding inbox classification"
+        return "Plain-English rules guiding how incoming mail is sorted"
     }
 }
 
@@ -143,6 +143,12 @@ private struct CategoryEditorDetailPane: View {
         "calendar", "airplane", "sparkles", "tag"
     ]
 
+    private static let notificationOptions: [(value: String, label: String, icon: String)] = [
+        ("push", "Immediate Push", "bell.badge"),
+        ("silent_badge", "Silent Badge", "app.badge"),
+        ("none", "Silent", "bell.slash")
+    ]
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -161,8 +167,8 @@ private struct CategoryEditorDetailPane: View {
                         Text(name.trimmingCharacters(in: .whitespaces).isEmpty ? (isEditing ? "Category" : "New Custom Category") : name)
                             .font(.system(size: 20, weight: .semibold))
                         Text(isEditing
-                             ? (existingCategory?.isSystem == true ? "Built-in category — customize notifications and AI routing criteria" : "Custom category")
-                             : "Define a custom inbox bucket and tell the AI what belongs inside.")
+                             ? (existingCategory?.isSystem == true ? "Built-in category — customize notifications and sorting criteria" : "Custom category")
+                             : "Define a custom inbox category and describe what belongs inside.")
                             .font(.system(size: 14))
                             .foregroundStyle(.secondary)
                     }
@@ -215,58 +221,78 @@ private struct CategoryEditorDetailPane: View {
                     }
                 }
 
-                HStack(alignment: .top, spacing: 28) {
-                    // Color Swatches
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Accent Color")
-                            .font(.system(size: 14, weight: .semibold))
+                // Color Swatches (flush-left aligned with label)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Accent Color")
+                        .font(.system(size: 14, weight: .semibold))
 
-                        HStack(spacing: 10) {
-                            ForEach(CategoryPalette.colorNames, id: \.self) { colorKey in
-                                let swatch = CategoryPalette.swiftUIColor(for: colorKey)
-                                let isSelected = (selectedColor == colorKey)
-                                Button {
-                                    selectedColor = colorKey
-                                } label: {
-                                    Circle()
-                                        .fill(swatch)
-                                        .frame(width: 24, height: 24)
-                                        .overlay {
-                                            if isSelected {
-                                                Circle()
-                                                    .strokeBorder(Color.primary, lineWidth: 2)
-                                                    .padding(-3)
-                                            }
+                    HStack(spacing: 12) {
+                        ForEach(CategoryPalette.colorNames, id: \.self) { colorKey in
+                            let swatch = CategoryPalette.swiftUIColor(for: colorKey)
+                            let isSelected = (selectedColor == colorKey)
+                            Button {
+                                selectedColor = colorKey
+                            } label: {
+                                Circle()
+                                    .fill(swatch)
+                                    .frame(width: 26, height: 26)
+                                    .overlay {
+                                        if isSelected {
+                                            Circle()
+                                                .strokeBorder(Color.primary, lineWidth: 2)
+                                                .padding(-3)
                                         }
-                                }
-                                .buttonStyle(.plain)
+                                    }
                             }
+                            .buttonStyle(.plain)
                         }
-                    }
-
-                    Spacer(minLength: 16)
-
-                    // Notification Policy
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Notifications")
-                            .font(.system(size: 14, weight: .semibold))
-
-                        Picker("Notifications", selection: $notifyPolicy) {
-                            Text("Immediate Push").tag("push")
-                            Text("Silent Badge").tag("silent_badge")
-                            Text("Silent").tag("none")
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(minWidth: 260)
                     }
                 }
 
-                // AI Routing Description
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("AI Classification Rule")
+                // Notification Policy (flush-left aligned with label & matching card grid)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Notifications")
                         .font(.system(size: 14, weight: .semibold))
-                    Text("Describe in 1–2 plain-English sentences which emails belong in this category. This is injected directly into the cached Hetzner triage prompt.")
+
+                    HStack(spacing: 8) {
+                        ForEach(Self.notificationOptions, id: \.value) { opt in
+                            let isSelected = (notifyPolicy == opt.value)
+                            let accent = CategoryPalette.swiftUIColor(for: selectedColor)
+                            Button {
+                                notifyPolicy = opt.value
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: opt.icon)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(isSelected ? accent : .secondary)
+                                    Text(opt.label)
+                                        .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
+                                        .foregroundStyle(.primary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .frame(maxWidth: .infinity)
+                                .background(
+                                    isSelected ? accent.opacity(0.16) : Color.secondary.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                                .overlay {
+                                    if isSelected {
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .strokeBorder(accent, lineWidth: 1.5)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                // Category Sorting Criteria
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("What Belongs Here")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("Describe in 1–2 plain-English sentences which emails belong in this category.")
                         .font(.system(size: 13.5))
                         .foregroundStyle(.secondary)
 
@@ -402,15 +428,15 @@ private struct PlaybookEditorDetailPane: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Personal Triage Playbook")
+                    Text("Inbox Sorting Guide")
                         .font(.system(size: 20, weight: .semibold))
-                    Text("Plain-English guidance synthesized from your Junk/Keep decisions and cached in Hetzner's system prompt.")
+                    Text("Plain-English sorting rules built from your category and priority choices. Edit freely anytime.")
                         .font(.system(size: 14))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if let pb = engine.playbook {
-                    Text("v\(pb.version) · \(pb.distilledByModel ?? "custom")")
+                    Text("Revision \(pb.version)")
                         .font(.system(size: 13, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8)
@@ -431,14 +457,14 @@ private struct PlaybookEditorDetailPane: View {
                 }
 
             HStack {
-                Button("Re-Distill from Feedback") {
+                Button("Rebuild Guide from History") {
                     Task {
                         busy = true
                         defer { busy = false }
                         do {
                             try await engine.redistillPlaybook()
                             draft = engine.playbook?.markdown ?? ""
-                            statusBanner = "Playbook re-distilled."
+                            statusBanner = "Sorting guide updated."
                         } catch {
                             statusBanner = error.localizedDescription
                         }
@@ -455,13 +481,13 @@ private struct PlaybookEditorDetailPane: View {
 
                 Spacer()
 
-                Button("Save Playbook") {
+                Button("Save Guide") {
                     Task {
                         busy = true
                         defer { busy = false }
                         do {
                             try await engine.savePlaybook(markdown: draft)
-                            statusBanner = "Playbook saved."
+                            statusBanner = "Sorting guide saved."
                         } catch {
                             statusBanner = error.localizedDescription
                         }

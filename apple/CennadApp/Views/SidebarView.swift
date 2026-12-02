@@ -36,8 +36,8 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
             }
 
-            Section("Intelligence & Security") {
-                Label("Triage Studio", systemImage: "slider.horizontal.3")
+            Section("Rules & Privacy") {
+                Label("Sorting & Rules", systemImage: "slider.horizontal.3")
                     .tag(SidebarDestination.triageStudio)
 
                 Label("Tracker Shield", systemImage: "shield.lefthalf.filled")

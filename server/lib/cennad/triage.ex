@@ -82,13 +82,26 @@ defmodule Cennad.Triage do
     ai_overrides = Keyword.get(opts, :ai_config, %{})
     force_distill? = Keyword.get(opts, :force_distill, false)
     clean_note = sanitize_user_note(Keyword.get(opts, :user_note))
+    body_excerpt = sanitize_body_excerpt(Keyword.get(opts, :body_excerpt))
     priority_override = normalize_optional_priority(Keyword.get(opts, :priority))
+
+    record_in_guide? =
+      Keyword.get(opts, :record_in_guide, false) or clean_note != "" or
+        not is_nil(priority_override)
+
     {provider, config} = Provider.resolve(ai_overrides)
 
     categories = Mail.list_categories(user_id)
     target_cat = find_category(categories, target_category_slug) || hd(categories)
 
-    summary = build_feedback_summary(message, clean_note)
+    effective_priority =
+      cond do
+        not is_nil(priority_override) -> priority_override
+        verdict == "junk" -> "low"
+        true -> message.priority
+      end
+
+    summary = build_feedback_summary(message, effective_priority, body_excerpt, clean_note)
 
     case provider.embed_text(summary, config) do
       {:ok, vector} ->
@@ -111,18 +124,11 @@ defmodule Cennad.Triage do
         do: Mail.trust_contact(user_id, from_addr, "manual")
     end
 
-    effective_priority =
-      cond do
-        not is_nil(priority_override) -> priority_override
-        verdict == "junk" -> "low"
-        true -> message.priority
-      end
-
     correction_reasoning =
       if clean_note != "" do
-        "Corrected to #{target_cat.name}: #{clean_note}"
+        "Sorted into #{target_cat.name} (#{effective_priority}): #{clean_note}"
       else
-        "Corrected to #{target_cat.name}"
+        "Sorted into #{target_cat.name} (#{effective_priority})"
       end
 
     {:ok, updated_msg} =
@@ -137,14 +143,21 @@ defmodule Cennad.Triage do
         priority: effective_priority,
         spam_score: if(verdict == "junk", do: 1.0, else: 0.0),
         triage_status: "manual",
-        ai_model: "user_corrected",
+        ai_model: "manual",
         ai_reasoning_encrypted: correction_reasoning,
         provenance: message.provenance,
         tracker_count: message.tracker_count
       })
 
-    if clean_note != "" do
-      append_correction_note_to_playbook(user_id, target_cat, message, clean_note)
+    if record_in_guide? do
+      append_contextual_rule_to_playbook(
+        user_id,
+        target_cat,
+        effective_priority,
+        message,
+        body_excerpt,
+        clean_note
+      )
     end
 
     maybe_bump_or_distill_playbook(user_id, provider, config, force_distill?)
@@ -405,24 +418,47 @@ defmodule Cennad.Triage do
 
   defp format_from_display(%{from_address: addr}), do: addr || ""
 
-  defp build_feedback_summary(message, clean_note) do
+  defp build_feedback_summary(message, priority, body_excerpt, clean_note) do
     env = message.encrypted_envelope || %{}
     prov = message.provenance || %{}
 
+    snippet =
+      if body_excerpt != "", do: body_excerpt, else: String.slice(env["preview"] || "", 0, 240)
+
     base =
-      "domain=#{prov["from_domain"] || env["from_domain"]} esp=#{prov["sending_esp"] || "none"} signals=#{Enum.join(prov["cold_outreach_signals"] || [], ",")} subject=#{env["subject"]} preview=#{String.slice(env["preview"] || "", 0, 240)}"
+      "priority=#{priority} domain=#{prov["from_domain"] || env["from_domain"]} sender=#{env["from_address"]} esp=#{prov["sending_esp"] || "none"} signals=#{Enum.join(prov["cold_outreach_signals"] || [], ",")} subject=#{env["subject"]} body_excerpt=#{snippet}"
 
     if clean_note != "" do
-      base <> " | user_reason=" <> clean_note
+      base <> " | user_note=" <> clean_note
     else
       base
     end
   end
 
-  defp append_correction_note_to_playbook(user_id, target_cat, message, clean_note) do
+  defp append_contextual_rule_to_playbook(
+         user_id,
+         target_cat,
+         priority,
+         message,
+         body_excerpt,
+         clean_note
+       ) do
     env = message.encrypted_envelope || %{}
-    domain = env["from_domain"] || message.provenance["from_domain"] || "sender"
-    bullet = "- **#{target_cat.name}** (`@#{domain}`): #{clean_note}"
+    sender = env["from_address"] || env["from_domain"] || "sender"
+    domain = env["from_domain"] || message.provenance["from_domain"] || sender
+    subject = (env["subject"] || "(No Subject)") |> String.replace(~r/\s+/, " ") |> String.trim()
+
+    snippet =
+      if(body_excerpt != "", do: body_excerpt, else: env["preview"] || "")
+      |> String.replace(~r/\s+/, " ")
+      |> String.trim()
+      |> String.slice(0, 220)
+
+    snippet_clause = if snippet != "", do: " · Content: \"#{snippet}\"", else: ""
+    note_clause = if clean_note != "", do: " — Note: #{clean_note}", else: ""
+
+    bullet =
+      "- **#{target_cat.name}** (`#{priority}` priority) — Example from `#{sender}` · Subject: \"#{subject}\"#{snippet_clause} *(apply to emails matching this subject/topic, not all mail from `@#{domain}`)*#{note_clause}"
 
     previous = Mail.latest_playbook(user_id)
     next_ver = if previous, do: previous.version + 1, else: 1
@@ -437,7 +473,7 @@ defmodule Cennad.Triage do
           end
 
         _ ->
-          "## Explicit User Triage Rules\n" <> bullet
+          "## Inbox Sorting Guide\n" <> bullet
       end
 
     _ =
@@ -447,12 +483,21 @@ defmodule Cennad.Triage do
         version: next_ver,
         encrypted_markdown: updated_md,
         overrides_since_distill: (previous && previous.overrides_since_distill) || 0,
-        distilled_by_model: "user_correction"
+        distilled_by_model: "manual_rule"
       })
       |> Repo.insert(user_id: user_id)
 
     :ok
   end
+
+  defp sanitize_body_excerpt(excerpt) when is_binary(excerpt) do
+    excerpt
+    |> String.replace(~r/\s+/, " ")
+    |> String.trim()
+    |> String.slice(0, 320)
+  end
+
+  defp sanitize_body_excerpt(_), do: ""
 
   defp sanitize_user_note(note) when is_binary(note) do
     note

@@ -611,14 +611,18 @@ struct CennadCoreTests {
             verdict: "keep",
             categorySlug: "transactional",
             userNote: "Print lab supplier invoices belong in Transactional",
-            priority: "urgent"
+            priority: "normal",
+            recordInGuide: true
         )
         #expect(aliceEngine.totalNonJunkCount == 2)
         let corrected = try #require(try aliceStore.getMessage(id: syncedMsg.id))
         #expect(corrected.categorySlug == "transactional")
-        #expect(corrected.priority == "urgent")
+        #expect(corrected.priority == "normal")
         #expect((corrected.aiReasoning ?? "").contains("Print lab supplier invoices"))
         let updatedPlaybookMD = aliceEngine.playbook?.markdown ?? ""
+        #expect(updatedPlaybookMD.contains("Croeso o Gymru"))
+        #expect(updatedPlaybookMD.contains("Live end-to-end Swift-Elixir body!"))
+        #expect(updatedPlaybookMD.contains("not all mail from"))
         #expect(updatedPlaybookMD.contains("Print lab supplier invoices"))
 
         await aliceEngine.refreshPrivacyDashboard()

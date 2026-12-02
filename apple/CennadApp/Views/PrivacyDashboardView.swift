@@ -104,7 +104,7 @@ struct PrivacyRulesDetailView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Deterministic Blocking Rules")
                     .font(.system(size: 20, weight: .semibold))
-                Text("Matching messages are quarantined immediately at zero AI cost before reaching your inbox.")
+                Text("Matching messages are quarantined immediately before reaching your inbox.")
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
             }
@@ -139,8 +139,10 @@ struct PrivacyRulesDetailView: View {
                 ContentUnavailableView(
                     "No Blocking Rules Yet",
                     systemImage: "shield.lefthalf.filled",
-                    description: Text("Add a tracker vendor, tracker domain, or sender rule above, or block directly from any message's Provenance header.")
+                    description: Text("Add a tracker vendor, tracker domain, or sender rule above, or block directly from any message's origin inspector.")
                 )
+                .padding(.vertical, 32)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else {
                 List {
                     ForEach(engine.blockingRules) { rule in

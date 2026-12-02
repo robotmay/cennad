@@ -662,17 +662,19 @@ public final class MailStore: Sendable {
         verdict: String,
         categorySlug: String,
         userNote: String? = nil,
+        bodyExcerpt: String? = nil,
         priority: String? = nil,
+        recordInGuide: Bool = false,
         queueOffline: Bool
     ) throws {
         try dbWriter.write { db in
             if var msg = try StoredMessage.fetchOne(db, key: messageId) {
                 msg.categorySlug = categorySlug
                 msg.triageStatus = "manual"
-                msg.aiModel = "user_corrected"
+                msg.aiModel = "manual"
                 let trimmedNote = (userNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedNote.isEmpty {
-                    msg.aiReasoning = "Corrected: \(trimmedNote)"
+                    msg.aiReasoning = trimmedNote
                 }
                 if let priority, ["urgent", "normal", "low"].contains(priority) {
                     msg.priority = priority
@@ -694,8 +696,14 @@ public final class MailStore: Sendable {
                 if let userNote, !userNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     payload["user_note"] = userNote
                 }
+                if let bodyExcerpt, !bodyExcerpt.isEmpty {
+                    payload["body_excerpt"] = bodyExcerpt
+                }
                 if let priority {
                     payload["priority"] = priority
+                }
+                if recordInGuide {
+                    payload["record_in_guide"] = "true"
                 }
                 let data = try JSONEncoder().encode(payload)
                 let mut = PendingMutation(

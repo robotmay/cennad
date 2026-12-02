@@ -26,13 +26,15 @@ public final class SyncEngine {
 
     /// Per-message resolved proxy image Data URIs (`[messageId: [proxyToken: dataURI]]`).
     public var loadedRemoteImages: [String: [String: String]] = [:]
-    /// Per-attachment cached binary payloads (`["\(messageId):\(partId)": Data]`) for inline viewing.
-    public var loadedAttachments: [String: Data] = [:]
-    public var loadingAttachmentKeys: Set<String> = []
     /// Per-sender persisted HTML vs Plain Text reader preference (`[normalizedEmail: preferPlainText]`).
     public var senderPlainTextPreferences: [String: Bool] = [:]
     /// General cross-device client preferences (`[key: value]`).
     public var generalPreferences: [String: String] = [:]
+
+    /// Off-main-thread attachment byte cache (`@ObservationIgnored` so background attachment downloads
+    /// never trigger global `@Observable` UI re-renders or block `@MainActor`).
+    @ObservationIgnored
+    private let attachmentCache = AttachmentMemoryCache()
 
     public let store: MailStore
     public let credentials: any CredentialStore
@@ -154,8 +156,8 @@ public final class SyncEngine {
         totalUrgentCount = 0
         selectedMessageId = nil
         loadedRemoteImages = [:]
-        loadedAttachments = [:]
-        loadingAttachmentKeys = []
+        let cache = attachmentCache
+        Task { await cache.clear() }
         senderPlainTextPreferences = [:]
         generalPreferences = [:]
         playbook = nil
@@ -284,15 +286,29 @@ public final class SyncEngine {
         verdict: String,
         categorySlug: String,
         userNote: String? = nil,
-        priority: String? = nil
+        bodyExcerpt: String? = nil,
+        priority: String? = nil,
+        recordInGuide: Bool = false
     ) async {
+        // Automatically extract a concise plain-text body snippet from the local store when recording in the guide
+        let resolvedExcerpt: String? = {
+            if let bodyExcerpt, !bodyExcerpt.isEmpty { return bodyExcerpt }
+            guard recordInGuide || (userNote != nil && !(userNote ?? "").isEmpty) || priority != nil,
+                  let msg = try? store.getMessage(id: messageId) else {
+                return nil
+            }
+            return String(msg.readablePlainTextBody.prefix(320))
+        }()
+
         if let token = currentToken, let client = try? makeClient() {
             try? store.applyLocalFeedback(
                 messageId: messageId,
                 verdict: verdict,
                 categorySlug: categorySlug,
                 userNote: userNote,
+                bodyExcerpt: resolvedExcerpt,
                 priority: priority,
+                recordInGuide: recordInGuide,
                 queueOffline: false
             )
             reloadFromLocalStore()
@@ -303,7 +319,9 @@ public final class SyncEngine {
                     verdict: verdict,
                     categorySlug: categorySlug,
                     userNote: userNote,
-                    priority: priority
+                    bodyExcerpt: resolvedExcerpt,
+                    priority: priority,
+                    recordInGuide: recordInGuide
                 )
                 if let pb = res.playbook {
                     self.playbook = pb
@@ -317,7 +335,9 @@ public final class SyncEngine {
                     verdict: verdict,
                     categorySlug: categorySlug,
                     userNote: userNote,
+                    bodyExcerpt: resolvedExcerpt,
                     priority: priority,
+                    recordInGuide: recordInGuide,
                     queueOffline: true
                 )
             }
@@ -327,7 +347,9 @@ public final class SyncEngine {
                 verdict: verdict,
                 categorySlug: categorySlug,
                 userNote: userNote,
+                bodyExcerpt: resolvedExcerpt,
                 priority: priority,
+                recordInGuide: recordInGuide,
                 queueOffline: true
             )
             reloadFromLocalStore()
@@ -343,37 +365,25 @@ public final class SyncEngine {
     public func downloadAttachment(messageId: String, partId: String) async throws -> Data {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         let client = try makeClient()
-        return try await client.downloadAttachment(token: token, messageId: messageId, partId: partId)
+        let cache = attachmentCache
+        let key = Self.attachmentCacheKey(messageId: messageId, partId: partId)
+        if let cached = await cache.get(key) {
+            return cached
+        }
+        let data = try await Task.detached(priority: .utility) {
+            try await client.downloadAttachment(token: token, messageId: messageId, partId: partId)
+        }.value
+        await cache.set(key, data: data)
+        return data
     }
 
     public static func attachmentCacheKey(messageId: String, partId: String) -> String {
         "\(messageId):\(partId)"
     }
 
-    @discardableResult
-    public func loadAttachmentInline(messageId: String, partId: String) async -> Data? {
-        let key = Self.attachmentCacheKey(messageId: messageId, partId: partId)
-        if let cached = loadedAttachments[key] {
-            return cached
-        }
-        guard !loadingAttachmentKeys.contains(key) else { return nil }
-        loadingAttachmentKeys.insert(key)
-        defer { loadingAttachmentKeys.remove(key) }
-
-        guard let data = try? await downloadAttachment(messageId: messageId, partId: partId) else {
-            return nil
-        }
-        loadedAttachments[key] = data
-        return data
-    }
-
-    public func preloadInlineAttachments(
-        for message: StoredMessage,
-        maxAutoInlineBytes: Int = 20 * 1024 * 1024
-    ) async {
-        for att in message.attachments where att.sizeBytes <= maxAutoInlineBytes {
-            _ = await loadAttachmentInline(messageId: message.id, partId: att.partId)
-        }
+    /// Non-isolated helper returning cached attachment bytes immediately if already downloaded.
+    public func cachedAttachmentBytes(messageId: String, partId: String) async -> Data? {
+        await attachmentCache.get(Self.attachmentCacheKey(messageId: messageId, partId: partId))
     }
 
     public func prefersPlainText(forSender rawAddress: String) -> Bool {
@@ -636,7 +646,9 @@ public final class SyncEngine {
                             verdict: verdict,
                             categorySlug: slug,
                             userNote: dict["user_note"],
-                            priority: dict["priority"]
+                            bodyExcerpt: dict["body_excerpt"],
+                            priority: dict["priority"],
+                            recordInGuide: dict["record_in_guide"] == "true"
                         )
                         if let pb = res.playbook {
                             self.playbook = pb
@@ -657,5 +669,33 @@ public final class SyncEngine {
                 break
             }
         }
+    }
+}
+
+/// Thread-safe background cache for fetched attachment bytes so attachment loading never
+/// touches `@MainActor` or triggers `@Observable` view churn across the reader pane.
+actor AttachmentMemoryCache {
+    private var entries: [String: Data] = [:]
+    private var order: [String] = []
+    private let maxEntries = 32
+
+    func get(_ key: String) -> Data? {
+        entries[key]
+    }
+
+    func set(_ key: String, data: Data) {
+        if entries[key] == nil {
+            order.append(key)
+            if order.count > maxEntries, let oldest = order.first {
+                order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+        }
+        entries[key] = data
+    }
+
+    func clear() {
+        entries.removeAll()
+        order.removeAll()
     }
 }

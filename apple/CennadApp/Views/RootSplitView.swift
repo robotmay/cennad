@@ -71,7 +71,7 @@ public struct RootSplitView: View {
                             MessageListView(
                                 engine: engine,
                                 onCompose: { draft in triggerCompose(draft) },
-                                onCorrectAI: { msg in correctingMessage = msg }
+                                onReclassify: { msg in correctingMessage = msg }
                             )
                         }
                     }
@@ -91,7 +91,7 @@ public struct RootSplitView: View {
                                     onReply: { msg in
                                         triggerCompose(.reply(to: msg))
                                     },
-                                    onCorrectAI: { msg in
+                                    onReclassify: { msg in
                                         correctingMessage = msg
                                     }
                                 )
@@ -99,7 +99,7 @@ public struct RootSplitView: View {
                                 ContentUnavailableView {
                                     Label("Connect Your First Mail Account", systemImage: "tray.and.arrow.down")
                                 } description: {
-                                    Text("Add an IMAP/SMTP account to start live True-Origin verification, tracker stripping, and Hetzner AI triage.")
+                                    Text("Add an IMAP/SMTP account to start live sender verification, tracker stripping, and automatic inbox sorting.")
                                 } actions: {
                                     Button("Add IMAP Account") {
                                         showingAddAccount = true
@@ -151,7 +151,7 @@ public struct RootSplitView: View {
                     MailAccountFormSheet(engine: engine, existingAccount: acc)
                 }
                 .sheet(item: $correctingMessage) { msg in
-                    CorrectAITriageSheet(engine: engine, message: msg)
+                    ReclassifyMessageSheet(engine: engine, message: msg)
                 }
             } else {
                 AccountSetupView(engine: engine)
