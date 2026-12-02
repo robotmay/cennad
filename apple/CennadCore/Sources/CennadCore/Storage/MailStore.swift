@@ -154,6 +154,27 @@ public final class MailStore: Sendable {
         }
     }
 
+    public func saveCurrentUser(_ user: CennadUser) throws {
+        try bindToUser(user.id)
+        let json = String(data: try JSONEncoder().encode(user), encoding: .utf8) ?? "{}"
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "INSERT INTO kv_meta (key, value) VALUES ('cached_user_json', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                arguments: [json]
+            )
+        }
+    }
+
+    public func loadCachedUser() throws -> CennadUser? {
+        try dbWriter.read { db in
+            guard let json = try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'cached_user_json'"),
+                  let data = json.data(using: .utf8) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(CennadUser.self, from: data)
+        }
+    }
+
     public func wipeAllUserData() throws {
         try dbWriter.write { db in
             try db.execute(sql: "DELETE FROM pending_mutations")

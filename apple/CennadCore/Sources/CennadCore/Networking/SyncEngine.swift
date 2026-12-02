@@ -56,6 +56,9 @@ public final class SyncEngine {
         self.serverURLString = serverURLString
         self.urlSession = urlSession
         self.authToken = credentials.loadToken(forServer: serverURLString)
+        if self.authToken != nil {
+            self.currentUser = try? store.loadCachedUser()
+        }
         reloadFromLocalStore()
     }
 
@@ -63,15 +66,32 @@ public final class SyncEngine {
         if authToken == nil {
             authToken = credentials.loadToken(forServer: serverURLString)
         }
-        guard authToken != nil, currentUser == nil else { return }
-        isRestoringSession = true
-        defer { isRestoringSession = false }
+        guard authToken != nil else { return }
+
+        // Only show a brief loading state on the very first launch if no cached user exists yet on disk;
+        // otherwise open instantaneously (0 ms) from local SQLite and sync silently in the background!
+        let needsInitialBootstrap = (currentUser == nil)
+        if needsInitialBootstrap { isRestoringSession = true }
+
         do {
-            try await performFullSync()
+            let token = authToken!
+            let client = try makeClient()
+            let boot = try await client.bootstrap(token: token)
+            try store.saveCurrentUser(boot.user)
+            currentUser = boot.user
+            playbook = boot.playbook
+            try store.saveAccounts(boot.accounts)
+            try store.saveCategories(boot.categories)
+            reloadFromLocalStore()
+            isRestoringSession = false
+
             startLiveSocket()
+            try await performFullSync()
         } catch CennadAPIError.unauthorized {
+            isRestoringSession = false
             try? logout()
         } catch {
+            isRestoringSession = false
             lastErrorMessage = error.localizedDescription
         }
     }
@@ -98,7 +118,7 @@ public final class SyncEngine {
             auth = try await client.login(email: email, password: password, deviceName: deviceName)
         }
 
-        try store.bindToUser(auth.user.id)
+        try store.saveCurrentUser(auth.user)
         try credentials.saveToken(auth.token, forServer: serverURLString)
         self.authToken = auth.token
         self.currentUser = auth.user
@@ -142,11 +162,12 @@ public final class SyncEngine {
 
         // 2. Bootstrap user, accounts, categories, and Playbook
         let boot = try await client.bootstrap(token: token)
-        try store.bindToUser(boot.user.id)
+        try store.saveCurrentUser(boot.user)
         currentUser = boot.user
         playbook = boot.playbook
         try store.saveAccounts(boot.accounts)
         try store.saveCategories(boot.categories)
+        reloadFromLocalStore()
 
         // 3. Page delta sync from last local cursor
         var cursor = try store.lastSyncSeq()
@@ -159,13 +180,20 @@ public final class SyncEngine {
             hasMore = delta.hasMore && !delta.messages.isEmpty
         }
 
-        // 4. Batch-hydrate ALL non-junk messages missing local bodies BEFORE refreshing the UI
+        // 4. Hydrate missing non-junk messages in fast 5-message micro-batches so large attachments
+        // never hit HTTP/IMAP timeouts, updating the UI progressively after each completed batch!
         while true {
-            let missingIds = try store.unhydratedNonJunkMessageIds(limit: 30)
+            let missingIds = try store.unhydratedNonJunkMessageIds(limit: 5)
             if missingIds.isEmpty { break }
-            let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
-            if hydrated.isEmpty { break }
-            try store.saveHydratedBodies(hydrated)
+            do {
+                let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
+                if hydrated.isEmpty { break }
+                try store.saveHydratedBodies(hydrated)
+                reloadFromLocalStore()
+            } catch {
+                lastErrorMessage = error.localizedDescription
+                break
+            }
         }
 
         reloadFromLocalStore()

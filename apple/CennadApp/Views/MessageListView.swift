@@ -3,7 +3,6 @@ import CennadCore
 
 struct MessageListView: View {
     @Bindable var engine: SyncEngine
-    @Binding var showingCompose: Bool
 
     var body: some View {
         List(selection: $engine.selectedMessageId) {

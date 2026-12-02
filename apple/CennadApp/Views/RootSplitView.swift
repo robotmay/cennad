@@ -11,14 +11,25 @@ public enum SidebarDestination: Hashable {
 
 public struct RootSplitView: View {
     @Bindable var engine: SyncEngine
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
+
     @State private var destination: SidebarDestination? = .allInbox
-    @State private var showingCompose: Bool = false
-    @State private var replyDraftMessage: StoredMessage?
+    @State private var iOSComposeDraft: ComposeDraft?
     @State private var showingAddAccount: Bool = false
     @State private var editingAccount: MailAccountRecord?
 
     public init(engine: SyncEngine) {
         self.engine = engine
+    }
+
+    private func triggerCompose(_ draft: ComposeDraft) {
+        #if os(macOS)
+        openWindow(id: "compose", value: draft)
+        #else
+        iOSComposeDraft = draft
+        #endif
     }
 
     public var body: some View {
@@ -33,7 +44,9 @@ public struct RootSplitView: View {
                         selection: $destination,
                         showingAddAccount: $showingAddAccount,
                         editingAccount: $editingAccount,
-                        showingCompose: $showingCompose
+                        onComposeNew: {
+                            triggerCompose(.newMessage(defaultAccountId: engine.accounts.first?.id))
+                        }
                     )
                     .navigationSplitViewColumnWidth(min: 235, ideal: 260, max: 320)
                 } content: {
@@ -49,10 +62,7 @@ public struct RootSplitView: View {
                         case .privacyDashboard:
                             PrivacyDashboardView(engine: engine)
                         default:
-                            MessageListView(
-                                engine: engine,
-                                showingCompose: $showingCompose
-                            )
+                            MessageListView(engine: engine)
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 315, ideal: 370, max: 480)
@@ -63,8 +73,7 @@ public struct RootSplitView: View {
                                 engine: engine,
                                 message: selected,
                                 onReply: { msg in
-                                    replyDraftMessage = msg
-                                    showingCompose = true
+                                    triggerCompose(.reply(to: msg))
                                 }
                             )
                         } else if engine.accounts.isEmpty {
@@ -108,9 +117,13 @@ public struct RootSplitView: View {
                         break
                     }
                 }
-                .sheet(isPresented: $showingCompose, onDismiss: { replyDraftMessage = nil }) {
-                    ComposeSheetView(engine: engine, replyTo: replyDraftMessage)
+                #if os(iOS)
+                .sheet(item: $iOSComposeDraft) { draft in
+                    NavigationStack {
+                        ComposeMessageView(engine: engine, draft: draft)
+                    }
                 }
+                #endif
                 .sheet(isPresented: $showingAddAccount) {
                     MailAccountFormSheet(engine: engine, existingAccount: nil)
                 }

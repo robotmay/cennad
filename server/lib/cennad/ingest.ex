@@ -111,25 +111,36 @@ defmodule Cennad.Ingest do
       messages
       |> Enum.group_by(&{&1.account_id, &1.mailbox})
       |> Enum.flat_map(fn {{account_id, mailbox}, group_msgs} ->
-        uids = Enum.map(group_msgs, & &1.uid)
+        group_msgs
+        |> Enum.chunk_every(5)
+        |> Enum.flat_map(fn batch_msgs ->
+          uids = Enum.map(batch_msgs, & &1.uid)
 
-        case Runtime.hydrate_messages(user_id, account_id, mailbox, uids) do
-          {:ok, raw_items} ->
-            by_uid = Map.new(raw_items, &{&1.uid, &1})
+          case Runtime.hydrate_messages(
+                 user_id,
+                 account_id,
+                 mailbox,
+                 uids,
+                 ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[]"],
+                 45_000
+               ) do
+            {:ok, raw_items} ->
+              by_uid = Map.new(raw_items, &{&1.uid, &1})
 
-            Enum.flat_map(group_msgs, fn msg ->
-              case Map.get(by_uid, msg.uid) do
-                %{bodies: %{"BODY[]" => raw}} when is_binary(raw) ->
-                  [format_hydrated_payload(user_id, msg, raw)]
+              Enum.flat_map(batch_msgs, fn msg ->
+                case Map.get(by_uid, msg.uid) do
+                  %{bodies: %{"BODY[]" => raw}} when is_binary(raw) ->
+                    [format_hydrated_payload(user_id, msg, raw)]
 
-                _ ->
-                  []
-              end
-            end)
+                  _ ->
+                    []
+                end
+              end)
 
-          {:error, _} ->
-            []
-        end
+            {:error, _} ->
+              []
+          end
+        end)
       end)
 
     {:ok, hydrated}

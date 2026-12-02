@@ -211,6 +211,17 @@ struct CennadCoreTests {
         #expect(decoded?.message.id == "ws-1")
         #expect(decoded?.hydrated?.textPlain == "Live body")
         #expect(decoded?.hydrated?.blockedBeaconCount == 1)
+
+        // ComposeDraft reply builder & recipient token parser
+        let parsedTokens = ComposeDraft.parseRecipientTokens(" alice@wales.org, bob@cymru.wales ;  \n carol@example.com ")
+        #expect(parsedTokens == ["alice@wales.org", "bob@cymru.wales", "carol@example.com"])
+
+        let stored = try! StoredMessage.fromWire(msgDTO)
+        let replyDraft = ComposeDraft.reply(to: stored)
+        #expect(replyDraft.isReply == true)
+        #expect(replyDraft.toRecipients == ["sian@wales.org"])
+        #expect(replyDraft.subject == "Re: Live Push")
+        #expect(replyDraft.inReplyTo == "<thread-99@wales.org>")
     }
 
     @Test("End-to-end SyncEngine integration: auth, offline outbox replay, delta sync, non-junk hydration, and blind image proxy")
@@ -413,16 +424,18 @@ struct CennadCoreTests {
         try await aliceEngine.login(email: aliceEmail, password: "swift-alice-password-123", registerNew: false)
         #expect(aliceEngine.isAuthenticated == true)
 
-        // Simulate app relaunch reading saved token from CredentialStore
+        // Simulate app relaunch reading saved token + cached user/accounts/messages synchronously (0 ms, zero spinner!)
         let relaunchedEngine = SyncEngine(
             store: aliceStore,
             credentials: aliceCreds,
             serverURLString: liveURL,
             urlSession: .shared
         )
+        #expect(relaunchedEngine.isAuthenticated == true)
+        #expect(relaunchedEngine.isRestoringSession == false)
+        #expect(relaunchedEngine.currentUser?.email == aliceEmail)
         await relaunchedEngine.restoreSessionIfAvailable()
         #expect(relaunchedEngine.isAuthenticated == true)
-        #expect(relaunchedEngine.currentUser?.email == aliceEmail)
 
         try await bobEngine.login(
             email: "swift-bob-\(runId)@cennad.wales",

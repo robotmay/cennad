@@ -270,6 +270,7 @@ public final class CennadAPIClient: Sendable {
         public let accountId: String
         public let to: [String]
         public let cc: [String]
+        public let bcc: [String]
         public let subject: String
         public let textBody: String
         public let inReplyTo: String?
@@ -280,6 +281,7 @@ public final class CennadAPIClient: Sendable {
             case accountId = "account_id"
             case to
             case cc
+            case bcc
             case subject
             case textBody = "text_body"
             case inReplyTo = "in_reply_to"
@@ -291,6 +293,7 @@ public final class CennadAPIClient: Sendable {
             accountId: String,
             to: [String],
             cc: [String] = [],
+            bcc: [String] = [],
             subject: String,
             textBody: String,
             inReplyTo: String? = nil,
@@ -300,6 +303,7 @@ public final class CennadAPIClient: Sendable {
             self.accountId = accountId
             self.to = to
             self.cc = cc
+            self.bcc = bcc
             self.subject = subject
             self.textBody = textBody
             self.inReplyTo = inReplyTo

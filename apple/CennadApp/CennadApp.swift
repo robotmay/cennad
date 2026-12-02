@@ -19,14 +19,28 @@ struct CennadApp: App {
         #if os(macOS)
         .defaultSize(width: 1300, height: 820)
         #endif
+
+        #if os(macOS)
+        WindowGroup("Compose", id: "compose", for: ComposeDraft.self) { $draft in
+            ComposeMessageView(
+                engine: engine,
+                draft: draft
+            )
+        } defaultValue: {
+            ComposeDraft.newMessage(defaultAccountId: engine.accounts.first?.id)
+        }
+        .defaultSize(width: 680, height: 540)
+        #endif
     }
 
     static func sharedDatabaseURL() -> URL {
+        #if os(iOS)
         if let container = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: "group.co.uk.afternoonrobot.Cennad"
-        ) {
+        ), FileManager.default.isWritableFile(atPath: container.path) {
             return container.appendingPathComponent("cennad_cache.sqlite")
         }
+        #endif
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return appSupport
             .appendingPathComponent("Cennad", isDirectory: true)

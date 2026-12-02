@@ -6,7 +6,7 @@ struct SidebarView: View {
     @Binding var selection: SidebarDestination?
     @Binding var showingAddAccount: Bool
     @Binding var editingAccount: MailAccountRecord?
-    @Binding var showingCompose: Bool
+    let onComposeNew: () -> Void
 
     var body: some View {
         List(selection: $selection) {
@@ -78,7 +78,7 @@ struct SidebarView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    showingCompose = true
+                    onComposeNew()
                 } label: {
                     Label("Compose", systemImage: "square.and.pencil")
                 }

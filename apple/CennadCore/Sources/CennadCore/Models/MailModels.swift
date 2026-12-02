@@ -670,3 +670,87 @@ public struct TriagePlaybookDTO: Codable, Sendable, Equatable {
         case distilledByModel = "distilled_by_model"
     }
 }
+
+// MARK: - Compose Window Draft Model
+
+public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var accountId: String?
+    public var toRecipients: [String]
+    public var ccRecipients: [String]
+    public var bccRecipients: [String]
+    public var subject: String
+    public var bodyText: String
+    public var inReplyTo: String?
+    public var references: [String]
+    public var isReply: Bool
+
+    public init(
+        id: UUID = UUID(),
+        accountId: String? = nil,
+        toRecipients: [String] = [],
+        ccRecipients: [String] = [],
+        bccRecipients: [String] = [],
+        subject: String = "",
+        bodyText: String = "",
+        inReplyTo: String? = nil,
+        references: [String] = [],
+        isReply: Bool = false
+    ) {
+        self.id = id
+        self.accountId = accountId
+        self.toRecipients = toRecipients
+        self.ccRecipients = ccRecipients
+        self.bccRecipients = bccRecipients
+        self.subject = subject
+        self.bodyText = bodyText
+        self.inReplyTo = inReplyTo
+        self.references = references
+        self.isReply = isReply
+    }
+
+    public static func newMessage(defaultAccountId: String? = nil) -> ComposeDraft {
+        ComposeDraft(accountId: defaultAccountId, isReply: false)
+    }
+
+    public static func reply(to message: StoredMessage) -> ComposeDraft {
+        let replyAddr: String = {
+            if let rt = message.envelope?.replyTo.first?.address, !rt.isEmpty {
+                return rt
+            }
+            return message.fromAddress
+        }()
+
+        let replySubject: String = {
+            if message.subject.lowercased().hasPrefix("re:") {
+                return message.subject
+            }
+            return "Re: \(message.subject)"
+        }()
+
+        let senderLabel = message.fromName ?? message.fromAddress
+        let dateStr = message.envelope?.dateRaw ?? "earlier"
+        let quoted = (message.textPlain ?? message.preview)
+            .components(separatedBy: .newlines)
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+
+        return ComposeDraft(
+            accountId: message.accountId,
+            toRecipients: [replyAddr],
+            subject: replySubject,
+            bodyText: "\n\nOn \(dateStr), \(senderLabel) wrote:\n\(quoted)",
+            inReplyTo: message.threadKey,
+            references: message.threadKey.map { [$0] } ?? [],
+            isReply: true
+        )
+    }
+
+    /// Splits typed recipient text (comma/semicolon/newline separated) into clean addresses.
+    public static func parseRecipientTokens(_ raw: String) -> [String] {
+        raw
+            .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+}
