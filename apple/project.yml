@@ -1,0 +1,56 @@
+name: Cennad
+options:
+  bundleIdPrefix: co.uk.afternoonrobot
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "15.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEVELOPMENT_TEAM: LUTPKL9276
+    CODE_SIGN_STYLE: Automatic
+
+packages:
+  CennadCore:
+    path: CennadCore
+
+targets:
+  Cennad:
+    type: application
+    platform: [iOS, macOS]
+    sources:
+      - path: CennadApp
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.uk.afternoonrobot.Cennad
+        PRODUCT_NAME: Cennad
+        INFOPLIST_FILE: CennadApp/Info.plist
+        ENABLE_USER_SCRIPT_SANDBOXING: true
+    dependencies:
+      - package: CennadCore
+        product: CennadCore
+      - target: CennadNotificationExtension
+        platformFilter: iOS
+
+  CennadNotificationExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: CennadNotificationExtension
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.uk.afternoonrobot.Cennad.NotificationService
+        PRODUCT_NAME: CennadNotificationExtension
+        INFOPLIST_FILE: CennadNotificationExtension/Info.plist
+        SKIP_INSTALL: true
+    dependencies:
+      - package: CennadCore
+        product: CennadCore

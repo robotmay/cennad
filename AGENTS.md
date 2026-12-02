@@ -12,6 +12,14 @@ Privacy-first, AI-triaged email system (`cennad.wales`) built with an Elixir/OTP
 - `mix setup` — install dependencies, create and migrate database, seed defaults
 - `mix phx.server` — start Phoenix server on `http://localhost:4000`
 - `mix precommit` — compile with `--warnings-as-errors`, check unused deps, format, and run ExUnit
+- `mix test.fullstack` — boot live Bandit + PostgreSQL + `FakeImapServer` and execute the Swift 6 `CennadCoreTests` full-stack wire & cross-tenant safety suite
+
+## Apple Client Commands (`cd apple`)
+
+- `cd CennadCore && swift test` — run Swift 6 `GRDB`/SQLite/FTS5, CSP, offline outbox, and data-safety tests
+- `xcodegen generate` — regenerate `Cennad.xcodeproj` from `project.yml`
+- `xcodebuild -project Cennad.xcodeproj -scheme Cennad_macOS -destination 'platform=macOS,arch=arm64' build` — build macOS app
+- `xcodebuild -project Cennad.xcodeproj -scheme Cennad_iOS -destination 'generic/platform=iOS Simulator' build` — build iOS app + Notification Service Extension
 
 ## Security & Architecture Guardrails
 

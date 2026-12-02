@@ -5,12 +5,9 @@ defmodule CennadWeb.MailChannel do
   """
   use CennadWeb, :channel
 
-  alias Cennad.Runtime
-
   @impl true
   def join("user:" <> requested_user_id, _payload, socket) do
     if requested_user_id == socket.assigns.user_id do
-      Phoenix.PubSub.subscribe(Cennad.PubSub, Runtime.user_topic(requested_user_id))
       {:ok, %{user_id: requested_user_id}, socket}
     else
       {:error, %{reason: "unauthorized_tenant"}}

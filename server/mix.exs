@@ -26,7 +26,7 @@ defmodule Cennad.MixProject do
 
   def cli do
     [
-      preferred_envs: [precommit: :test]
+      preferred_envs: [precommit: :test, "test.fullstack": :test]
     ]
   end
 
@@ -69,6 +69,11 @@ defmodule Cennad.MixProject do
       "ecto.setup": ["ecto.create", "ecto.migrate", "run priv/repo/seeds.exs"],
       "ecto.reset": ["ecto.drop", "ecto.setup"],
       test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"],
+      "test.fullstack": [
+        "ecto.create --quiet",
+        "ecto.migrate --quiet",
+        "run scripts/test_fullstack_e2e.exs"
+      ],
       precommit: ["compile --warnings-as-errors", "deps.unlock --unused", "format", "test"]
     ]
   end

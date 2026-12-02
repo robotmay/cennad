@@ -1,0 +1,512 @@
+import Foundation
+
+public enum CennadAPIError: Error, LocalizedError, Sendable {
+    case invalidServerURL
+    case unauthorized
+    case forbidden(String)
+    case notFound
+    case serverError(Int, String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidServerURL: return "Invalid server URL."
+        case .unauthorized: return "Session expired or invalid credentials."
+        case .forbidden(let msg): return "Forbidden: \(msg)"
+        case .notFound: return "Requested resource was not found."
+        case .serverError(let code, let msg): return "Server error (\(code)): \(msg)"
+        }
+    }
+}
+
+public struct AuthSessionResponse: Codable, Sendable {
+    public let user: CennadUser
+    public let token: String
+}
+
+public struct BootstrapResponse: Codable, Sendable {
+    public let user: CennadUser
+    public let categories: [CategoryRecord]
+    public let accounts: [MailAccountRecord]
+    public let playbook: TriagePlaybookDTO?
+}
+
+public struct SyncDeltaResponse: Codable, Sendable {
+    public let syncSeq: Int64
+    public let hasMore: Bool
+    public let messages: [MessageWireDTO]
+    public let categories: [CategoryRecord]
+
+    enum CodingKeys: String, CodingKey {
+        case syncSeq = "sync_seq"
+        case hasMore = "has_more"
+        case messages
+        case categories
+    }
+}
+
+public struct HydrateBatchResponse: Codable, Sendable {
+    public let hydrated: [HydratedBodyDTO]
+}
+
+public struct LivePushFrame: Codable, Sendable {
+    public let notifyPolicy: String?
+    public let message: MessageWireDTO
+    public let hydrated: HydratedBodyDTO?
+
+    enum CodingKeys: String, CodingKey {
+        case notifyPolicy = "notify_policy"
+        case message
+        case hydrated
+    }
+}
+
+public final class CennadAPIClient: Sendable {
+    public let baseURL: URL
+    private let session: URLSession
+
+    public init(baseURL: URL, session: URLSession = .shared) {
+        self.baseURL = baseURL
+        self.session = session
+    }
+
+    // MARK: - Auth
+
+    public func register(email: String, password: String, deviceName: String) async throws -> AuthSessionResponse {
+        let body: [String: String] = ["email": email, "password": password, "device_name": deviceName]
+        return try await requestJSON(method: "POST", path: "/api/v1/auth/register", token: nil, body: body)
+    }
+
+    public func login(email: String, password: String, deviceName: String) async throws -> AuthSessionResponse {
+        let body: [String: String] = ["email": email, "password": password, "device_name": deviceName]
+        return try await requestJSON(method: "POST", path: "/api/v1/auth/login", token: nil, body: body)
+    }
+
+    // MARK: - Sync & Hydration
+
+    public func bootstrap(token: String) async throws -> BootstrapResponse {
+        try await requestJSON(method: "GET", path: "/api/v1/bootstrap", token: token)
+    }
+
+    public func syncDelta(token: String, sinceSeq: Int64, limit: Int = 250) async throws -> SyncDeltaResponse {
+        try await requestJSON(
+            method: "GET",
+            path: "/api/v1/sync",
+            queryItems: [
+                URLQueryItem(name: "since_seq", value: String(sinceSeq)),
+                URLQueryItem(name: "limit", value: String(limit))
+            ],
+            token: token
+        )
+    }
+
+    public func hydrateMessages(token: String, messageIds: [String]) async throws -> [HydratedBodyDTO] {
+        guard !messageIds.isEmpty else { return [] }
+        let resp: HydrateBatchResponse = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/messages/hydrate",
+            token: token,
+            body: ["message_ids": messageIds]
+        )
+        return resp.hydrated
+    }
+
+    public func downloadAttachment(token: String, messageId: String, partId: String) async throws -> Data {
+        let (data, _) = try await rawRequest(
+            method: "GET",
+            path: "/api/v1/messages/\(messageId)/attachments/\(partId)",
+            token: token
+        )
+        return data
+    }
+
+    // MARK: - Accounts & Categories
+
+    public struct CreateAccountPayload: Encodable, Sendable {
+        public let label: String
+        public let emailAddress: String
+        public let imapHost: String
+        public let imapPort: Int
+        public let smtpHost: String
+        public let smtpPort: Int
+        public let username: String
+        public let password: String
+
+        enum CodingKeys: String, CodingKey {
+            case label
+            case emailAddress = "email_address"
+            case imapHost = "imap_host"
+            case imapPort = "imap_port"
+            case smtpHost = "smtp_host"
+            case smtpPort = "smtp_port"
+            case username
+            case password
+        }
+
+        public init(
+            label: String,
+            emailAddress: String,
+            imapHost: String,
+            imapPort: Int = 993,
+            smtpHost: String,
+            smtpPort: Int = 465,
+            username: String,
+            password: String
+        ) {
+            self.label = label
+            self.emailAddress = emailAddress
+            self.imapHost = imapHost
+            self.imapPort = imapPort
+            self.smtpHost = smtpHost
+            self.smtpPort = smtpPort
+            self.username = username
+            self.password = password
+        }
+    }
+
+    public func createAccount(token: String, payload: CreateAccountPayload) async throws -> MailAccountRecord {
+        struct Wrapper: Decodable { let account: MailAccountRecord }
+        let res: Wrapper = try await requestJSON(method: "POST", path: "/api/v1/accounts", token: token, body: payload)
+        return res.account
+    }
+
+    public struct CreateCategoryPayload: Encodable, Sendable {
+        public let name: String
+        public let icon: String
+        public let color: String
+        public let aiDescription: String
+        public let notifyPolicy: String
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case icon
+            case color
+            case aiDescription = "ai_description"
+            case notifyPolicy = "notify_policy"
+        }
+
+        public init(name: String, icon: String, color: String, aiDescription: String, notifyPolicy: String) {
+            self.name = name
+            self.icon = icon
+            self.color = color
+            self.aiDescription = aiDescription
+            self.notifyPolicy = notifyPolicy
+        }
+    }
+
+    public func createCategory(token: String, payload: CreateCategoryPayload) async throws -> CategoryRecord {
+        struct Wrapper: Decodable { let category: CategoryRecord }
+        let res: Wrapper = try await requestJSON(method: "POST", path: "/api/v1/categories", token: token, body: payload)
+        return res.category
+    }
+
+    // MARK: - Mutations, Feedback, Unsubscribe & Outbound Send
+
+    public func updateFlags(token: String, messageId: String, mode: String, flags: [String]) async throws -> MessageWireDTO {
+        struct Body: Encodable { let mode: String; let flags: [String] }
+        struct Wrapper: Decodable { let message: MessageWireDTO }
+        let res: Wrapper = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/messages/\(messageId)/flags",
+            token: token,
+            body: Body(mode: mode, flags: flags)
+        )
+        return res.message
+    }
+
+    public func submitFeedback(token: String, messageId: String, verdict: String, categorySlug: String) async throws -> MessageWireDTO {
+        struct Body: Encodable {
+            let verdict: String
+            let categorySlug: String
+            enum CodingKeys: String, CodingKey { case verdict; case categorySlug = "category_slug" }
+        }
+        struct Wrapper: Decodable { let message: MessageWireDTO }
+        let res: Wrapper = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/messages/\(messageId)/feedback",
+            token: token,
+            body: Body(verdict: verdict, categorySlug: categorySlug)
+        )
+        return res.message
+    }
+
+    public func oneClickUnsubscribe(token: String, messageId: String) async throws {
+        _ = try await rawRequest(method: "POST", path: "/api/v1/messages/\(messageId)/unsubscribe", token: token)
+    }
+
+    public struct OutboundAttachmentPayload: Encodable, Sendable {
+        public let filename: String
+        public let contentType: String
+        public let base64: String
+
+        enum CodingKeys: String, CodingKey {
+            case filename
+            case contentType = "content_type"
+            case base64
+        }
+
+        public init(filename: String, contentType: String, data: Data) {
+            self.filename = filename
+            self.contentType = contentType
+            self.base64 = data.base64EncodedString()
+        }
+    }
+
+    public struct SendEmailPayload: Encodable, Sendable {
+        public let accountId: String
+        public let to: [String]
+        public let cc: [String]
+        public let subject: String
+        public let textBody: String
+        public let inReplyTo: String?
+        public let references: [String]
+        public let attachments: [OutboundAttachmentPayload]
+
+        enum CodingKeys: String, CodingKey {
+            case accountId = "account_id"
+            case to
+            case cc
+            case subject
+            case textBody = "text_body"
+            case inReplyTo = "in_reply_to"
+            case references
+            case attachments
+        }
+
+        public init(
+            accountId: String,
+            to: [String],
+            cc: [String] = [],
+            subject: String,
+            textBody: String,
+            inReplyTo: String? = nil,
+            references: [String] = [],
+            attachments: [OutboundAttachmentPayload] = []
+        ) {
+            self.accountId = accountId
+            self.to = to
+            self.cc = cc
+            self.subject = subject
+            self.textBody = textBody
+            self.inReplyTo = inReplyTo
+            self.references = references
+            self.attachments = attachments
+        }
+    }
+
+    public func sendMessage(token: String, payload: SendEmailPayload) async throws -> String {
+        struct Resp: Decodable { let message_id: String }
+        let res: Resp = try await requestJSON(method: "POST", path: "/api/v1/messages/send", token: token, body: payload)
+        return res.message_id
+    }
+
+    // MARK: - Privacy Stats, Rules, Proxied Images & Playbook
+
+    public func fetchPrivacyStats(token: String) async throws -> PrivacyStatsResponse {
+        try await requestJSON(method: "GET", path: "/api/v1/privacy/stats", token: token)
+    }
+
+    public func listBlockingRules(token: String) async throws -> [BlockingRuleDTO] {
+        struct Wrapper: Decodable { let rules: [BlockingRuleDTO] }
+        let res: Wrapper = try await requestJSON(method: "GET", path: "/api/v1/privacy/rules", token: token)
+        return res.rules
+    }
+
+    public func createBlockingRule(token: String, ruleType: String, pattern: String, action: String = "quarantine") async throws -> BlockingRuleDTO {
+        struct Body: Encodable {
+            let rule_type: String
+            let pattern: String
+            let action: String
+        }
+        struct Wrapper: Decodable { let rule: BlockingRuleDTO }
+        let res: Wrapper = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/privacy/rules",
+            token: token,
+            body: Body(rule_type: ruleType, pattern: pattern, action: action)
+        )
+        return res.rule
+    }
+
+    public func deleteBlockingRule(token: String, ruleId: String) async throws {
+        _ = try await rawRequest(method: "DELETE", path: "/api/v1/privacy/rules/\(ruleId)", token: token)
+    }
+
+    public func fetchProxiedImageAsDataURI(token: String, proxyToken: String) async throws -> String {
+        let (data, response) = try await rawRequest(
+            method: "GET",
+            path: "/api/v1/proxy/image",
+            queryItems: [URLQueryItem(name: "token", value: proxyToken)],
+            token: token
+        )
+        let mimeType = (response.mimeType ?? "image/png").lowercased()
+        guard mimeType.hasPrefix("image/"), mimeType != "image/svg+xml" else {
+            throw CennadAPIError.forbidden("Unsupported image media type")
+        }
+        return "data:\(mimeType);base64,\(data.base64EncodedString())"
+    }
+
+    public func fetchPlaybook(token: String) async throws -> TriagePlaybookDTO? {
+        struct Wrapper: Decodable { let playbook: TriagePlaybookDTO? }
+        let res: Wrapper = try await requestJSON(method: "GET", path: "/api/v1/triage/playbook", token: token)
+        return res.playbook
+    }
+
+    public func updatePlaybook(token: String, markdown: String) async throws -> TriagePlaybookDTO? {
+        struct Wrapper: Decodable { let playbook: TriagePlaybookDTO? }
+        let res: Wrapper = try await requestJSON(
+            method: "PUT",
+            path: "/api/v1/triage/playbook",
+            token: token,
+            body: ["markdown": markdown]
+        )
+        return res.playbook
+    }
+
+    public func distillPlaybook(token: String) async throws -> TriagePlaybookDTO? {
+        struct Wrapper: Decodable { let playbook: TriagePlaybookDTO? }
+        let res: Wrapper = try await requestJSON(method: "POST", path: "/api/v1/triage/playbook/distill", token: token, body: [String: String]())
+        return res.playbook
+    }
+
+    // MARK: - Phoenix Channel V2 WebSocket Stream
+
+    public func connectLiveChannel(
+        token: String,
+        userId: String,
+        onFrame: @escaping @Sendable (LivePushFrame) -> Void
+    ) -> Task<Void, Never> {
+        Task {
+            guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return }
+            comps.scheme = (comps.scheme == "https") ? "wss" : "ws"
+            comps.path = "/socket/websocket"
+            comps.queryItems = [
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "vsn", value: "2.0.0")
+            ]
+            guard let wsURL = comps.url else { return }
+
+            let wsTask = session.webSocketTask(with: wsURL)
+            wsTask.resume()
+
+            let topic = "user:\(userId)"
+            let joinPayload = #"["1","1","\#(topic)","phx_join",{}]"#
+            try? await wsTask.send(.string(joinPayload))
+
+            let heartbeat = Task {
+                var hbRef = 2
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(25))
+                    let hb = #"[null,"\#(hbRef)","phoenix","heartbeat",{}]"#
+                    hbRef += 1
+                    try? await wsTask.send(.string(hb))
+                }
+            }
+            defer {
+                heartbeat.cancel()
+                wsTask.cancel(with: .goingAway, reason: nil)
+            }
+
+            while !Task.isCancelled {
+                guard let msg = try? await wsTask.receive() else { break }
+                if case .string(let text) = msg,
+                   let frame = Self.decodePhoenixV2MailSynced(text) {
+                    onFrame(frame)
+                }
+            }
+        }
+    }
+
+    /// Parses Phoenix V2 JSON array `[join_ref, ref, topic, event, payload]` for `"mail_synced"`.
+    public static func decodePhoenixV2MailSynced(_ text: String) -> LivePushFrame? {
+        guard let data = text.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+              arr.count >= 5,
+              let event = arr[3] as? String,
+              event == "mail_synced",
+              let payloadDict = arr[4] as? [String: Any],
+              let payloadData = try? JSONSerialization.data(withJSONObject: payloadDict) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(LivePushFrame.self, from: payloadData)
+    }
+
+    // MARK: - Transport Primitives
+
+    private func requestJSON<Resp: Decodable>(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        token: String?
+    ) async throws -> Resp {
+        let (data, _) = try await rawRequest(method: method, path: path, queryItems: queryItems, token: token)
+        return try JSONDecoder().decode(Resp.self, from: data)
+    }
+
+    private func requestJSON<Body: Encodable, Resp: Decodable>(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        token: String?,
+        body: Body
+    ) async throws -> Resp {
+        let bodyData = try JSONEncoder().encode(body)
+        let (data, _) = try await rawRequest(
+            method: method,
+            path: path,
+            queryItems: queryItems,
+            token: token,
+            bodyData: bodyData
+        )
+        return try JSONDecoder().decode(Resp.self, from: data)
+    }
+
+    private func rawRequest(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        token: String?,
+        bodyData: Data? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
+        guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw CennadAPIError.invalidServerURL
+        }
+        comps.path = path
+        if !queryItems.isEmpty {
+            comps.queryItems = queryItems
+        }
+        guard let url = comps.url else {
+            throw CennadAPIError.invalidServerURL
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let bodyData {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = bodyData
+        }
+
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw CennadAPIError.serverError(0, "Non-HTTP response")
+        }
+
+        switch http.statusCode {
+        case 200...299:
+            return (data, http)
+        case 401:
+            throw CennadAPIError.unauthorized
+        case 403:
+            let detail = String(data: data, encoding: .utf8) ?? "forbidden"
+            throw CennadAPIError.forbidden(detail)
+        case 404:
+            throw CennadAPIError.notFound
+        default:
+            let detail = String(data: data, encoding: .utf8) ?? ""
+            throw CennadAPIError.serverError(http.statusCode, detail)
+        }
+    }
+}

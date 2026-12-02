@@ -1,0 +1,768 @@
+defmodule Cennad.MIME do
+  @moduledoc """
+  Pure-Elixir RFC 5322 + RFC 2045–2047 MIME decoder and outbound message builder.
+  Preserves exact IMAP section numbers (`"1"`, `"1.2"`, `"2"`), normalizes charsets
+  safely without external C NIFs, and extracts attachment manifests without retaining
+  large binary payloads in database structures.
+  """
+
+  @max_inline_cid_bytes 524_288
+
+  @type mailbox_addr :: %{
+          name: String.t() | nil,
+          address: String.t(),
+          domain: String.t()
+        }
+
+  @spec parse(binary(), keyword()) :: map()
+  def parse(raw_rfc5322, opts \\ []) when is_binary(raw_rfc5322) do
+    include_attachment_bytes? = Keyword.get(opts, :include_attachment_bytes, false)
+    {raw_header_block, raw_body_block} = split_headers_and_body(raw_rfc5322)
+
+    headers = parse_header_block(raw_header_block)
+    header_map = build_header_map(headers)
+
+    content_type_raw = first_header(header_map, "content-type") || "text/plain; charset=utf-8"
+    {media_type, ct_params} = parse_parameterized_value(content_type_raw)
+    transfer_enc = first_header(header_map, "content-transfer-encoding") || "7bit"
+
+    parts =
+      walk_mime_tree(
+        media_type,
+        ct_params,
+        transfer_enc,
+        header_map,
+        raw_body_block,
+        nil,
+        include_attachment_bytes?
+      )
+
+    {text_parts, html_parts, inline_cids, attachments} = classify_parts(parts)
+
+    text_plain =
+      case text_parts do
+        [] -> nil
+        list -> Enum.join(list, "\n\n")
+      end
+
+    html_raw =
+      case html_parts do
+        [] -> nil
+        list -> Enum.join(list, "\n")
+      end
+
+    envelope = build_envelope(header_map, text_plain, html_raw)
+
+    %{
+      headers: headers,
+      header_map: header_map,
+      envelope: envelope,
+      text_plain: text_plain,
+      html_raw: html_raw,
+      inline_cids: inline_cids,
+      attachments: attachments,
+      has_attachments: attachments != []
+    }
+  end
+
+  @doc """
+  Encodes a clean outbound RFC 5322 message (supporting plain text, optional HTML alternative,
+  and binary attachments) ready for SMTP submission and IMAP `Sent` `APPEND`.
+  """
+  @spec encode_outbound(map()) :: {:ok, binary(), String.t()}
+  def encode_outbound(attrs) when is_map(attrs) do
+    from_addr = fetch!(attrs, :from_address)
+    from_name = Map.get(attrs, :from_name)
+    to_list = List.wrap(fetch!(attrs, :to))
+    cc_list = List.wrap(Map.get(attrs, :cc, []))
+    subject = Map.get(attrs, :subject, "")
+    text_body = Map.get(attrs, :text_body, "")
+    html_body = Map.get(attrs, :html_body)
+    in_reply_to = Map.get(attrs, :in_reply_to)
+    references = List.wrap(Map.get(attrs, :references, []))
+    attachments = Map.get(attrs, :attachments, [])
+
+    domain = extract_domain(from_addr) || "cennad.local"
+    msg_id = "<#{Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)}@#{domain}>"
+    date_rfc2822 = format_rfc2822_date(DateTime.utc_now())
+
+    base_headers =
+      [
+        {"Date", date_rfc2822},
+        {"From", format_mailbox(from_name, from_addr)},
+        {"To", Enum.map_join(to_list, ", ", &sanitize_header_line/1)},
+        if(cc_list != [], do: {"Cc", Enum.map_join(cc_list, ", ", &sanitize_header_line/1)}),
+        {"Subject", encode_rfc2047_if_needed(subject)},
+        {"Message-ID", msg_id},
+        if(in_reply_to, do: {"In-Reply-To", sanitize_header_line(in_reply_to)}),
+        if(references != [],
+          do: {"References", Enum.map_join(references, " ", &sanitize_header_line/1)}
+        ),
+        {"MIME-Version", "1.0"}
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    {content_headers, body_payload} =
+      build_outbound_mime_body(text_body, html_body, attachments)
+
+    header_str =
+      (base_headers ++ content_headers)
+      |> Enum.map_join("\r\n", fn {k, v} -> "#{k}: #{v}" end)
+
+    {:ok, header_str <> "\r\n\r\n" <> body_payload, msg_id}
+  end
+
+  @doc """
+  Decodes RFC 2047 encoded words (`=?charset?B/Q?...?=`) inside header values.
+  """
+  @spec decode_header_value(String.t()) :: String.t()
+  def decode_header_value(raw) when is_binary(raw) do
+    # Per RFC 2047 §6.2, whitespace between adjacent encoded-words is ignored
+    collapsed =
+      Regex.replace(~r/(\=\?[^\?]+\?[bBqQ]\?[^\?]*\?\=)\s+(?=\=\?[^\?]+\?[bBqQ]\?)/, raw, "\\1")
+
+    Regex.replace(~r/\=\?([^\?]+)\?([bBqQ])\?([^\?]*)\?\=/, collapsed, fn _, charset, enc, data ->
+      bytes =
+        case String.upcase(enc) do
+          "B" ->
+            decode_base64_lenient(data)
+
+          "Q" ->
+            data
+            |> String.replace("_", " ")
+            |> decode_quoted_printable()
+        end
+
+      to_utf8(bytes, charset)
+    end)
+    |> String.trim()
+  end
+
+  @doc """
+  Parses an RFC 5322 address list (`"Display Name" <user@domain.tld>, other@domain.tld`)
+  into structured `%{name, address, domain}` maps.
+  """
+  @spec parse_address_list(String.t() | nil) :: [mailbox_addr()]
+  def parse_address_list(nil), do: []
+  def parse_address_list(""), do: []
+
+  def parse_address_list(raw) when is_binary(raw) do
+    raw
+    |> split_outside_quotes(?,)
+    |> Enum.flat_map(&parse_single_address/1)
+  end
+
+  # Internal parsing
+
+  defp split_headers_and_body(raw) do
+    case :binary.split(raw, "\r\n\r\n") do
+      [h, b] ->
+        {h, b}
+
+      [_] ->
+        case :binary.split(raw, "\n\n") do
+          [h, b] -> {h, b}
+          [only_h] -> {only_h, ""}
+        end
+    end
+  end
+
+  defp parse_header_block(block) do
+    # Unfold RFC 5322 multi-line headers (CRLF/LF followed by WSP)
+    unfolded = Regex.replace(~r/\r?\n[ \t]+/, block, " ")
+
+    unfolded
+    |> String.split(~r/\r?\n/, trim: true)
+    |> Enum.flat_map(fn line ->
+      case :binary.split(line, ":") do
+        [name, val] ->
+          [{String.trim(name), String.trim(val)}]
+
+        _ ->
+          []
+      end
+    end)
+  end
+
+  defp build_header_map(headers) do
+    Enum.reduce(Enum.reverse(headers), %{}, fn {name, val}, acc ->
+      key = String.downcase(name)
+      Map.update(acc, key, [val], &[val | &1])
+    end)
+  end
+
+  defp first_header(header_map, key) do
+    case Map.get(header_map, key) do
+      [first | _] -> first
+      _ -> nil
+    end
+  end
+
+  defp parse_parameterized_value(raw) do
+    decoded = decode_header_value(raw)
+    [main | raw_params] = split_outside_quotes(decoded, ?;)
+    media_type = main |> String.trim() |> String.downcase()
+
+    params =
+      Enum.reduce(raw_params, %{}, fn seg, acc ->
+        case :binary.split(seg, "=") do
+          [k, v] ->
+            clean_k = k |> String.trim() |> String.downcase() |> String.trim_trailing("*")
+            clean_v = v |> String.trim() |> unquote_string() |> decode_rfc2231_if_needed()
+            Map.put(acc, clean_k, clean_v)
+
+          _ ->
+            acc
+        end
+      end)
+
+    {media_type, params}
+  end
+
+  defp decode_rfc2231_if_needed(val) do
+    case Regex.run(~r/^([A-Za-z0-9_-]+)'[^']*'(.*)\z/, val) do
+      [_, charset, pct_encoded] ->
+        URI.decode(pct_encoded) |> to_utf8(charset)
+
+      nil ->
+        val
+    end
+  end
+
+  defp walk_mime_tree(
+         "multipart/" <> _sub,
+         params,
+         _transfer_enc,
+         _header_map,
+         raw_body,
+         prefix,
+         include_attachment_bytes?
+       ) do
+    case Map.get(params, "boundary") do
+      boundary when is_binary(boundary) and boundary != "" ->
+        raw_body
+        |> split_multipart_sections(boundary)
+        |> Enum.with_index(1)
+        |> Enum.flat_map(fn {section_raw, idx} ->
+          part_id = if prefix, do: "#{prefix}.#{idx}", else: Integer.to_string(idx)
+          {sec_h_block, sec_body} = split_headers_and_body(section_raw)
+          sec_headers = parse_header_block(sec_h_block)
+          sec_hmap = build_header_map(sec_headers)
+          sec_ct_raw = first_header(sec_hmap, "content-type") || "text/plain; charset=utf-8"
+          {sec_type, sec_params} = parse_parameterized_value(sec_ct_raw)
+          sec_enc = first_header(sec_hmap, "content-transfer-encoding") || "7bit"
+
+          walk_mime_tree(
+            sec_type,
+            sec_params,
+            sec_enc,
+            sec_hmap,
+            sec_body,
+            part_id,
+            include_attachment_bytes?
+          )
+        end)
+
+      _ ->
+        []
+    end
+  end
+
+  defp walk_mime_tree(
+         media_type,
+         ct_params,
+         transfer_enc,
+         header_map,
+         raw_body,
+         part_id,
+         include_attachment_bytes?
+       ) do
+    effective_part_id = part_id || "1"
+    disp_raw = first_header(header_map, "content-disposition") || ""
+    {disp_type, disp_params} = parse_parameterized_value(disp_raw)
+
+    filename = disp_params["filename"] || ct_params["name"]
+
+    content_id =
+      case first_header(header_map, "content-id") do
+        nil -> nil
+        cid -> cid |> String.trim() |> String.trim_leading("<") |> String.trim_trailing(">")
+      end
+
+    decoded_bytes = decode_transfer_encoding(raw_body, transfer_enc)
+    charset = ct_params["charset"] || "utf-8"
+
+    is_attachment =
+      disp_type == "attachment" or
+        (not is_nil(filename) and media_type not in ["text/plain", "text/html"]) or
+        (media_type not in ["text/plain", "text/html"] and is_nil(content_id))
+
+    [
+      %{
+        part_id: effective_part_id,
+        media_type: media_type,
+        charset: charset,
+        disposition: disp_type,
+        filename: filename,
+        content_id: content_id,
+        is_attachment: is_attachment,
+        size_bytes: byte_size(decoded_bytes),
+        bytes: if(include_attachment_bytes? or not is_attachment, do: decoded_bytes, else: nil)
+      }
+    ]
+  end
+
+  defp split_multipart_sections(raw_body, boundary) do
+    marker = "--" <> boundary
+
+    case :binary.split(raw_body, marker, [:global]) do
+      [_preamble | sections] ->
+        sections
+        |> Enum.take_while(&(not String.starts_with?(&1, "--")))
+        |> Enum.map(fn sec ->
+          sec
+          |> String.replace_prefix("\r\n", "")
+          |> String.replace_prefix("\n", "")
+          |> String.replace_suffix("\r\n", "")
+          |> String.replace_suffix("\n", "")
+        end)
+        |> Enum.reject(&(&1 == ""))
+
+      _ ->
+        []
+    end
+  end
+
+  defp classify_parts(parts) do
+    Enum.reduce(parts, {[], [], %{}, []}, fn part, {texts, htmls, cids, atts} ->
+      cond do
+        part.media_type == "text/plain" and not part.is_attachment ->
+          {texts ++ [to_utf8(part.bytes || <<>>, part.charset)], htmls, cids, atts}
+
+        part.media_type == "text/html" and not part.is_attachment ->
+          {texts, htmls ++ [to_utf8(part.bytes || <<>>, part.charset)], cids, atts}
+
+        not is_nil(part.content_id) and String.starts_with?(part.media_type, "image/") and
+          part.size_bytes <= @max_inline_cid_bytes and is_binary(part.bytes) ->
+          data_uri = "data:#{part.media_type};base64,#{Base.encode64(part.bytes)}"
+          {texts, htmls, Map.put(cids, part.content_id, data_uri), atts}
+
+        true ->
+          att = %{
+            part_id: part.part_id,
+            filename: part.filename || default_filename(part.media_type, part.part_id),
+            content_type: part.media_type,
+            size_bytes: part.size_bytes,
+            inline: part.disposition == "inline" or not is_nil(part.content_id),
+            content_id: part.content_id
+          }
+
+          att = if part.bytes, do: Map.put(att, :bytes, part.bytes), else: att
+          {texts, htmls, cids, atts ++ [att]}
+      end
+    end)
+  end
+
+  defp build_envelope(header_map, text_plain, html_raw) do
+    subject =
+      case first_header(header_map, "subject") do
+        nil -> "(No Subject)"
+        raw -> decode_header_value(raw)
+      end
+
+    from_addrs =
+      header_map |> first_header("from") |> maybe_decode_header() |> parse_address_list()
+
+    primary_from = List.first(from_addrs) || %{name: nil, address: "", domain: ""}
+
+    sender_addrs =
+      header_map |> first_header("sender") |> maybe_decode_header() |> parse_address_list()
+
+    reply_to_addrs =
+      header_map |> first_header("reply-to") |> maybe_decode_header() |> parse_address_list()
+
+    to_addrs = header_map |> first_header("to") |> maybe_decode_header() |> parse_address_list()
+    cc_addrs = header_map |> first_header("cc") |> maybe_decode_header() |> parse_address_list()
+
+    return_path =
+      case first_header(header_map, "return-path") do
+        nil ->
+          nil
+
+        rp ->
+          case parse_address_list(rp) do
+            [%{address: addr} | _] when addr != "" -> addr
+            _ -> rp |> String.trim() |> String.trim_leading("<") |> String.trim_trailing(">")
+          end
+      end
+
+    message_id = normalize_msgid(first_header(header_map, "message-id"))
+    in_reply_to = normalize_msgid(first_header(header_map, "in-reply-to"))
+
+    references =
+      case first_header(header_map, "references") do
+        nil ->
+          []
+
+        refs ->
+          Regex.scan(~r/<[^>]+>/, refs)
+          |> List.flatten()
+      end
+
+    thread_key =
+      List.first(references) || in_reply_to || message_id || normalize_subject_thread(subject)
+
+    preview = build_preview(text_plain, html_raw)
+
+    %{
+      subject: subject,
+      from_name: primary_from.name,
+      from_address: primary_from.address,
+      from_domain: primary_from.domain,
+      sender: List.first(sender_addrs),
+      reply_to: reply_to_addrs,
+      return_path: return_path,
+      to: to_addrs,
+      cc: cc_addrs,
+      date_raw: first_header(header_map, "date"),
+      message_id: message_id,
+      in_reply_to: in_reply_to,
+      references: references,
+      thread_key: thread_key,
+      preview: preview
+    }
+  end
+
+  defp build_preview(text_plain, html_raw) do
+    source =
+      cond do
+        is_binary(text_plain) and String.trim(text_plain) != "" ->
+          text_plain
+
+        is_binary(html_raw) and String.trim(html_raw) != "" ->
+          html_raw
+          |> Floki.parse_document()
+          |> case do
+            {:ok, tree} -> Floki.text(tree, sep: " ")
+            _ -> String.replace(html_raw, ~r/<[^>]+>/, " ")
+          end
+
+        true ->
+          ""
+      end
+
+    source
+    |> String.replace(~r/\s+/, " ")
+    |> String.trim()
+    |> String.slice(0, 200)
+  end
+
+  defp decode_transfer_encoding(body, enc) do
+    case enc |> String.trim() |> String.downcase() do
+      "base64" -> decode_base64_lenient(body)
+      "quoted-printable" -> decode_quoted_printable(body)
+      _ -> body
+    end
+  end
+
+  defp decode_base64_lenient(data) do
+    cleaned = Regex.replace(~r/[^A-Za-z0-9+\/=]/, data, "")
+    rem_len = rem(byte_size(cleaned), 4)
+
+    padded =
+      case rem_len do
+        0 -> cleaned
+        2 -> cleaned <> "=="
+        3 -> cleaned <> "="
+        1 -> binary_part(cleaned, 0, byte_size(cleaned) - 1)
+      end
+
+    case Base.decode64(padded) do
+      {:ok, bytes} -> bytes
+      :error -> data
+    end
+  end
+
+  defp decode_quoted_printable(data) do
+    # Remove soft line breaks (`=\r\n` or `=\n`)
+    without_soft = Regex.replace(~r/\=\r?\n/, data, "")
+    do_decode_qp(without_soft, <<>>)
+  end
+
+  defp do_decode_qp(<<>>, acc), do: acc
+
+  defp do_decode_qp(<<?=, h1, h2, rest::binary>>, acc) do
+    case Integer.parse(<<h1, h2>>, 16) do
+      {byte, ""} -> do_decode_qp(rest, <<acc::binary, byte::8>>)
+      _ -> do_decode_qp(<<h1, h2, rest::binary>>, <<acc::binary, ?=>>)
+    end
+  end
+
+  defp do_decode_qp(<<byte::8, rest::binary>>, acc) do
+    do_decode_qp(rest, <<acc::binary, byte::8>>)
+  end
+
+  defp to_utf8(bytes, charset) when is_binary(bytes) do
+    norm_cs = charset |> String.trim() |> String.downcase()
+
+    converted =
+      cond do
+        norm_cs in ["iso-8859-1", "latin1", "latin-1", "windows-1252", "cp1252"] ->
+          :unicode.characters_to_binary(bytes, :latin1, :utf8)
+
+        norm_cs in ["utf-16", "utf-16be"] ->
+          :unicode.characters_to_binary(bytes, {:utf16, :big}, :utf8)
+
+        norm_cs == "utf-16le" ->
+          :unicode.characters_to_binary(bytes, {:utf16, :little}, :utf8)
+
+        true ->
+          bytes
+      end
+
+    case converted do
+      bin when is_binary(bin) -> scrub_invalid_utf8(bin)
+      _ -> scrub_invalid_utf8(bytes)
+    end
+  end
+
+  defp scrub_invalid_utf8(bin) do
+    if String.valid?(bin) do
+      bin
+    else
+      bin
+      |> String.chunk(:valid)
+      |> Enum.map_join("", fn chunk -> if String.valid?(chunk), do: chunk, else: "" end)
+    end
+  end
+
+  defp parse_single_address(raw) do
+    trimmed = String.trim(raw)
+
+    cond do
+      trimmed == "" ->
+        []
+
+      match = Regex.run(~r/^(.*)<([^<>]+@[^<>]+)>\s*\z/s, trimmed) ->
+        [_, raw_name, addr] = match
+        clean_addr = addr |> String.trim() |> String.downcase()
+
+        name =
+          raw_name
+          |> String.trim()
+          |> unquote_string()
+          |> decode_header_value()
+          |> case do
+            "" -> nil
+            n -> n
+          end
+
+        [%{name: name, address: clean_addr, domain: extract_domain(clean_addr) || ""}]
+
+      Regex.match?(~r/^[^\s<>@]+@[^\s<>@]+\z/, trimmed) ->
+        clean_addr = String.downcase(trimmed)
+        [%{name: nil, address: clean_addr, domain: extract_domain(clean_addr) || ""}]
+
+      true ->
+        []
+    end
+  end
+
+  defp split_outside_quotes(str, sep_char) do
+    {parts, cur, _in_q, _esc} =
+      str
+      |> :binary.bin_to_list()
+      |> Enum.reduce({[], [], false, false}, fn
+        ch, {acc, cur, in_q, true} ->
+          {acc, [ch | cur], in_q, false}
+
+        ?\\, {acc, cur, true, false} ->
+          {acc, [?\\ | cur], true, true}
+
+        ?", {acc, cur, in_q, false} ->
+          {acc, [?" | cur], not in_q, false}
+
+        ch, {acc, cur, false, false} when ch == sep_char ->
+          {[:erlang.list_to_binary(Enum.reverse(cur)) | acc], [], false, false}
+
+        ch, {acc, cur, in_q, false} ->
+          {acc, [ch | cur], in_q, false}
+      end)
+
+    Enum.reverse([:erlang.list_to_binary(Enum.reverse(cur)) | parts])
+  end
+
+  defp unquote_string(str) do
+    trimmed = String.trim(str)
+
+    if String.starts_with?(trimmed, "\"") and String.ends_with?(trimmed, "\"") and
+         byte_size(trimmed) >= 2 do
+      trimmed
+      |> binary_part(1, byte_size(trimmed) - 2)
+      |> String.replace("\\\"", "\"")
+      |> String.replace("\\\\", "\\")
+    else
+      trimmed
+    end
+  end
+
+  defp maybe_decode_header(nil), do: nil
+  defp maybe_decode_header(val), do: decode_header_value(val)
+
+  defp extract_domain(addr) when is_binary(addr) do
+    case String.split(addr, "@") do
+      [_, domain] -> String.downcase(String.trim(domain))
+      _ -> nil
+    end
+  end
+
+  defp normalize_msgid(nil), do: nil
+
+  defp normalize_msgid(val) do
+    case Regex.run(~r/<[^>]+>/, val) do
+      [id] -> id
+      nil -> String.trim(val)
+    end
+  end
+
+  defp normalize_subject_thread(subject) do
+    norm =
+      subject
+      |> String.replace(~r/^(?:\s*(?:re|fwd|fw)\s*:\s*)+/i, "")
+      |> String.trim()
+      |> String.downcase()
+
+    "subj:" <> Base.encode16(:crypto.hash(:sha256, norm), case: :lower)
+  end
+
+  defp default_filename(media_type, part_id) do
+    ext =
+      case media_type do
+        "application/pdf" -> "pdf"
+        "image/jpeg" -> "jpg"
+        "image/png" -> "png"
+        "text/calendar" -> "ics"
+        _ -> "bin"
+      end
+
+    "attachment-#{part_id}.#{ext}"
+  end
+
+  # Outbound MIME builder helpers
+
+  defp build_outbound_mime_body(text_body, nil, []) do
+    headers = [
+      {"Content-Type", "text/plain; charset=utf-8"},
+      {"Content-Transfer-Encoding", "base64"}
+    ]
+
+    {headers, Base.encode64(text_body) |> wrap_76()}
+  end
+
+  defp build_outbound_mime_body(text_body, html_body, []) when is_binary(html_body) do
+    alt_boundary = "cennad_alt_" <> Base.encode16(:crypto.strong_rand_bytes(10), case: :lower)
+
+    body =
+      Enum.join(
+        [
+          "--#{alt_boundary}",
+          "Content-Type: text/plain; charset=utf-8",
+          "Content-Transfer-Encoding: base64",
+          "",
+          wrap_76(Base.encode64(text_body)),
+          "--#{alt_boundary}",
+          "Content-Type: text/html; charset=utf-8",
+          "Content-Transfer-Encoding: base64",
+          "",
+          wrap_76(Base.encode64(html_body)),
+          "--#{alt_boundary}--"
+        ],
+        "\r\n"
+      )
+
+    {[{"Content-Type", "multipart/alternative; boundary=\"#{alt_boundary}\""}], body}
+  end
+
+  defp build_outbound_mime_body(text_body, html_body, attachments) do
+    mixed_boundary = "cennad_mix_" <> Base.encode16(:crypto.strong_rand_bytes(10), case: :lower)
+    {inner_headers, inner_body} = build_outbound_mime_body(text_body, html_body, [])
+
+    inner_block =
+      (Enum.map(inner_headers, fn {k, v} -> "#{k}: #{v}" end) ++ ["", inner_body])
+      |> Enum.join("\r\n")
+
+    att_blocks =
+      Enum.map(attachments, fn att ->
+        fname =
+          sanitize_header_line(Map.get(att, :filename) || Map.get(att, "filename") || "file.bin")
+
+        ctype =
+          sanitize_header_line(
+            Map.get(att, :content_type) || Map.get(att, "content_type") ||
+              "application/octet-stream"
+          )
+
+        raw_bytes = Map.get(att, :bytes) || Map.get(att, "bytes") || <<>>
+
+        Enum.join(
+          [
+            "--#{mixed_boundary}",
+            "Content-Type: #{ctype}; name=\"#{fname}\"",
+            "Content-Disposition: attachment; filename=\"#{fname}\"",
+            "Content-Transfer-Encoding: base64",
+            "",
+            wrap_76(Base.encode64(raw_bytes))
+          ],
+          "\r\n"
+        )
+      end)
+
+    full =
+      (["--#{mixed_boundary}", inner_block] ++ att_blocks ++ ["--#{mixed_boundary}--"])
+      |> Enum.join("\r\n")
+
+    {[{"Content-Type", "multipart/mixed; boundary=\"#{mixed_boundary}\""}], full}
+  end
+
+  defp wrap_76(b64) do
+    b64
+    |> Stream.unfold(fn
+      <<>> -> nil
+      bin when byte_size(bin) <= 76 -> {bin, <<>>}
+      <<line::binary-size(76), rest::binary>> -> {line, rest}
+    end)
+    |> Enum.join("\r\n")
+  end
+
+  defp format_mailbox(nil, addr), do: "<#{sanitize_header_line(addr)}>"
+  defp format_mailbox("", addr), do: "<#{sanitize_header_line(addr)}>"
+
+  defp format_mailbox(name, addr) do
+    "#{encode_rfc2047_if_needed(name)} <#{sanitize_header_line(addr)}>"
+  end
+
+  defp encode_rfc2047_if_needed(str) do
+    clean = sanitize_header_line(str)
+
+    if String.printable?(clean) and Enum.all?(:binary.bin_to_list(clean), &(&1 in 32..126)) do
+      clean
+    else
+      "=?UTF-8?B?#{Base.encode64(clean)}?="
+    end
+  end
+
+  defp sanitize_header_line(str) when is_binary(str) do
+    String.replace(str, ~r/[\r\n]+/, " ")
+  end
+
+  defp format_rfc2822_date(%DateTime{} = dt) do
+    Calendar.strftime(dt, "%a, %d %b %Y %H:%M:%S +0000")
+  end
+
+  defp fetch!(map, key) do
+    case Map.fetch(map, key) do
+      {:ok, v} -> v
+      :error -> Map.fetch!(map, Atom.to_string(key))
+    end
+  end
+end

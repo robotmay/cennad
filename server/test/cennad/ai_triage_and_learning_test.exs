@@ -1,0 +1,203 @@
+defmodule Cennad.AiTriageAndLearningTest do
+  use Cennad.DataCase, async: true
+
+  alias Cennad.{Accounts, Mail, MIME, Provenance, Triage}
+  alias Cennad.Privacy.TrackerInspector
+
+  defp mock_ai_plug(conn) do
+    {:ok, raw_body, conn} = Plug.Conn.read_body(conn)
+    payload = Jason.decode!(raw_body)
+
+    resp =
+      case conn.request_path do
+        "/v1/embeddings" ->
+          input = payload["input"] || ""
+
+          vec =
+            if String.contains?(String.downcase(input), [
+                 "apollo",
+                 "react native",
+                 "outreach",
+                 "agency"
+               ]) do
+              [0.95, 0.05, 0.0]
+            else
+              [0.05, 0.95, 0.0]
+            end
+
+          %{data: [%{embedding: vec}], model: "bge-m3"}
+
+        "/v1/chat/completions" ->
+          sys = hd(payload["messages"])["content"]
+          usr = List.last(payload["messages"])["content"]
+
+          if String.contains?(sys, "Personal Email Triage Playbook") do
+            %{
+              model: payload["model"],
+              choices: [
+                %{
+                  message: %{
+                    content:
+                      "- Quarantine unsolicited mobile/web agency cold outreach using burner domains.\n- Always keep App Store Connect and GitHub notifications."
+                  }
+                }
+              ]
+            }
+          else
+            [_, email_block] = Regex.run(~r/<email_content>(.*)<\/email_content>/s, usr)
+
+            is_spam =
+              String.contains?(String.downcase(email_block), [
+                "react native",
+                "apollo",
+                "cold pitch"
+              ])
+
+            verdict_json =
+              if is_spam do
+                %{
+                  category_slug: "quarantine",
+                  priority: "low",
+                  spam_score: 0.97,
+                  reasoning:
+                    "Unsolicited app-development agency cold pitch with sequencer signals"
+                }
+              else
+                %{
+                  category_slug: "transactional",
+                  priority: "urgent",
+                  spam_score: 0.02,
+                  reasoning: "Legitimate server billing alert"
+                }
+              end
+
+            %{
+              model: payload["model"],
+              choices: [%{message: %{content: Jason.encode!(verdict_json)}}]
+            }
+          end
+      end
+
+    conn
+    |> Plug.Conn.put_resp_content_type("application/json")
+    |> Plug.Conn.send_resp(200, Jason.encode!(resp))
+  end
+
+  defp test_ai_config do
+    %{
+      base_url: "https://inference.hetzner.com/v1",
+      api_key: "test-hetzner-key",
+      chat_model: "glm-5.3-flash",
+      distill_model: "glm-5.3",
+      embedding_model: "bge-m3",
+      req_options: [plug: &mock_ai_plug/1]
+    }
+  end
+
+  test "executes 3-layer triage: blocking rules, anti-spoofed trusted contacts, few-shot learning, and Playbook distillation" do
+    {:ok, user} =
+      Accounts.register_user(%{email: "triage@cennad.wales", password: "secure-password-123"})
+
+    # 1. Bootstrap from Sent + Junk + INBOX samples
+    samples = %{
+      sent: [
+        %{
+          to: [%{address: "colleague@wales.dev", name: "Ceri", domain: "wales.dev"}],
+          cc: [],
+          from_domain: "cennad.wales",
+          subject: "Phoenix deployment",
+          preview: "Deploying to Hetzner tonight"
+        }
+      ],
+      junk: [
+        %{
+          from_domain: "scale-devs-fast.io",
+          subject: "Hire dedicated React Native agency engineers",
+          preview: "We provide offshore outreach dev teams"
+        }
+      ],
+      inbox: [
+        %{
+          from_address: "stranger@coldpitch.co",
+          from_domain: "coldpitch.co",
+          subject: "Quick partnership idea",
+          in_reply_to: nil
+        },
+        %{
+          from_address: "colleague@wales.dev",
+          from_domain: "wales.dev",
+          subject: "Re: Phoenix deployment",
+          in_reply_to: "<1@wales.dev>"
+        }
+      ]
+    }
+
+    assert {:ok, boot} = Triage.bootstrap_from_samples(user.id, samples, test_ai_config())
+    assert boot.trusted_contacts_seeded == 1
+    assert boot.playbook_created? == true
+    assert [%{from_address: "stranger@coldpitch.co"}] = boot.calibration_candidates
+
+    # 2. Trusted contact with valid auth bypasses AI immediately
+    valid_trusted_raw =
+      "Authentication-Results: mx; spf=pass; dkim=pass header.d=wales.dev; dmarc=pass\r\n" <>
+        "From: Ceri <colleague@wales.dev>\r\nSubject: Lunch?\r\n\r\nFancy lunch?"
+
+    mime1 = MIME.parse(valid_trusted_raw)
+    prov1 = Provenance.analyze(mime1)
+    priv1 = TrackerInspector.inspect_and_sanitize(mime1.html_raw, user_id: user.id)
+
+    assert {:ok, %{category_slug: "personal", ai_model: "trusted_graph", spam_score: +0.0}} =
+             Triage.evaluate_message(user.id, mime1, prov1, priv1, %{})
+
+    # 3. Spoofed trusted contact (DMARC fail!) MUST NOT bypass AI via trusted_graph!
+    spoofed_trusted_raw =
+      "Authentication-Results: mx; spf=fail; dkim=fail; dmarc=fail\r\n" <>
+        "From: Ceri <colleague@wales.dev>\r\nSubject: Cold pitch from React Native agency\r\n\r\nHire our React Native devs"
+
+    mime_spoof = MIME.parse(spoofed_trusted_raw)
+    prov_spoof = Provenance.analyze(mime_spoof)
+    priv_spoof = TrackerInspector.inspect_and_sanitize(mime_spoof.html_raw, user_id: user.id)
+
+    assert prov_spoof.trust_level == "suspicious"
+
+    assert {:ok, %{category_slug: "quarantine", ai_model: "glm-5.3-flash"}} =
+             Triage.evaluate_message(
+               user.id,
+               mime_spoof,
+               prov_spoof,
+               priv_spoof,
+               test_ai_config()
+             )
+
+    # 4. Tracker-vendor blocking rule quarantines before AI runs
+    {:ok, _rule} =
+      Mail.create_blocking_rule(user.id, %{
+        rule_type: "tracker_vendor",
+        pattern: "Mailtrack",
+        action: "quarantine"
+      })
+
+    tracked_raw =
+      "Content-Type: text/html\r\nFrom: someone@unknown.org\r\nSubject: Hi\r\n\r\n" <>
+        "<p>Hi</p><img src=\"https://mailtrack.io/trace/mail/abc.png\" width=\"1\" height=\"1\">"
+
+    mime_trk = MIME.parse(tracked_raw)
+    prov_trk = Provenance.analyze(mime_trk)
+    priv_trk = TrackerInspector.inspect_and_sanitize(mime_trk.html_raw, user_id: user.id)
+
+    assert {:ok, %{category_slug: "quarantine", ai_model: "rule:tracker_vendor"}} =
+             Triage.evaluate_message(user.id, mime_trk, prov_trk, priv_trk, %{})
+
+    # 5. Legitimate transactional alert classified with urgent priority via Hetzner adapter
+    hetzner_alert_raw =
+      "Authentication-Results: mx; spf=pass; dkim=pass header.d=hetzner.com; dmarc=pass\r\n" <>
+        "From: Hetzner <support@hetzner.com>\r\nSubject: Invoice ready\r\n\r\nYour cloud invoice is due."
+
+    mime_hz = MIME.parse(hetzner_alert_raw)
+    prov_hz = Provenance.analyze(mime_hz)
+    priv_hz = TrackerInspector.inspect_and_sanitize(mime_hz.html_raw, user_id: user.id)
+
+    assert {:ok, %{category_slug: "transactional", priority: "urgent", ai_model: "glm-5.3-flash"}} =
+             Triage.evaluate_message(user.id, mime_hz, prov_hz, priv_hz, test_ai_config())
+  end
+end

@@ -5,23 +5,45 @@ defmodule CennadWeb.Router do
     plug :accepts, ["json"]
   end
 
-  scope "/api", CennadWeb do
-    pipe_through :api
+  pipeline :authenticated do
+    plug CennadWeb.Plugs.RequireAuth
   end
 
-  # Enable LiveDashboard in development
-  if Application.compile_env(:cennad, :dev_routes) do
-    # If you want to use the LiveDashboard in production, you should put
-    # it behind authentication and allow only admins to access it.
-    # If your application does not have an admins-only section yet,
-    # you can use Plug.BasicAuth to set up some basic authentication
-    # as long as you are also using SSL (which you should anyway).
-    import Phoenix.LiveDashboard.Router
+  scope "/api/v1", CennadWeb do
+    pipe_through :api
 
-    scope "/dev" do
-      pipe_through [:fetch_session, :protect_from_forgery]
+    get "/health", ApiController, :health
+    post "/auth/register", ApiController, :register
+    post "/auth/login", ApiController, :login
+  end
 
-      live_dashboard "/dashboard", metrics: CennadWeb.Telemetry
-    end
+  scope "/api/v1", CennadWeb do
+    pipe_through [:api, :authenticated]
+
+    get "/bootstrap", ApiController, :bootstrap
+    get "/sync", ApiController, :sync
+
+    get "/accounts", ApiController, :list_accounts
+    post "/accounts", ApiController, :create_account
+
+    get "/categories", ApiController, :list_categories
+    post "/categories", ApiController, :create_category
+
+    post "/messages/hydrate", ApiController, :hydrate_messages
+    post "/messages/send", ApiController, :send_message
+    get "/messages/:id/attachments/:part_id", ApiController, :download_attachment
+    post "/messages/:id/flags", ApiController, :update_flags
+    post "/messages/:id/feedback", ApiController, :submit_feedback
+    post "/messages/:id/unsubscribe", ApiController, :one_click_unsubscribe
+
+    get "/privacy/stats", ApiController, :privacy_stats
+    get "/privacy/rules", ApiController, :list_rules
+    post "/privacy/rules", ApiController, :create_rule
+    delete "/privacy/rules/:id", ApiController, :delete_rule
+    get "/proxy/image", ApiController, :proxy_image
+
+    get "/triage/playbook", ApiController, :get_playbook
+    put "/triage/playbook", ApiController, :update_playbook
+    post "/triage/playbook/distill", ApiController, :distill_playbook
   end
 end

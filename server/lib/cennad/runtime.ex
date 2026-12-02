@@ -7,6 +7,8 @@ defmodule Cennad.Runtime do
   route commands to, or read buffers from, another user's IMAP workers.
   """
 
+  require Logger
+
   alias Cennad.Mail
   alias Cennad.Mail.MailAccount
   alias Cennad.Runtime.{AccountSupervisor, UserSupervisor}
@@ -115,7 +117,24 @@ defmodule Cennad.Runtime do
     with {:ok, _} <- ensure_user_started(user_id) do
       Task.Supervisor.start_child(via({:user_tasks, user_id}), fn ->
         Process.flag(:sensitive, true)
-        fun.()
+
+        try do
+          fun.()
+        rescue
+          exception ->
+            Logger.error(
+              "Sensitive user task raised #{inspect(exception.__struct__)} for user_id=#{user_id} (payload redacted)"
+            )
+
+            :error
+        catch
+          kind, _reason ->
+            Logger.error(
+              "Sensitive user task terminated (#{kind}) for user_id=#{user_id} (payload redacted)"
+            )
+
+            :error
+        end
       end)
     end
   end

@@ -1,0 +1,668 @@
+import Foundation
+import GRDB
+
+// MARK: - API & Local Persistence Models
+
+public struct CennadUser: Codable, Sendable, Equatable {
+    public let id: String
+    public let email: String
+    public var syncSeq: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case email
+        case syncSeq = "sync_seq"
+    }
+
+    public init(id: String, email: String, syncSeq: Int64) {
+        self.id = id
+        self.email = email
+        self.syncSeq = syncSeq
+    }
+}
+
+public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "mail_accounts"
+
+    public let id: String
+    public var label: String
+    public var emailAddress: String
+    public var imapHost: String
+    public var imapPort: Int
+    public var smtpHost: String
+    public var smtpPort: Int
+    public var status: String
+    public var junkMailbox: String
+    public var sentMailbox: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case emailAddress = "email_address"
+        case imapHost = "imap_host"
+        case imapPort = "imap_port"
+        case smtpHost = "smtp_host"
+        case smtpPort = "smtp_port"
+        case status
+        case junkMailbox = "junk_mailbox"
+        case sentMailbox = "sent_mailbox"
+    }
+
+    public init(
+        id: String,
+        label: String,
+        emailAddress: String,
+        imapHost: String,
+        imapPort: Int = 993,
+        smtpHost: String,
+        smtpPort: Int = 465,
+        status: String = "active",
+        junkMailbox: String = "Junk",
+        sentMailbox: String = "Sent"
+    ) {
+        self.id = id
+        self.label = label
+        self.emailAddress = emailAddress
+        self.imapHost = imapHost
+        self.imapPort = imapPort
+        self.smtpHost = smtpHost
+        self.smtpPort = smtpPort
+        self.status = status
+        self.junkMailbox = junkMailbox
+        self.sentMailbox = sentMailbox
+    }
+}
+
+public struct CategoryRecord: Codable, Sendable, Equatable, Identifiable, Hashable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "categories"
+
+    public let id: String
+    public var slug: String
+    public var name: String
+    public var icon: String
+    public var color: String
+    public var aiDescription: String
+    public var notifyPolicy: String
+    public var moveToJunk: Bool
+    public var isSystem: Bool
+    public var sortOrder: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case slug
+        case name
+        case icon
+        case color
+        case aiDescription = "ai_description"
+        case notifyPolicy = "notify_policy"
+        case moveToJunk = "move_to_junk"
+        case isSystem = "is_system"
+        case sortOrder = "sort_order"
+    }
+
+    public init(
+        id: String,
+        slug: String,
+        name: String,
+        icon: String,
+        color: String,
+        aiDescription: String,
+        notifyPolicy: String,
+        moveToJunk: Bool,
+        isSystem: Bool,
+        sortOrder: Int
+    ) {
+        self.id = id
+        self.slug = slug
+        self.name = name
+        self.icon = icon
+        self.color = color
+        self.aiDescription = aiDescription
+        self.notifyPolicy = notifyPolicy
+        self.moveToJunk = moveToJunk
+        self.isSystem = isSystem
+        self.sortOrder = sortOrder
+    }
+}
+
+public struct EmailAddressEntry: Codable, Sendable, Equatable, Hashable {
+    public var name: String?
+    public var address: String
+    public var domain: String?
+
+    public init(name: String? = nil, address: String, domain: String? = nil) {
+        self.name = name
+        self.address = address
+        self.domain = domain
+    }
+}
+
+public struct MessageEnvelope: Codable, Sendable, Equatable {
+    public var subject: String
+    public var fromName: String?
+    public var fromAddress: String
+    public var fromDomain: String?
+    public var to: [EmailAddressEntry]
+    public var cc: [EmailAddressEntry]
+    public var replyTo: [EmailAddressEntry]
+    public var returnPath: String?
+    public var dateRaw: String?
+    public var preview: String?
+
+    enum CodingKeys: String, CodingKey {
+        case subject
+        case fromName = "from_name"
+        case fromAddress = "from_address"
+        case fromDomain = "from_domain"
+        case to
+        case cc
+        case replyTo = "reply_to"
+        case returnPath = "return_path"
+        case dateRaw = "date_raw"
+        case preview
+    }
+
+    public init(
+        subject: String,
+        fromName: String? = nil,
+        fromAddress: String,
+        fromDomain: String? = nil,
+        to: [EmailAddressEntry] = [],
+        cc: [EmailAddressEntry] = [],
+        replyTo: [EmailAddressEntry] = [],
+        returnPath: String? = nil,
+        dateRaw: String? = nil,
+        preview: String? = nil
+    ) {
+        self.subject = subject
+        self.fromName = fromName
+        self.fromAddress = fromAddress
+        self.fromDomain = fromDomain
+        self.to = to
+        self.cc = cc
+        self.replyTo = replyTo
+        self.returnPath = returnPath
+        self.dateRaw = dateRaw
+        self.preview = preview
+    }
+}
+
+public struct AuthVerdict: Codable, Sendable, Equatable {
+    public var spf: String
+    public var dkim: String
+    public var dkimDomains: [String]
+    public var dkimAligned: Bool
+    public var dmarc: String
+
+    enum CodingKeys: String, CodingKey {
+        case spf
+        case dkim
+        case dkimDomains = "dkim_domains"
+        case dkimAligned = "dkim_aligned"
+        case dmarc
+    }
+
+    public init(
+        spf: String = "none",
+        dkim: String = "none",
+        dkimDomains: [String] = [],
+        dkimAligned: Bool = false,
+        dmarc: String = "none"
+    ) {
+        self.spf = spf
+        self.dkim = dkim
+        self.dkimDomains = dkimDomains
+        self.dkimAligned = dkimAligned
+        self.dmarc = dmarc
+    }
+}
+
+public struct DisguisedLinkWarning: Codable, Sendable, Equatable {
+    public var visibleDomain: String
+    public var actualDomain: String
+    public var href: String
+
+    enum CodingKeys: String, CodingKey {
+        case visibleDomain = "visible_domain"
+        case actualDomain = "actual_domain"
+        case href
+    }
+
+    public init(visibleDomain: String, actualDomain: String, href: String) {
+        self.visibleDomain = visibleDomain
+        self.actualDomain = actualDomain
+        self.href = href
+    }
+}
+
+public struct MessageProvenance: Codable, Sendable, Equatable {
+    public var fromName: String?
+    public var fromAddress: String?
+    public var fromDomain: String?
+    public var fromOrgDomain: String?
+    public var returnPath: String?
+    public var returnPathDomain: String?
+    public var returnPathAligned: Bool?
+    public var replyToAddresses: [String]?
+    public var replyToMismatch: Bool?
+    public var auth: AuthVerdict?
+    public var trustLevel: String
+    public var warnings: [String]
+    public var relays: [String]?
+    public var sendingEsp: String?
+    public var coldOutreachSignals: [String]?
+    public var disguisedLinks: [DisguisedLinkWarning]?
+
+    enum CodingKeys: String, CodingKey {
+        case fromName = "from_name"
+        case fromAddress = "from_address"
+        case fromDomain = "from_domain"
+        case fromOrgDomain = "from_org_domain"
+        case returnPath = "return_path"
+        case returnPathDomain = "return_path_domain"
+        case returnPathAligned = "return_path_aligned"
+        case replyToAddresses = "reply_to_addresses"
+        case replyToMismatch = "reply_to_mismatch"
+        case auth
+        case trustLevel = "trust_level"
+        case warnings
+        case relays
+        case sendingEsp = "sending_esp"
+        case coldOutreachSignals = "cold_outreach_signals"
+        case disguisedLinks = "disguised_links"
+    }
+
+    public init(
+        trustLevel: String = "caution",
+        warnings: [String] = [],
+        auth: AuthVerdict? = nil,
+        fromAddress: String? = nil,
+        fromDomain: String? = nil,
+        returnPath: String? = nil,
+        replyToMismatch: Bool? = false,
+        sendingEsp: String? = nil,
+        relays: [String]? = []
+    ) {
+        self.trustLevel = trustLevel
+        self.warnings = warnings
+        self.auth = auth
+        self.fromAddress = fromAddress
+        self.fromDomain = fromDomain
+        self.returnPath = returnPath
+        self.replyToMismatch = replyToMismatch
+        self.sendingEsp = sendingEsp
+        self.relays = relays
+    }
+}
+
+public struct UnsubscribeInfo: Codable, Sendable, Equatable {
+    public var url: String?
+    public var mailto: String?
+    public var oneClick: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case url
+        case mailto
+        case oneClick = "one_click"
+    }
+
+    public init(url: String? = nil, mailto: String? = nil, oneClick: Bool? = false) {
+        self.url = url
+        self.mailto = mailto
+        self.oneClick = oneClick
+    }
+}
+
+public struct AttachmentItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { partId }
+    public var partId: String
+    public var filename: String
+    public var contentType: String
+    public var sizeBytes: Int
+    public var inline: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case partId = "part_id"
+        case filename
+        case contentType = "content_type"
+        case sizeBytes = "size_bytes"
+        case inline
+    }
+
+    public init(partId: String, filename: String, contentType: String, sizeBytes: Int, inline: Bool? = false) {
+        self.partId = partId
+        self.filename = filename
+        self.contentType = contentType
+        self.sizeBytes = sizeBytes
+        self.inline = inline
+    }
+}
+
+public struct MessageWireDTO: Codable, Sendable, Equatable {
+    public let id: String
+    public let accountId: String
+    public var mailbox: String
+    public var uid: Int64
+    public var uidValidity: Int64
+    public var messageIdHeader: String?
+    public var threadKey: String?
+    public var flags: [String]
+    public var internalDate: String?
+    public var sizeBytes: Int?
+    public var hasAttachments: Bool
+    public var envelope: MessageEnvelope
+    public var categoryId: String?
+    public var categorySlug: String?
+    public var priority: String
+    public var spamScore: Double?
+    public var triageStatus: String
+    public var aiModel: String?
+    public var aiReasoning: String?
+    public var provenance: MessageProvenance
+    public var trackerCount: Int
+    public var unsubscribeInfo: UnsubscribeInfo?
+    public var syncSeq: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case accountId = "account_id"
+        case mailbox
+        case uid
+        case uidValidity = "uid_validity"
+        case messageIdHeader = "message_id_header"
+        case threadKey = "thread_key"
+        case flags
+        case internalDate = "internal_date"
+        case sizeBytes = "size_bytes"
+        case hasAttachments = "has_attachments"
+        case envelope
+        case categoryId = "category_id"
+        case categorySlug = "category_slug"
+        case priority
+        case spamScore = "spam_score"
+        case triageStatus = "triage_status"
+        case aiModel = "ai_model"
+        case aiReasoning = "ai_reasoning"
+        case provenance
+        case trackerCount = "tracker_count"
+        case unsubscribeInfo = "unsubscribe_info"
+        case syncSeq = "sync_seq"
+    }
+}
+
+public struct HydratedBodyDTO: Codable, Sendable, Equatable {
+    public let messageId: String
+    public var textPlain: String?
+    public var htmlSanitized: String?
+    public var remoteImageCount: Int
+    public var blockedBeaconCount: Int
+    public var unwrappedLinkCount: Int
+    public var disguisedLinks: [DisguisedLinkWarning]?
+    public var attachments: [AttachmentItem]
+
+    enum CodingKeys: String, CodingKey {
+        case messageId = "message_id"
+        case textPlain = "text_plain"
+        case htmlSanitized = "html_sanitized"
+        case remoteImageCount = "remote_image_count"
+        case blockedBeaconCount = "blocked_beacon_count"
+        case unwrappedLinkCount = "unwrapped_link_count"
+        case disguisedLinks = "disguised_links"
+        case attachments
+    }
+
+    public init(
+        messageId: String,
+        textPlain: String? = nil,
+        htmlSanitized: String? = nil,
+        remoteImageCount: Int = 0,
+        blockedBeaconCount: Int = 0,
+        unwrappedLinkCount: Int = 0,
+        disguisedLinks: [DisguisedLinkWarning]? = nil,
+        attachments: [AttachmentItem] = []
+    ) {
+        self.messageId = messageId
+        self.textPlain = textPlain
+        self.htmlSanitized = htmlSanitized
+        self.remoteImageCount = remoteImageCount
+        self.blockedBeaconCount = blockedBeaconCount
+        self.unwrappedLinkCount = unwrappedLinkCount
+        self.disguisedLinks = disguisedLinks
+        self.attachments = attachments
+    }
+}
+
+// MARK: - Local SQLite Message Row
+
+public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "messages"
+
+    public var id: String
+    public var accountId: String
+    public var mailbox: String
+    public var uid: Int64
+    public var uidValidity: Int64
+    public var threadKey: String?
+    public var subject: String
+    public var fromName: String?
+    public var fromAddress: String
+    public var fromDomain: String
+    public var preview: String
+    public var flagsJSON: String
+    public var envelopeJSON: String
+    public var provenanceJSON: String
+    public var unsubscribeJSON: String?
+    public var categoryId: String?
+    public var categorySlug: String
+    public var priority: String
+    public var spamScore: Double?
+    public var triageStatus: String
+    public var aiModel: String?
+    public var aiReasoning: String?
+    public var trackerCount: Int
+    public var hasAttachments: Bool
+    public var syncSeq: Int64
+    public var receivedAt: Date
+    public var isHydrated: Bool
+    public var textPlain: String?
+    public var htmlSanitized: String?
+    public var remoteImageCount: Int
+    public var blockedBeaconCount: Int
+    public var unwrappedLinkCount: Int
+    public var attachmentsJSON: String?
+
+    public var isUnread: Bool {
+        !flags.contains("\\Seen")
+    }
+
+    public var isFlagged: Bool {
+        flags.contains("\\Flagged")
+    }
+
+    public var flags: [String] {
+        guard let data = flagsJSON.data(using: .utf8),
+              let list = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return list
+    }
+
+    public var envelope: MessageEnvelope? {
+        guard let data = envelopeJSON.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(MessageEnvelope.self, from: data)
+    }
+
+    public var provenance: MessageProvenance {
+        guard let data = provenanceJSON.data(using: .utf8),
+              let prov = try? JSONDecoder().decode(MessageProvenance.self, from: data) else {
+            return MessageProvenance()
+        }
+        return prov
+    }
+
+    public var unsubscribeInfo: UnsubscribeInfo? {
+        guard let raw = unsubscribeJSON, let data = raw.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(UnsubscribeInfo.self, from: data)
+    }
+
+    public var attachments: [AttachmentItem] {
+        guard let raw = attachmentsJSON, let data = raw.data(using: .utf8),
+              let items = try? JSONDecoder().decode([AttachmentItem].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    public static func fromWire(_ dto: MessageWireDTO, existingBody: StoredMessage? = nil) throws -> StoredMessage {
+        let encoder = JSONEncoder()
+        let flagsStr = String(data: try encoder.encode(dto.flags), encoding: .utf8) ?? "[]"
+        let envStr = String(data: try encoder.encode(dto.envelope), encoding: .utf8) ?? "{}"
+        let provStr = String(data: try encoder.encode(dto.provenance), encoding: .utf8) ?? "{}"
+        let unsubStr: String? = try dto.unsubscribeInfo.map {
+            String(data: try encoder.encode($0), encoding: .utf8) ?? "{}"
+        }
+
+        let parsedDate: Date = {
+            if let iso = dto.internalDate {
+                let fmt = ISO8601DateFormatter()
+                if let d = fmt.date(from: iso) { return d }
+            }
+            return existingBody?.receivedAt ?? Date()
+        }()
+
+        return StoredMessage(
+            id: dto.id,
+            accountId: dto.accountId,
+            mailbox: dto.mailbox,
+            uid: dto.uid,
+            uidValidity: dto.uidValidity,
+            threadKey: dto.threadKey,
+            subject: dto.envelope.subject,
+            fromName: dto.envelope.fromName,
+            fromAddress: dto.envelope.fromAddress,
+            fromDomain: dto.envelope.fromDomain ?? "",
+            preview: dto.envelope.preview ?? "",
+            flagsJSON: flagsStr,
+            envelopeJSON: envStr,
+            provenanceJSON: provStr,
+            unsubscribeJSON: unsubStr,
+            categoryId: dto.categoryId,
+            categorySlug: dto.categorySlug ?? "personal",
+            priority: dto.priority,
+            spamScore: dto.spamScore,
+            triageStatus: dto.triageStatus,
+            aiModel: dto.aiModel,
+            aiReasoning: dto.aiReasoning,
+            trackerCount: dto.trackerCount,
+            hasAttachments: dto.hasAttachments,
+            syncSeq: dto.syncSeq,
+            receivedAt: parsedDate,
+            isHydrated: existingBody?.isHydrated ?? false,
+            textPlain: existingBody?.textPlain,
+            htmlSanitized: existingBody?.htmlSanitized,
+            remoteImageCount: existingBody?.remoteImageCount ?? 0,
+            blockedBeaconCount: existingBody?.blockedBeaconCount ?? 0,
+            unwrappedLinkCount: existingBody?.unwrappedLinkCount ?? 0,
+            attachmentsJSON: existingBody?.attachmentsJSON
+        )
+    }
+}
+
+// MARK: - Offline Outbox Action
+
+public struct PendingMutation: Codable, Sendable, Equatable, Identifiable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "pending_mutations"
+
+    public var id: Int64?
+    public var kind: String          // "flags" | "feedback"
+    public var messageId: String
+    public var payloadJSON: String
+    public var createdAt: Date
+
+    public init(id: Int64? = nil, kind: String, messageId: String, payloadJSON: String, createdAt: Date = Date()) {
+        self.id = id
+        self.kind = kind
+        self.messageId = messageId
+        self.payloadJSON = payloadJSON
+        self.createdAt = createdAt
+    }
+
+    public mutating func didInsert(_ inserted: InsertionSuccess) {
+        id = inserted.rowID
+    }
+}
+
+// MARK: - Privacy Telemetry & Playbook DTOs
+
+public struct VendorStat: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { vendor }
+    public let vendor: String
+    public let count: Int
+}
+
+public struct SenderTrackerStat: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { senderDomain }
+    public let senderDomain: String
+    public let count: Int
+
+    enum CodingKeys: String, CodingKey {
+        case senderDomain = "sender_domain"
+        case count
+    }
+}
+
+public struct PrivacyStatsResponse: Codable, Sendable, Equatable {
+    public let totalBlocked: Int
+    public let byKind: [String: Int]
+    public let topVendors: [VendorStat]
+    public let topOffendingSenders: [SenderTrackerStat]
+
+    enum CodingKeys: String, CodingKey {
+        case totalBlocked = "total_blocked"
+        case byKind = "by_kind"
+        case topVendors = "top_vendors"
+        case topOffendingSenders = "top_offending_senders"
+    }
+
+    public init(
+        totalBlocked: Int = 0,
+        byKind: [String: Int] = [:],
+        topVendors: [VendorStat] = [],
+        topOffendingSenders: [SenderTrackerStat] = []
+    ) {
+        self.totalBlocked = totalBlocked
+        self.byKind = byKind
+        self.topVendors = topVendors
+        self.topOffendingSenders = topOffendingSenders
+    }
+}
+
+public struct BlockingRuleDTO: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let ruleType: String
+    public let pattern: String
+    public let action: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case ruleType = "rule_type"
+        case pattern
+        case action
+    }
+}
+
+public struct TriagePlaybookDTO: Codable, Sendable, Equatable {
+    public let id: String
+    public let version: Int
+    public var markdown: String
+    public let overridesSinceDistill: Int
+    public let distilledByModel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case version
+        case markdown
+        case overridesSinceDistill = "overrides_since_distill"
+        case distilledByModel = "distilled_by_model"
+    }
+}

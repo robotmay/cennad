@@ -1,0 +1,450 @@
+import Foundation
+import Testing
+@testable import CennadCore
+
+// MARK: - Deterministic URLProtocol Mock Server for Full SyncEngine Integration
+
+final class MockCennadURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite("CennadCore Storage, Sync, CSP, and Data Safety Suite", .serialized)
+struct CennadCoreTests {
+
+    private func sampleWireMessage(
+        id: String,
+        uid: Int64,
+        subject: String,
+        fromName: String? = "Siân Owen",
+        fromAddress: String = "sian@wales.org",
+        categorySlug: String = "personal",
+        mailbox: String = "INBOX",
+        priority: String = "normal",
+        flags: [String] = [],
+        syncSeq: Int64 = 1
+    ) -> MessageWireDTO {
+        let json = """
+        {
+          "id": "\(id)",
+          "account_id": "acc-1",
+          "mailbox": "\(mailbox)",
+          "uid": \(uid),
+          "uid_validity": 100,
+          "thread_key": "<thread-\(uid)@wales.org>",
+          "flags": \(try! String(data: JSONEncoder().encode(flags), encoding: .utf8)!),
+          "has_attachments": false,
+          "envelope": {
+            "subject": "\(subject)",
+            "from_name": \(fromName.map { "\"\($0)\"" } ?? "null"),
+            "from_address": "\(fromAddress)",
+            "from_domain": "wales.org",
+            "to": [],
+            "cc": [],
+            "reply_to": [],
+            "preview": "Preview for \(subject)"
+          },
+          "category_id": "cat-\(categorySlug)",
+          "category_slug": "\(categorySlug)",
+          "priority": "\(priority)",
+          "spam_score": \(categorySlug == "quarantine" ? "0.98" : "0.01"),
+          "triage_status": "triaged",
+          "ai_model": "glm-5.3-flash",
+          "ai_reasoning": "Verified test message",
+          "provenance": {
+            "trust_level": "verified",
+            "warnings": [],
+            "auth": {
+              "spf": "pass",
+              "dkim": "pass",
+              "dkim_domains": ["wales.org"],
+              "dkim_aligned": true,
+              "dmarc": "pass"
+            }
+          },
+          "tracker_count": 2,
+          "sync_seq": \(syncSeq)
+        }
+        """
+        return try! JSONDecoder().decode(MessageWireDTO.self, from: Data(json.utf8))
+    }
+
+    @Test("Secure multi-user isolation & SQLite VACUUM page scrubbing on user switch / logout")
+    func multiUserSwitchAndVacuumScrubsDiskBytes() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbPath = tempDir.appendingPathComponent("test_safety.sqlite").path
+        let store = try MailStore(path: dbPath)
+        let secretCanary = "ALICE-ULTRA-SENSITIVE-EMAIL-BODY-CANARY-99182736"
+
+        try store.bindToUser("user-alice")
+        let msg = sampleWireMessage(id: "msg-alice-1", uid: 1, subject: "Confidential Merger")
+        try store.upsertMessagesFromWire([msg], newSyncSeq: 5)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(
+                messageId: "msg-alice-1",
+                textPlain: secretCanary,
+                htmlSanitized: "<p>\(secretCanary)</p>"
+            )
+        ])
+        try store.applyLocalFlagUpdate(messageId: "msg-alice-1", mode: "add", flags: ["\\Flagged"], queueOffline: true)
+
+        #expect(try store.listMessages(categorySlug: "personal").count == 1)
+        #expect(try store.searchMessages(query: "CANARY").count == 1)
+        #expect(try store.listPendingMutations().count == 1)
+
+        // Binding to a different user ("user-bob") MUST immediately wipe Alice's messages, FTS5, and outbox!
+        try store.bindToUser("user-bob")
+
+        #expect(try store.ownerUserId() == "user-bob")
+        #expect(try store.lastSyncSeq() == 0)
+        #expect(try store.listMessages(categorySlug: "personal").isEmpty)
+        #expect(try store.searchMessages(query: "CANARY").isEmpty)
+        #expect(try store.listPendingMutations().isEmpty)
+
+        // Verify SQLite file + WAL after checkpoint/VACUUM does not retain Alice's secret canary bytes
+        let rawSQLiteBytes = try Data(contentsOf: URL(fileURLWithPath: dbPath))
+        let canaryBytes = Data(secretCanary.utf8)
+        #expect(rawSQLiteBytes.range(of: canaryBytes) == nil)
+    }
+
+    @Test("Selective non-junk hydration, body preservation across metadata updates, and FTS5 injection safety")
+    func selectiveHydrationAndFTS5Safety() throws {
+        let store = try MailStore()
+        try store.bindToUser("user-1")
+
+        let inboxMsg = sampleWireMessage(id: "m-inbox", uid: 10, subject: "Café Receipt", categorySlug: "transactional", syncSeq: 1)
+        let spamMsg = sampleWireMessage(id: "m-spam", uid: 11, subject: "Hire React Native Devs", categorySlug: "quarantine", mailbox: "Junk", syncSeq: 2)
+
+        try store.upsertMessagesFromWire([inboxMsg, spamMsg], newSyncSeq: 2)
+
+        // Only non-junk message should be queued for automatic body hydration
+        let unhydrated = try store.unhydratedNonJunkMessageIds()
+        #expect(unhydrated == ["m-inbox"])
+
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(
+                messageId: "m-inbox",
+                textPlain: "Diolch for visiting our Aberystwyth roastery.",
+                htmlSanitized: "<p>Diolch for visiting our Aberystwyth roastery.</p>"
+            )
+        ])
+
+        // Metadata flag update arrives later with higher sync_seq — hydrated body MUST be preserved!
+        let updatedInbox = sampleWireMessage(
+            id: "m-inbox",
+            uid: 10,
+            subject: "Café Receipt",
+            categorySlug: "transactional",
+            flags: ["\\Seen", "\\Flagged"],
+            syncSeq: 3
+        )
+        try store.upsertMessagesFromWire([updatedInbox], newSyncSeq: 3)
+
+        let reloaded = try #require(try store.getMessage(id: "m-inbox"))
+        #expect(reloaded.isHydrated == true)
+        #expect(reloaded.isUnread == false)
+        #expect(reloaded.isFlagged == true)
+        #expect(reloaded.textPlain == "Diolch for visiting our Aberystwyth roastery.")
+
+        // FTS5 diacritic-insensitive search + hostile FTS5 operator sanitization
+        #expect(try store.searchMessages(query: "cafe aberystwyth").map(\.id) == ["m-inbox"])
+        #expect(try store.searchMessages(query: "\"aberystwyth\" ) * --").map(\.id) == ["m-inbox"])
+        #expect(try store.searchMessages(query: "\" OR ) NEAR/2 *; DROP TABLE messages;--").isEmpty)
+        #expect(try store.getMessage(id: "m-inbox") != nil)
+    }
+
+    @Test("HardenedHTMLBuilder enforces strict CSP, blocks SVG scripts, and decodes Phoenix V2 frames")
+    func hardenedHTMLAndPhoenixWireDecoding() {
+        let sanitized = #"<p>Hello</p><img data-cennad-remote-url="https://wales.org/pic.png" data-cennad-proxy-token="tok-123" width="300"/>"#
+        let tokens = HardenedHTMLBuilder.extractProxyTokens(from: sanitized)
+        #expect(tokens == ["tok-123"])
+
+        // SVG data URIs must be rejected even if passed in resolvedProxyDataURIs
+        let withAttemptedSVG = HardenedHTMLBuilder.wrapSanitizedBody(
+            sanitized,
+            resolvedProxyDataURIs: ["tok-123": "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSkvPg=="]
+        )
+        #expect(withAttemptedSVG.contains(HardenedHTMLBuilder.strictCSP))
+        #expect(!withAttemptedSVG.contains("image/svg+xml"))
+
+        // PNG data URI is injected cleanly
+        let withPNG = HardenedHTMLBuilder.wrapSanitizedBody(
+            sanitized,
+            resolvedProxyDataURIs: ["tok-123": "data:image/png;base64,iVBORw0KGgo="]
+        )
+        #expect(withPNG.contains(#"src="data:image/png;base64,iVBORw0KGgo=""#))
+
+        // Phoenix V2 WebSocket frame parsing
+        let msgDTO = sampleWireMessage(id: "ws-1", uid: 99, subject: "Live Push", syncSeq: 44)
+        let msgData = try! JSONEncoder().encode(msgDTO)
+        let msgJSON = String(data: msgData, encoding: .utf8)!
+        let phoenixFrame = #"["1","7","user:u1","mail_synced",{"notify_policy":"push","message":\#(msgJSON),"hydrated":{"message_id":"ws-1","text_plain":"Live body","html_sanitized":"<p>Live body</p>","remote_image_count":0,"blocked_beacon_count":1,"unwrapped_link_count":0,"attachments":[]}}]"#
+
+        let decoded = CennadAPIClient.decodePhoenixV2MailSynced(phoenixFrame)
+        #expect(decoded?.message.id == "ws-1")
+        #expect(decoded?.hydrated?.textPlain == "Live body")
+        #expect(decoded?.hydrated?.blockedBeaconCount == 1)
+    }
+
+    @Test("End-to-end SyncEngine integration: auth, offline outbox replay, delta sync, non-junk hydration, and blind image proxy")
+    @MainActor
+    func endToEndSyncEngineAndOfflineOutboxReplay() async throws {
+        final class ServerState: @unchecked Sendable {
+            var isOffline = false
+            var replayedFlagCalls: [String] = []
+            var hydratedRequestedIds: [[String]] = []
+        }
+        let serverState = ServerState()
+        let msg1 = sampleWireMessage(id: "m-1", uid: 1, subject: "Server Alert", categorySlug: "personal", priority: "urgent", syncSeq: 10)
+        let msgJunk = sampleWireMessage(id: "m-junk", uid: 2, subject: "App Dev Pitch", categorySlug: "quarantine", mailbox: "Junk", syncSeq: 11)
+
+        MockCennadURLProtocol.handler = { req in
+            if serverState.isOffline {
+                throw URLError(.notConnectedToInternet)
+            }
+            let url = req.url!
+            let path = url.path
+
+            func jsonResp(_ status: Int, _ obj: String) -> (HTTPURLResponse, Data) {
+                let r = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (r, Data(obj.utf8))
+            }
+
+            switch (req.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/auth/login"):
+                return jsonResp(200, #"{"user":{"id":"u-1","email":"alex@cennad.example","sync_seq":11},"token":"tok-secret"}"#)
+
+            case ("GET", "/api/v1/bootstrap"):
+                return jsonResp(200, """
+                {
+                  "user": {"id":"u-1","email":"alex@cennad.example","sync_seq":11},
+                  "categories": [
+                    {"id":"cat-personal","slug":"personal","name":"Personal","icon":"person.2","color":"blue","ai_description":"Humans","notify_policy":"push","move_to_junk":false,"is_system":true,"sort_order":10},
+                    {"id":"cat-quarantine","slug":"quarantine","name":"Quarantine","icon":"shield.slash","color":"red","ai_description":"Spam","notify_policy":"none","move_to_junk":true,"is_system":true,"sort_order":900}
+                  ],
+                  "accounts": [],
+                  "playbook": {"id":"pb-1","version":1,"markdown":"- Block cold dev pitches","overrides_since_distill":0,"distilled_by_model":"glm-5.3"}
+                }
+                """)
+
+            case ("GET", "/api/v1/sync"):
+                let m1JSON = String(data: try! JSONEncoder().encode(msg1), encoding: .utf8)!
+                let m2JSON = String(data: try! JSONEncoder().encode(msgJunk), encoding: .utf8)!
+                return jsonResp(200, """
+                {
+                  "sync_seq": 11,
+                  "has_more": false,
+                  "messages": [\(m1JSON), \(m2JSON)],
+                  "categories": [
+                    {"id":"cat-personal","slug":"personal","name":"Personal","icon":"person.2","color":"blue","ai_description":"Humans","notify_policy":"push","move_to_junk":false,"is_system":true,"sort_order":10},
+                    {"id":"cat-quarantine","slug":"quarantine","name":"Quarantine","icon":"shield.slash","color":"red","ai_description":"Spam","notify_policy":"none","move_to_junk":true,"is_system":true,"sort_order":900}
+                  ]
+                }
+                """)
+
+            case ("POST", "/api/v1/messages/hydrate"):
+                var bodyBytes = Data()
+                if let b = req.httpBody { bodyBytes = b }
+                else if let stream = req.httpBodyStream {
+                    stream.open()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { bodyBytes.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                }
+                let parsed = (try? JSONSerialization.jsonObject(with: bodyBytes) as? [String: [String]]) ?? [:]
+                serverState.hydratedRequestedIds.append(parsed["message_ids"] ?? [])
+                return jsonResp(200, """
+                {
+                  "hydrated": [
+                    {
+                      "message_id": "m-1",
+                      "text_plain": "Hydrated plain alert",
+                      "html_sanitized": "<p>Hydrated HTML</p><img data-cennad-remote-url=\\"https://cdn.example.com/a.png\\" data-cennad-proxy-token=\\"ptok-1\\"/>",
+                      "remote_image_count": 1,
+                      "blocked_beacon_count": 2,
+                      "unwrapped_link_count": 1,
+                      "attachments": []
+                    }
+                  ]
+                }
+                """)
+
+            case ("POST", "/api/v1/messages/m-1/flags"):
+                serverState.replayedFlagCalls.append("m-1")
+                let updated = sampleWireMessage(id: "m-1", uid: 1, subject: "Server Alert", flags: ["\\Seen"], syncSeq: 12)
+                let uJSON = String(data: try! JSONEncoder().encode(updated), encoding: .utf8)!
+                return jsonResp(200, #"{"message":\#(uJSON)}"#)
+
+            case ("GET", "/api/v1/proxy/image"):
+                let r = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "image/png"])!
+                return (r, Data([0x89, 0x50, 0x4E, 0x47]))
+
+            default:
+                return jsonResp(404, #"{"error":"not_found"}"#)
+            }
+        }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [MockCennadURLProtocol.self]
+        let mockSession = URLSession(configuration: sessionCfg)
+
+        let store = try MailStore()
+        let creds = InMemoryCredentialStore()
+        let engine = SyncEngine(
+            store: store,
+            credentials: creds,
+            serverURLString: "https://cennad.wales",
+            urlSession: mockSession
+        )
+
+        // 1. Login triggers bootstrap + delta sync + selective non-junk hydration
+        try await engine.login(email: "alex@cennad.example", password: "password-12345", registerNew: false)
+
+        #expect(engine.isAuthenticated == true)
+        #expect(engine.messages.map(\.id) == ["m-1"])
+        #expect(serverState.hydratedRequestedIds == [["m-1"]]) // m-junk was NEVER auto-hydrated!
+        #expect(engine.messages.first?.isHydrated == true)
+
+        // 2. Go offline, mark m-1 read -> queued in pending_mutations -> reconnect & replay!
+        serverState.isOffline = true
+        await engine.setRead("m-1", read: true)
+        #expect(try store.listPendingMutations().count == 1)
+
+        serverState.isOffline = false
+        try await engine.performFullSync()
+        #expect(serverState.replayedFlagCalls == ["m-1"])
+        #expect(try store.listPendingMutations().isEmpty)
+
+        // 3. Load proxied remote image via authenticated blind proxy
+        await engine.loadRemoteImages(for: "m-1")
+        #expect(engine.loadedRemoteImages["m-1"]?["ptok-1"]?.hasPrefix("data:image/png;base64,") == true)
+
+        // 4. Logout wipes local SQLite and credentials completely
+        try engine.logout()
+        #expect(engine.isAuthenticated == false)
+        #expect(try store.listMessages().isEmpty)
+        #expect(creds.loadToken(forServer: "https://cennad.wales") == nil)
+    }
+
+    @Test("Live Swift-to-Elixir full-stack wire & cross-tenant safety integration (when CENNAD_LIVE_E2E_URL is set)")
+    @MainActor
+    func liveSwiftToElixirFullStackIntegration() async throws {
+        guard let liveURL = ProcessInfo.processInfo.environment["CENNAD_LIVE_E2E_URL"],
+              let imapPortStr = ProcessInfo.processInfo.environment["CENNAD_LIVE_IMAP_PORT"],
+              let imapPort = Int(imapPortStr) else {
+            return
+        }
+
+        let aliceStore = try MailStore()
+        let aliceCreds = InMemoryCredentialStore()
+        let aliceEngine = SyncEngine(
+            store: aliceStore,
+            credentials: aliceCreds,
+            serverURLString: liveURL,
+            urlSession: .shared
+        )
+
+        let bobStore = try MailStore()
+        let bobCreds = InMemoryCredentialStore()
+        let bobEngine = SyncEngine(
+            store: bobStore,
+            credentials: bobCreds,
+            serverURLString: liveURL,
+            urlSession: .shared
+        )
+
+        let runId = UUID().uuidString.prefix(8).lowercased()
+        try await aliceEngine.login(
+            email: "swift-alice-\(runId)@cennad.wales",
+            password: "swift-alice-password-123",
+            registerNew: true
+        )
+        try await bobEngine.login(
+            email: "swift-bob-\(runId)@cennad.wales",
+            password: "swift-bob-password-123",
+            registerNew: true
+        )
+
+        // Verify seeded categories arrived from real Elixir Postgres
+        #expect(aliceEngine.categories.map(\.slug) == ["personal", "transactional", "newsletters", "quarantine"])
+
+        // Create custom category, Playbook edit, and blocking rule over real HTTP
+        try await aliceEngine.createCustomCategory(
+            CennadAPIClient.CreateCategoryPayload(
+                name: "Welsh Projects",
+                icon: "sparkles",
+                color: "teal",
+                aiDescription: "Updates on Welsh software projects",
+                notifyPolicy: "push"
+            )
+        )
+        #expect(aliceEngine.categories.contains(where: { $0.slug == "welsh-projects" }))
+
+        try await aliceEngine.savePlaybook(markdown: "- Quarantine unsolicited dev agencies")
+        #expect(aliceEngine.playbook?.version == 1)
+
+        try await aliceEngine.addMailAccount(
+            CennadAPIClient.CreateAccountPayload(
+                label: "Live FakeIMAP",
+                emailAddress: "alice@live.test",
+                imapHost: "127.0.0.1",
+                imapPort: imapPort,
+                smtpHost: "127.0.0.1",
+                smtpPort: 2525,
+                username: "alice@live.test",
+                password: "live-imap-password"
+            )
+        )
+        #expect(aliceEngine.accounts.count == 1)
+
+        // Wait briefly for Elixir's ImapIdleWorker + Ingest to process the seeded FakeImapServer messages
+        try await Task.sleep(for: .milliseconds(500))
+        try await aliceEngine.performFullSync()
+
+        // Alice has the legitimate message hydrated locally, while the Instantly spam message was quarantined!
+        #expect(aliceEngine.messages.count == 1)
+        let syncedMsg = try #require(aliceEngine.messages.first)
+        #expect(syncedMsg.subject == "Croeso o Gymru")
+        #expect(syncedMsg.isHydrated == true)
+        #expect((syncedMsg.textPlain ?? "").contains("Live end-to-end Swift-Elixir body!"))
+
+        await aliceEngine.refreshPrivacyDashboard()
+        #expect(aliceEngine.privacyStats.totalBlocked >= 1)
+
+        // Cross-tenant safety over live HTTP: Bob sees zero of Alice's messages, categories, or stats,
+        // and cannot hydrate Alice's message ID!
+        try await bobEngine.performFullSync()
+        #expect(bobEngine.messages.isEmpty)
+        #expect(!bobEngine.categories.contains(where: { $0.slug == "welsh-projects" }))
+
+        let bobClient = CennadAPIClient(baseURL: URL(string: liveURL)!)
+        let bobToken = try #require(bobCreds.loadToken(forServer: liveURL))
+        let stolenAttempt = try await bobClient.hydrateMessages(token: bobToken, messageIds: [syncedMsg.id])
+        #expect(stolenAttempt.isEmpty)
+    }
+}

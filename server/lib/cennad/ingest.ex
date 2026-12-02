@@ -1,0 +1,330 @@
+defmodule Cennad.Ingest do
+  @moduledoc """
+  In-memory email ingestion and on-demand client hydration pipeline.
+
+  Coordinates `Runtime.hydrate_messages/5` (`BODY.PEEK[]`) -> `MIME.parse/1` ->
+  `Provenance.analyze/2` -> `TrackerInspector.inspect_and_sanitize/2` ->
+  `Triage.evaluate_message/5` -> metadata persistence + live WebSocket push,
+  discarding all body/attachment bytes immediately afterward.
+  """
+  import Ecto.Query
+
+  alias Cennad.{Mail, MIME, Provenance, Repo, Runtime, Triage}
+  alias Cennad.Mail.{Category, Message}
+  alias Cennad.Privacy.TrackerInspector
+  alias Cennad.Workers.TriageRetryWorker
+
+  @doc """
+  Processes newly arrived IMAP UIDs in memory for `event.user_id`.
+  """
+  @spec process_new_uids(map(), keyword()) :: {:ok, [Message.t()]} | {:error, term()}
+  def process_new_uids(
+        %{
+          user_id: user_id,
+          account_id: account_id,
+          mailbox: mailbox,
+          uid_validity: uid_validity,
+          uids: uids
+        },
+        opts \\ []
+      )
+      when is_binary(user_id) and is_list(uids) do
+    Process.flag(:sensitive, true)
+    enqueue_retry? = Keyword.get(opts, :enqueue_retry_on_ai_error, true)
+    ai_overrides = Keyword.get(opts, :ai_config)
+
+    with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, account_id),
+         {:ok, fetched_list} <- Runtime.hydrate_messages(user_id, account_id, mailbox, uids) do
+      effective_ai_cfg = ai_overrides || account.ai_config || %{}
+      eff_uid_val = uid_validity || account.inbox_uid_validity || 1
+
+      persisted =
+        Enum.flat_map(fetched_list, fn fetched ->
+          raw = get_in(fetched, [:bodies, "BODY[]"]) || ""
+
+          case ingest_single_raw(
+                 user_id,
+                 account,
+                 mailbox,
+                 eff_uid_val,
+                 fetched,
+                 raw,
+                 effective_ai_cfg,
+                 enqueue_retry?
+               ) do
+            {:ok, msg} -> [msg]
+            _ -> []
+          end
+        end)
+
+      {:ok, persisted}
+    else
+      nil -> {:error, :account_not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Hydrates sanitized body + attachment manifests on demand for `message_ids` belonging
+  to `user_id`, grouped into a single batched IMAP `BODY.PEEK[]` call per mailbox.
+  """
+  @spec hydrate_for_client(Ecto.UUID.t(), [Ecto.UUID.t()]) :: {:ok, [map()]}
+  def hydrate_for_client(user_id, message_ids) when is_binary(user_id) and is_list(message_ids) do
+    Process.flag(:sensitive, true)
+
+    valid_ids =
+      Enum.filter(message_ids, fn id ->
+        is_binary(id) and match?({:ok, _}, Ecto.UUID.cast(id))
+      end)
+
+    messages =
+      if valid_ids == [] do
+        []
+      else
+        from(m in Message, where: m.id in ^valid_ids)
+        |> Repo.all(user_id: user_id)
+      end
+
+    hydrated =
+      messages
+      |> Enum.group_by(&{&1.account_id, &1.mailbox})
+      |> Enum.flat_map(fn {{account_id, mailbox}, group_msgs} ->
+        uids = Enum.map(group_msgs, & &1.uid)
+
+        case Runtime.hydrate_messages(user_id, account_id, mailbox, uids) do
+          {:ok, raw_items} ->
+            by_uid = Map.new(raw_items, &{&1.uid, &1})
+
+            Enum.flat_map(group_msgs, fn msg ->
+              case Map.get(by_uid, msg.uid) do
+                %{bodies: %{"BODY[]" => raw}} when is_binary(raw) ->
+                  [format_hydrated_payload(user_id, msg, raw)]
+
+                _ ->
+                  []
+              end
+            end)
+
+          {:error, _} ->
+            []
+        end
+      end)
+
+    {:ok, hydrated}
+  end
+
+  @spec serialize_message_metadata(Message.t(), %{optional(Ecto.UUID.t()) => Category.t()}) ::
+          map()
+  def serialize_message_metadata(%Message{} = msg, categories_by_id \\ %{}) do
+    cat = msg.category_id && Map.get(categories_by_id, msg.category_id)
+
+    %{
+      id: msg.id,
+      account_id: msg.account_id,
+      mailbox: msg.mailbox,
+      uid: msg.uid,
+      uid_validity: msg.uid_validity,
+      message_id_header: msg.message_id_header,
+      thread_key: msg.thread_key,
+      flags: msg.flags,
+      internal_date: msg.internal_date,
+      size_bytes: msg.size_bytes,
+      has_attachments: msg.has_attachments,
+      envelope: msg.encrypted_envelope,
+      category_id: msg.category_id,
+      category_slug: cat && cat.slug,
+      priority: msg.priority,
+      spam_score: msg.spam_score,
+      triage_status: msg.triage_status,
+      ai_model: msg.ai_model,
+      ai_reasoning: msg.ai_reasoning_encrypted,
+      provenance: msg.provenance,
+      tracker_count: msg.tracker_count,
+      unsubscribe_info: msg.unsubscribe_info,
+      sync_seq: msg.sync_seq,
+      deleted_at: msg.deleted_at,
+      inserted_at: msg.inserted_at
+    }
+  end
+
+  # Internal single-message pipeline
+
+  defp ingest_single_raw(
+         user_id,
+         account,
+         mailbox,
+         uid_validity,
+         fetched,
+         raw,
+         ai_cfg,
+         enqueue_retry?
+       ) do
+    uid = fetched.uid
+    mime = MIME.parse(raw)
+    prov = Provenance.analyze(mime)
+
+    privacy =
+      TrackerInspector.inspect_and_sanitize(mime.html_raw,
+        user_id: user_id,
+        sender_domain: mime.envelope.from_domain,
+        inline_cids: mime.inline_cids
+      )
+
+    prov_with_links =
+      if privacy.disguised_links != [] do
+        warnings =
+          prov.warnings ++
+            Enum.map(privacy.disguised_links, fn dl ->
+              "Link text claims #{dl.visible_domain} but points to #{dl.actual_domain}"
+            end)
+
+        Map.merge(prov, %{
+          warnings: warnings,
+          trust_level: "suspicious",
+          disguised_links: privacy.disguised_links
+        })
+      else
+        Map.put(prov, :disguised_links, [])
+      end
+
+    triage_outcome = Triage.evaluate_message(user_id, mime, prov_with_links, privacy, ai_cfg)
+
+    {triage_attrs, move_to_junk?, notify_policy} =
+      case triage_outcome do
+        {:ok, verdict} ->
+          {%{
+             category_id: verdict.category_id,
+             priority: verdict.priority,
+             spam_score: verdict.spam_score,
+             triage_status: "triaged",
+             ai_model: verdict.ai_model,
+             ai_reasoning_encrypted: verdict.reasoning
+           }, verdict.move_to_junk, verdict.notify_policy}
+
+        {:error, _reason} ->
+          {%{
+             category_id: nil,
+             priority: "normal",
+             spam_score: nil,
+             triage_status: "pending",
+             ai_model: nil,
+             ai_reasoning_encrypted: nil
+           }, false, "none"}
+      end
+
+    effective_mailbox =
+      if move_to_junk? and mailbox == "INBOX" do
+        case Runtime.move_messages(user_id, account.id, "INBOX", [uid], account.junk_mailbox) do
+          {:ok, :ok} -> account.junk_mailbox
+          _ -> mailbox
+        end
+      else
+        mailbox
+      end
+
+    msg_attrs =
+      Map.merge(
+        %{
+          account_id: account.id,
+          mailbox: effective_mailbox,
+          uid: uid,
+          uid_validity: uid_validity,
+          message_id_header: mime.envelope.message_id,
+          thread_key: mime.envelope.thread_key,
+          flags: Map.get(fetched, :flags, []),
+          internal_date: DateTime.utc_now() |> DateTime.truncate(:second),
+          size_bytes: Map.get(fetched, :size_bytes, byte_size(raw)),
+          has_attachments: mime.has_attachments,
+          encrypted_envelope: stringify_envelope(mime.envelope),
+          provenance: stringify_map(prov_with_links),
+          tracker_count: length(privacy.detections),
+          unsubscribe_info: stringify_map(prov_with_links.unsubscribe)
+        },
+        triage_attrs
+      )
+
+    with {:ok, msg} <- Mail.upsert_message_metadata(user_id, msg_attrs) do
+      if privacy.detections != [] do
+        _ = Mail.record_tracker_detections(user_id, msg.id, privacy.detections)
+      end
+
+      if msg.triage_status == "pending" and enqueue_retry? do
+        _ =
+          TriageRetryWorker.enqueue_safe(%{
+            user_id: user_id,
+            account_id: account.id,
+            mailbox: effective_mailbox,
+            uid: uid,
+            uid_validity: uid_validity
+          })
+      end
+
+      categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+
+      live_payload = %{
+        user_id: user_id,
+        notify_policy: notify_policy,
+        message: serialize_message_metadata(msg, categories_map),
+        hydrated: %{
+          message_id: msg.id,
+          text_plain: mime.text_plain,
+          html_sanitized: privacy.html_sanitized,
+          remote_image_count: privacy.remote_image_count,
+          blocked_beacon_count: privacy.blocked_beacon_count,
+          unwrapped_link_count: privacy.unwrapped_link_count,
+          disguised_links: privacy.disguised_links,
+          attachments: mime.attachments
+        }
+      }
+
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Runtime.user_topic(user_id),
+        {:mail_synced, live_payload}
+      )
+
+      {:ok, msg}
+    end
+  end
+
+  defp format_hydrated_payload(user_id, msg, raw) do
+    mime = MIME.parse(raw)
+
+    privacy =
+      TrackerInspector.inspect_and_sanitize(mime.html_raw,
+        user_id: user_id,
+        sender_domain: mime.envelope.from_domain,
+        inline_cids: mime.inline_cids
+      )
+
+    %{
+      message_id: msg.id,
+      text_plain: mime.text_plain,
+      html_sanitized: privacy.html_sanitized,
+      remote_image_count: privacy.remote_image_count,
+      blocked_beacon_count: privacy.blocked_beacon_count,
+      unwrapped_link_count: privacy.unwrapped_link_count,
+      disguised_links: privacy.disguised_links,
+      attachments: mime.attachments
+    }
+  end
+
+  defp stringify_envelope(env) do
+    %{
+      "subject" => env.subject,
+      "from_name" => env.from_name,
+      "from_address" => env.from_address,
+      "from_domain" => env.from_domain,
+      "to" => Enum.map(env.to, &stringify_map/1),
+      "cc" => Enum.map(env.cc, &stringify_map/1),
+      "reply_to" => Enum.map(env.reply_to, &stringify_map/1),
+      "return_path" => env.return_path,
+      "date_raw" => env.date_raw,
+      "preview" => env.preview
+    }
+  end
+
+  defp stringify_map(map) when is_map(map) do
+    Jason.encode!(map) |> Jason.decode!()
+  end
+end

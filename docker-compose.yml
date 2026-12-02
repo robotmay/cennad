@@ -1,0 +1,36 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: cennad
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cennad_dev_secret}
+      POSTGRES_DB: cennad_prod
+    volumes:
+      - cennad_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cennad -d cennad_prod"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-4000}:4000"
+    environment:
+      PHX_SERVER: "true"
+      PHX_HOST: ${PHX_HOST:-cennad.wales}
+      PORT: "4000"
+      DATABASE_URL: ecto://cennad:${POSTGRES_PASSWORD:-cennad_dev_secret}@postgres/cennad_prod
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?SECRET_KEY_BASE is required}
+      HETZNER_AI_API_KEY: ${HETZNER_AI_API_KEY:-}
+
+volumes:
+  cennad_pgdata:

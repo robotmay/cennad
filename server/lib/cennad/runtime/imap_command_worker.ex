@@ -35,7 +35,9 @@ defmodule Cennad.Runtime.ImapCommandWorker do
       port: config.imap_port,
       username: config.username,
       password: config.password,
-      transport: Map.get(config, :transport, Transport.SSL),
+      transport:
+        Map.get(config, :transport) ||
+          Application.get_env(:cennad, :imap_transport, Transport.SSL),
       connect_opts: Map.get(config, :connect_opts, []),
       inactivity_ms: Map.get(config, :inactivity_ms, @default_inactivity_ms),
       client: nil,

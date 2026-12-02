@@ -10,7 +10,10 @@ server/erl_crash.dump
 apple/build/
 apple/DerivedData/
 apple/.build/
+apple/CennadCore/.build/
+apple/CennadCore/.swiftpm/
 apple/*.xcodeproj/project.xcworkspace/xcuserdata/
+apple/*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 apple/*.xcodeproj/xcuserdata/
 *.ipa
 *.dSYM.zip

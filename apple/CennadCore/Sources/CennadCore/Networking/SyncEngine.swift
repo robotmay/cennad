@@ -1,0 +1,352 @@
+import Foundation
+import Observation
+
+@MainActor
+@Observable
+public final class SyncEngine {
+    public var currentUser: CennadUser?
+    public var serverURLString: String
+    public var accounts: [MailAccountRecord] = []
+    public var categories: [CategoryRecord] = []
+    public var messages: [StoredMessage] = []
+    public var selectedCategorySlug: String? = "personal"
+    public var showPriorityOnly: Bool = false
+    public var searchQuery: String = ""
+    public var selectedMessageId: String?
+    public var privacyStats = PrivacyStatsResponse()
+    public var blockingRules: [BlockingRuleDTO] = []
+    public var playbook: TriagePlaybookDTO?
+    public var isSyncing: Bool = false
+    public var lastErrorMessage: String?
+
+    /// Per-message resolved proxy image Data URIs (`[messageId: [proxyToken: dataURI]]`).
+    public var loadedRemoteImages: [String: [String: String]] = [:]
+
+    public let store: MailStore
+    public let credentials: any CredentialStore
+    private let urlSession: URLSession
+    private var wsTask: Task<Void, Never>?
+
+    public var isAuthenticated: Bool {
+        currentToken != nil && currentUser != nil
+    }
+
+    public var selectedMessage: StoredMessage? {
+        guard let id = selectedMessageId else { return nil }
+        return messages.first(where: { $0.id == id }) ?? (try? store.getMessage(id: id))
+    }
+
+    private var currentToken: String? {
+        credentials.loadToken(forServer: serverURLString)
+    }
+
+    public init(
+        store: MailStore,
+        credentials: any CredentialStore = KeychainCredentialStore(),
+        serverURLString: String = "https://cennad.wales",
+        urlSession: URLSession = .shared
+    ) {
+        self.store = store
+        self.credentials = credentials
+        self.serverURLString = serverURLString
+        self.urlSession = urlSession
+        reloadFromLocalStore()
+    }
+
+    private func makeClient() throws -> CennadAPIClient {
+        guard let url = URL(string: serverURLString) else {
+            throw CennadAPIError.invalidServerURL
+        }
+        return CennadAPIClient(baseURL: url, session: urlSession)
+    }
+
+    // MARK: - Auth Lifecycle & Secure Local Wipe
+
+    public func login(email: String, password: String, registerNew: Bool, deviceName: String = "Cennad Apple Client") async throws {
+        let client = try makeClient()
+        let auth = registerNew
+            ? try await client.register(email: email, password: password, deviceName: deviceName)
+            : try await client.login(email: email, password: password, deviceName: deviceName)
+
+        try store.bindToUser(auth.user.id)
+        try credentials.saveToken(auth.token, forServer: serverURLString)
+        self.currentUser = auth.user
+        self.lastErrorMessage = nil
+
+        try await performFullSync()
+        startLiveSocket()
+    }
+
+    public func logout() throws {
+        wsTask?.cancel()
+        wsTask = nil
+        credentials.deleteToken(forServer: serverURLString)
+        try store.wipeAllUserData()
+
+        currentUser = nil
+        accounts = []
+        categories = []
+        messages = []
+        selectedMessageId = nil
+        loadedRemoteImages = [:]
+        playbook = nil
+        blockingRules = []
+        privacyStats = PrivacyStatsResponse()
+    }
+
+    // MARK: - Sync, Outbox Replay & Selective Non-Junk Hydration
+
+    public func performFullSync() async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        isSyncing = true
+        defer { isSyncing = false }
+
+        // 1. Replay offline mutations FIFO before pulling new state
+        await replayOfflineOutbox(client: client, token: token)
+
+        // 2. Bootstrap user, accounts, categories, and Playbook
+        let boot = try await client.bootstrap(token: token)
+        try store.bindToUser(boot.user.id)
+        currentUser = boot.user
+        playbook = boot.playbook
+        try store.saveAccounts(boot.accounts)
+        try store.saveCategories(boot.categories)
+
+        // 3. Page delta sync from last local cursor
+        var cursor = try store.lastSyncSeq()
+        var hasMore = true
+        while hasMore {
+            let delta = try await client.syncDelta(token: token, sinceSeq: cursor)
+            try store.saveCategories(delta.categories)
+            try store.upsertMessagesFromWire(delta.messages, newSyncSeq: delta.syncSeq)
+            cursor = delta.syncSeq
+            hasMore = delta.hasMore && !delta.messages.isEmpty
+        }
+
+        // 4. Batch-hydrate ONLY non-junk messages missing local bodies
+        let missingIds = try store.unhydratedNonJunkMessageIds(limit: 30)
+        if !missingIds.isEmpty {
+            let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
+            try store.saveHydratedBodies(hydrated)
+        }
+
+        reloadFromLocalStore()
+    }
+
+    public func ensureMessageHydrated(_ messageId: String) async {
+        guard let msg = try? store.getMessage(id: messageId), !msg.isHydrated,
+              let token = currentToken,
+              let client = try? makeClient() else { return }
+
+        if let hydrated = try? await client.hydrateMessages(token: token, messageIds: [messageId]) {
+            try? store.saveHydratedBodies(hydrated)
+            reloadFromLocalStore()
+        }
+    }
+
+    public func loadRemoteImages(for messageId: String) async {
+        guard let msg = try? store.getMessage(id: messageId),
+              let html = msg.htmlSanitized,
+              let token = currentToken,
+              let client = try? makeClient() else { return }
+
+        let proxyTokens = HardenedHTMLBuilder.extractProxyTokens(from: html)
+        var resolved: [String: String] = loadedRemoteImages[messageId] ?? [:]
+
+        for pTok in proxyTokens where resolved[pTok] == nil {
+            if let dataURI = try? await client.fetchProxiedImageAsDataURI(token: token, proxyToken: pTok) {
+                resolved[pTok] = dataURI
+            }
+        }
+        loadedRemoteImages[messageId] = resolved
+    }
+
+    // MARK: - User Actions (Offline-Resilient)
+
+    public func setRead(_ messageId: String, read: Bool) async {
+        let mode = read ? "add" : "remove"
+        await mutateFlags(messageId: messageId, mode: mode, flags: ["\\Seen"])
+    }
+
+    public func toggleFlagged(_ messageId: String) async {
+        guard let msg = try? store.getMessage(id: messageId) else { return }
+        let mode = msg.isFlagged ? "remove" : "add"
+        await mutateFlags(messageId: messageId, mode: mode, flags: ["\\Flagged"])
+    }
+
+    private func mutateFlags(messageId: String, mode: String, flags: [String]) async {
+        if let token = currentToken, let client = try? makeClient() {
+            try? store.applyLocalFlagUpdate(messageId: messageId, mode: mode, flags: flags, queueOffline: false)
+            reloadFromLocalStore()
+            do {
+                let updated = try await client.updateFlags(token: token, messageId: messageId, mode: mode, flags: flags)
+                try? store.upsertMessagesFromWire([updated], newSyncSeq: updated.syncSeq)
+                reloadFromLocalStore()
+                return
+            } catch {
+                // Network failure: enqueue for offline replay
+                try? store.applyLocalFlagUpdate(messageId: messageId, mode: mode, flags: flags, queueOffline: true)
+            }
+        } else {
+            try? store.applyLocalFlagUpdate(messageId: messageId, mode: mode, flags: flags, queueOffline: true)
+            reloadFromLocalStore()
+        }
+    }
+
+    public func markVerdict(messageId: String, verdict: String, categorySlug: String) async {
+        if let token = currentToken, let client = try? makeClient() {
+            try? store.applyLocalFeedback(messageId: messageId, verdict: verdict, categorySlug: categorySlug, queueOffline: false)
+            reloadFromLocalStore()
+            do {
+                let updated = try await client.submitFeedback(
+                    token: token,
+                    messageId: messageId,
+                    verdict: verdict,
+                    categorySlug: categorySlug
+                )
+                try? store.upsertMessagesFromWire([updated], newSyncSeq: updated.syncSeq)
+                reloadFromLocalStore()
+                return
+            } catch {
+                try? store.applyLocalFeedback(messageId: messageId, verdict: verdict, categorySlug: categorySlug, queueOffline: true)
+            }
+        } else {
+            try? store.applyLocalFeedback(messageId: messageId, verdict: verdict, categorySlug: categorySlug, queueOffline: true)
+            reloadFromLocalStore()
+        }
+    }
+
+    public func triggerOneClickUnsubscribe(messageId: String) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        try await client.oneClickUnsubscribe(token: token, messageId: messageId)
+    }
+
+    public func downloadAttachment(messageId: String, partId: String) async throws -> Data {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        return try await client.downloadAttachment(token: token, messageId: messageId, partId: partId)
+    }
+
+    // MARK: - Accounts, Custom Categories, Privacy & Playbook
+
+    public func addMailAccount(_ payload: CennadAPIClient.CreateAccountPayload) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        _ = try await client.createAccount(token: token, payload: payload)
+        try await performFullSync()
+    }
+
+    public func createCustomCategory(_ payload: CennadAPIClient.CreateCategoryPayload) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        _ = try await client.createCategory(token: token, payload: payload)
+        try await performFullSync()
+    }
+
+    public func sendOutboundEmail(_ payload: CennadAPIClient.SendEmailPayload) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        _ = try await client.sendMessage(token: token, payload: payload)
+    }
+
+    public func refreshPrivacyDashboard() async {
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        if let stats = try? await client.fetchPrivacyStats(token: token) {
+            self.privacyStats = stats
+        }
+        if let rules = try? await client.listBlockingRules(token: token) {
+            self.blockingRules = rules
+        }
+    }
+
+    public func addBlockingRule(ruleType: String, pattern: String, action: String = "quarantine") async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        let rule = try await client.createBlockingRule(token: token, ruleType: ruleType, pattern: pattern, action: action)
+        blockingRules.insert(rule, at: 0)
+    }
+
+    public func removeBlockingRule(id: String) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        try await client.deleteBlockingRule(token: token, ruleId: id)
+        blockingRules.removeAll { $0.id == id }
+    }
+
+    public func savePlaybook(markdown: String) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        self.playbook = try await client.updatePlaybook(token: token, markdown: markdown)
+    }
+
+    public func redistillPlaybook() async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        self.playbook = try await client.distillPlaybook(token: token)
+    }
+
+    // MARK: - Live WebSocket & Local Queries
+
+    public func startLiveSocket() {
+        wsTask?.cancel()
+        guard let token = currentToken,
+              let userId = currentUser?.id,
+              let client = try? makeClient() else { return }
+
+        let storeRef = self.store
+        wsTask = client.connectLiveChannel(token: token, userId: userId) { [weak self] frame in
+            try? storeRef.upsertMessagesFromWire([frame.message], newSyncSeq: frame.message.syncSeq)
+            if let hyd = frame.hydrated {
+                try? storeRef.saveHydratedBodies([hyd])
+            }
+            Task { @MainActor [weak self] in
+                self?.reloadFromLocalStore()
+            }
+        }
+    }
+
+    public func reloadFromLocalStore() {
+        accounts = (try? store.listAccounts()) ?? []
+        categories = (try? store.listCategories()) ?? []
+
+        let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSearch.isEmpty {
+            messages = (try? store.searchMessages(query: trimmedSearch, categorySlug: selectedCategorySlug)) ?? []
+        } else {
+            messages = (try? store.listMessages(categorySlug: selectedCategorySlug, priorityOnly: showPriorityOnly)) ?? []
+        }
+    }
+
+    private func replayOfflineOutbox(client: CennadAPIClient, token: String) async {
+        guard let pending = try? store.listPendingMutations() else { return }
+        for item in pending {
+            guard let id = item.id, let data = item.payloadJSON.data(using: .utf8) else { continue }
+            do {
+                switch item.kind {
+                case "flags":
+                    if let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let mode = dict["mode"] as? String,
+                       let flags = dict["flags"] as? [String] {
+                        let updated = try await client.updateFlags(token: token, messageId: item.messageId, mode: mode, flags: flags)
+                        try store.upsertMessagesFromWire([updated], newSyncSeq: updated.syncSeq)
+                    }
+                case "feedback":
+                    if let dict = try JSONSerialization.jsonObject(with: data) as? [String: String],
+                       let verdict = dict["verdict"],
+                       let slug = dict["category_slug"] {
+                        let updated = try await client.submitFeedback(token: token, messageId: item.messageId, verdict: verdict, categorySlug: slug)
+                        try store.upsertMessagesFromWire([updated], newSyncSeq: updated.syncSeq)
+                    }
+                default:
+                    break
+                }
+                try store.removePendingMutation(id: id)
+            } catch {
+                // Keep remaining queue intact if still offline
+                break
+            }
+        }
+    }
+}

@@ -1,0 +1,476 @@
+defmodule CennadWeb.ApiController do
+  @moduledoc """
+  Unified JSON sync, hydration, triage feedback, privacy telemetry, image proxy,
+  and outbound mail controller. Every authenticated action operates strictly under
+  `conn.assigns.user_id`.
+  """
+  use CennadWeb, :controller
+
+  alias Cennad.{Accounts, Ingest, Mail, Privacy, Repo, Runtime, SMTP, Triage}
+  alias Cennad.Mail.Message
+  alias Cennad.Privacy.ImageProxy
+
+  # --- Health & Auth ---
+
+  def health(conn, _params) do
+    json(conn, %{status: "ok", app: "cennad"})
+  end
+
+  def register(conn, %{"email" => email, "password" => password} = params) do
+    case Accounts.register_user(%{email: email, password: password}) do
+      {:ok, user} ->
+        {:ok, token, _} =
+          Accounts.issue_api_token(user,
+            device_name: params["device_name"],
+            apns_token: params["apns_token"]
+          )
+
+        conn
+        |> put_status(:created)
+        |> json(%{
+          user: %{id: user.id, email: user.email, sync_seq: user.next_sync_seq},
+          token: token
+        })
+
+      {:error, changeset} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{errors: format_changeset_errors(changeset)})
+    end
+  end
+
+  def login(conn, %{"email" => email, "password" => password} = params) do
+    case Accounts.authenticate_user(email, password) do
+      {:ok, user} ->
+        {:ok, token, _} =
+          Accounts.issue_api_token(user,
+            device_name: params["device_name"],
+            apns_token: params["apns_token"]
+          )
+
+        if Application.get_env(:cennad, :start_runtime_on_boot, true) do
+          Runtime.ensure_all_user_accounts_started(user.id)
+        end
+
+        json(conn, %{
+          user: %{id: user.id, email: user.email, sync_seq: user.next_sync_seq},
+          token: token
+        })
+
+      {:error, :invalid_credentials} ->
+        conn
+        |> put_status(:unauthorized)
+        |> json(%{error: "invalid_credentials"})
+    end
+  end
+
+  # --- Bootstrap & Delta Sync ---
+
+  def bootstrap(conn, _params) do
+    user = conn.assigns.current_user
+    user_id = user.id
+
+    categories = Mail.list_categories(user_id) |> Enum.map(&serialize_category/1)
+    accounts = Mail.list_mail_accounts(user_id) |> Enum.map(&serialize_account/1)
+    playbook = Mail.latest_playbook(user_id)
+
+    json(conn, %{
+      user: %{id: user.id, email: user.email, sync_seq: user.next_sync_seq},
+      categories: categories,
+      accounts: accounts,
+      playbook: serialize_playbook(playbook)
+    })
+  end
+
+  def sync(conn, params) do
+    user = conn.assigns.current_user
+    user_id = user.id
+    since_seq = parse_non_neg_int(params["since_seq"], 0)
+    limit = parse_non_neg_int(params["limit"], 250) |> min(500)
+
+    categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+    changes = Mail.list_changes_since(user_id, since_seq, limit: limit)
+    fresh_user = Accounts.get_user(user_id)
+
+    json(conn, %{
+      sync_seq: fresh_user.next_sync_seq,
+      has_more: length(changes) == limit,
+      messages: Enum.map(changes, &Ingest.serialize_message_metadata(&1, categories_map)),
+      categories: Mail.list_categories(user_id) |> Enum.map(&serialize_category/1)
+    })
+  end
+
+  # --- Accounts & Categories ---
+
+  def list_accounts(conn, _params) do
+    accounts = Mail.list_mail_accounts(conn.assigns.user_id) |> Enum.map(&serialize_account/1)
+    json(conn, %{accounts: accounts})
+  end
+
+  def create_account(conn, params) do
+    user_id = conn.assigns.user_id
+
+    attrs = %{
+      label: params["label"],
+      email_address: params["email_address"],
+      imap_host: params["imap_host"],
+      imap_port: params["imap_port"] || 993,
+      smtp_host: params["smtp_host"],
+      smtp_port: params["smtp_port"] || 465,
+      junk_mailbox: params["junk_mailbox"] || "Junk",
+      sent_mailbox: params["sent_mailbox"] || "Sent",
+      ai_config: params["ai_config"] || %{},
+      encrypted_credentials: %{
+        "username" => params["username"] || params["email_address"],
+        "password" => params["password"]
+      }
+    }
+
+    case Mail.create_mail_account(user_id, attrs) do
+      {:ok, account} ->
+        if Application.get_env(:cennad, :start_runtime_on_boot, true) do
+          _ =
+            Runtime.ensure_account_started(user_id, account,
+              on_new_uids: &Ingest.process_new_uids/1
+            )
+        end
+
+        conn
+        |> put_status(:created)
+        |> json(%{account: serialize_account(account)})
+
+      {:error, cs} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{errors: format_changeset_errors(cs)})
+    end
+  end
+
+  def list_categories(conn, _params) do
+    categories = Mail.list_categories(conn.assigns.user_id) |> Enum.map(&serialize_category/1)
+    json(conn, %{categories: categories})
+  end
+
+  def create_category(conn, params) do
+    user_id = conn.assigns.user_id
+
+    attrs = %{
+      name: params["name"],
+      slug: params["slug"],
+      icon: params["icon"] || "folder",
+      color: params["color"] || "indigo",
+      ai_description: params["ai_description"],
+      notify_policy: params["notify_policy"] || "silent_badge",
+      move_to_junk: params["move_to_junk"] == true,
+      sort_order: params["sort_order"] || 100
+    }
+
+    case Mail.create_category(user_id, attrs) do
+      {:ok, cat} ->
+        conn |> put_status(:created) |> json(%{category: serialize_category(cat)})
+
+      {:error, cs} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{errors: format_changeset_errors(cs)})
+    end
+  end
+
+  # --- Hydration, Attachment Streaming, Flags, Feedback, Unsubscribe & Send ---
+
+  def hydrate_messages(conn, %{"message_ids" => ids}) when is_list(ids) do
+    {:ok, hydrated} = Ingest.hydrate_for_client(conn.assigns.user_id, Enum.take(ids, 50))
+    json(conn, %{hydrated: hydrated})
+  end
+
+  def download_attachment(conn, %{"id" => msg_id, "part_id" => part_id}) do
+    user_id = conn.assigns.user_id
+
+    with {:ok, _} <- Ecto.UUID.cast(msg_id),
+         %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
+         {:ok, raw_part} when is_binary(raw_part) <-
+           Runtime.fetch_part(user_id, msg.account_id, msg.mailbox, msg.uid, part_id) do
+      conn
+      |> put_resp_content_type("application/octet-stream")
+      |> send_resp(200, raw_part)
+    else
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def update_flags(conn, %{"id" => msg_id, "mode" => mode_str, "flags" => flags})
+      when is_list(flags) do
+    user_id = conn.assigns.user_id
+    mode = parse_flag_mode(mode_str)
+
+    with {:ok, _} <- Ecto.UUID.cast(msg_id),
+         %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
+         {:ok, :ok} <-
+           Runtime.store_flags(user_id, msg.account_id, msg.mailbox, [msg.uid], mode, flags) do
+      new_flags =
+        case mode do
+          :add -> Enum.uniq(msg.flags ++ flags)
+          :remove -> msg.flags -- flags
+          :set -> flags
+        end
+
+      {:ok, updated} =
+        Mail.upsert_message_metadata(user_id, %{
+          account_id: msg.account_id,
+          mailbox: msg.mailbox,
+          uid: msg.uid,
+          uid_validity: msg.uid_validity,
+          category_id: msg.category_id,
+          flags: new_flags,
+          encrypted_envelope: msg.encrypted_envelope,
+          priority: msg.priority,
+          spam_score: msg.spam_score,
+          triage_status: msg.triage_status,
+          ai_model: msg.ai_model,
+          ai_reasoning_encrypted: msg.ai_reasoning_encrypted,
+          provenance: msg.provenance,
+          tracker_count: msg.tracker_count
+        })
+
+      categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+      json(conn, %{message: Ingest.serialize_message_metadata(updated, categories_map)})
+    else
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def submit_feedback(conn, %{"id" => msg_id, "verdict" => verdict} = params)
+      when verdict in ["junk", "keep"] do
+    user_id = conn.assigns.user_id
+
+    target_slug =
+      params["category_slug"] || if(verdict == "junk", do: "quarantine", else: "personal")
+
+    with {:ok, _} <- Ecto.UUID.cast(msg_id),
+         %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
+         %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, msg.account_id),
+         {:ok, updated} <-
+           Triage.record_feedback(user_id, msg, verdict, target_slug,
+             ai_config: account.ai_config || %{}
+           ) do
+      # Sync upstream mailbox move on Junk or Rescue
+      cond do
+        verdict == "junk" and msg.mailbox == "INBOX" ->
+          _ = Runtime.move_messages(user_id, account.id, "INBOX", [msg.uid], account.junk_mailbox)
+
+        verdict == "keep" and msg.mailbox == account.junk_mailbox ->
+          _ = Runtime.move_messages(user_id, account.id, account.junk_mailbox, [msg.uid], "INBOX")
+
+        true ->
+          :ok
+      end
+
+      categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+      json(conn, %{message: Ingest.serialize_message_metadata(updated, categories_map)})
+    else
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def one_click_unsubscribe(conn, %{"id" => msg_id}) do
+    user_id = conn.assigns.user_id
+
+    with {:ok, _} <- Ecto.UUID.cast(msg_id),
+         %Message{unsubscribe_info: %{"url" => url, "one_click" => true}} <-
+           Repo.get(Message, msg_id, user_id: user_id),
+         :ok <- ImageProxy.validate_public_url(url),
+         {:ok, %Req.Response{status: status}} when status in 200..299 <-
+           Req.post(url,
+             body: "List-Unsubscribe=One-Click",
+             headers: [{"content-type", "application/x-www-form-urlencoded"}],
+             redirect: false
+           ) do
+      json(conn, %{status: "unsubscribed"})
+    else
+      %Message{} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{error: "one_click_not_supported"})
+
+      {:error, :private_ip_blocked} ->
+        conn |> put_status(:forbidden) |> json(%{error: "unsafe_unsubscribe_url"})
+
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def send_message(conn, %{"account_id" => account_id} = params) do
+    case SMTP.send_email(conn.assigns.user_id, account_id, params) do
+      {:ok, result} ->
+        conn |> put_status(:accepted) |> json(result)
+
+      {:error, :account_not_found} ->
+        conn |> put_status(:not_found) |> json(%{error: "account_not_found"})
+
+      {:error, reason} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{error: inspect(reason)})
+    end
+  end
+
+  # --- Privacy Telemetry, Blocking Rules & Blind Image Proxy ---
+
+  def privacy_stats(conn, _params) do
+    json(conn, Privacy.tracker_stats(conn.assigns.user_id))
+  end
+
+  def list_rules(conn, _params) do
+    rules =
+      Privacy.list_blocking_rules(conn.assigns.user_id)
+      |> Enum.map(&serialize_rule/1)
+
+    json(conn, %{rules: rules})
+  end
+
+  def create_rule(conn, params) do
+    attrs = %{
+      rule_type: params["rule_type"],
+      pattern: params["pattern"],
+      action: params["action"] || "quarantine"
+    }
+
+    case Mail.create_blocking_rule(conn.assigns.user_id, attrs) do
+      {:ok, rule} ->
+        conn |> put_status(:created) |> json(%{rule: serialize_rule(rule)})
+
+      {:error, cs} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{errors: format_changeset_errors(cs)})
+    end
+  end
+
+  def delete_rule(conn, %{"id" => rule_id}) do
+    with {:ok, _} <- Ecto.UUID.cast(rule_id),
+         :ok <- Privacy.delete_blocking_rule(conn.assigns.user_id, rule_id) do
+      send_resp(conn, 204, "")
+    else
+      _ -> conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def proxy_image(conn, %{"token" => token}) do
+    case ImageProxy.fetch_image(conn.assigns.user_id, token) do
+      {:ok, %{content_type: ct, body: bytes}} ->
+        conn
+        |> put_resp_header("cache-control", "private, max-age=3600")
+        |> put_resp_header("content-security-policy", "default-src 'none'")
+        |> put_resp_content_type(ct)
+        |> send_resp(200, bytes)
+
+      {:error, :invalid_token} ->
+        conn |> put_status(:forbidden) |> json(%{error: "invalid_token"})
+
+      {:error, :private_ip_blocked} ->
+        conn |> put_status(:forbidden) |> json(%{error: "private_ip_blocked"})
+
+      {:error, reason} ->
+        conn |> put_status(:bad_gateway) |> json(%{error: to_string(reason)})
+    end
+  end
+
+  # --- Playbook Management ---
+
+  def get_playbook(conn, _params) do
+    pb = Mail.latest_playbook(conn.assigns.user_id)
+    json(conn, %{playbook: serialize_playbook(pb)})
+  end
+
+  def update_playbook(conn, %{"markdown" => markdown}) when is_binary(markdown) do
+    case Triage.save_manual_playbook(conn.assigns.user_id, markdown) do
+      {:ok, pb} ->
+        json(conn, %{playbook: serialize_playbook(pb)})
+
+      {:error, cs} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{errors: format_changeset_errors(cs)})
+    end
+  end
+
+  def distill_playbook(conn, _params) do
+    case Triage.distill_user_playbook(conn.assigns.user_id) do
+      {:ok, pb} -> json(conn, %{playbook: serialize_playbook(pb)})
+      {:error, reason} -> conn |> put_status(:bad_gateway) |> json(%{error: inspect(reason)})
+    end
+  end
+
+  # Serializers & helpers
+
+  defp serialize_account(acc) do
+    %{
+      id: acc.id,
+      label: acc.label,
+      email_address: acc.email_address,
+      imap_host: acc.imap_host,
+      imap_port: acc.imap_port,
+      smtp_host: acc.smtp_host,
+      smtp_port: acc.smtp_port,
+      status: acc.status,
+      junk_mailbox: acc.junk_mailbox,
+      sent_mailbox: acc.sent_mailbox,
+      ai_config: acc.ai_config
+    }
+  end
+
+  defp serialize_category(cat) do
+    %{
+      id: cat.id,
+      slug: cat.slug,
+      name: cat.name,
+      icon: cat.icon,
+      color: cat.color,
+      ai_description: cat.ai_description,
+      notify_policy: cat.notify_policy,
+      move_to_junk: cat.move_to_junk,
+      is_system: cat.is_system,
+      sort_order: cat.sort_order
+    }
+  end
+
+  defp serialize_rule(rule) do
+    %{
+      id: rule.id,
+      rule_type: rule.rule_type,
+      pattern: rule.pattern,
+      action: rule.action,
+      inserted_at: rule.inserted_at
+    }
+  end
+
+  defp serialize_playbook(nil), do: nil
+
+  defp serialize_playbook(pb) do
+    %{
+      id: pb.id,
+      version: pb.version,
+      markdown: pb.encrypted_markdown,
+      overrides_since_distill: pb.overrides_since_distill,
+      distilled_by_model: pb.distilled_by_model,
+      updated_at: pb.updated_at
+    }
+  end
+
+  defp parse_non_neg_int(val, _default) when is_integer(val) and val >= 0, do: val
+
+  defp parse_non_neg_int(val, default) when is_binary(val) do
+    case Integer.parse(val) do
+      {n, ""} when n >= 0 -> n
+      _ -> default
+    end
+  end
+
+  defp parse_non_neg_int(_, default), do: default
+
+  defp parse_flag_mode("remove"), do: :remove
+  defp parse_flag_mode("set"), do: :set
+  defp parse_flag_mode(_), do: :add
+
+  defp format_changeset_errors(changeset) do
+    Ecto.Changeset.traverse_errors(changeset, fn {msg, opts} ->
+      Regex.replace(~r"%{(\w+)}", msg, fn _, key ->
+        opts |> Keyword.get(String.to_existing_atom(key), key) |> to_string()
+      end)
+    end)
+  end
+end

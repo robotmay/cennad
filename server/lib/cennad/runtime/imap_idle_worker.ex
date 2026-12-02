@@ -35,7 +35,9 @@ defmodule Cennad.Runtime.ImapIdleWorker do
       username: config.username,
       password: config.password,
       mailbox: Map.get(config, :mailbox, "INBOX"),
-      transport: Map.get(config, :transport, Transport.SSL),
+      transport:
+        Map.get(config, :transport) ||
+          Application.get_env(:cennad, :imap_transport, Transport.SSL),
       connect_opts: Map.get(config, :connect_opts, []),
       idle_refresh_ms: Map.get(config, :idle_refresh_ms, @default_idle_refresh_ms),
       on_new_uids: Map.get(config, :on_new_uids),

@@ -1,0 +1,396 @@
+defmodule Cennad.Triage do
+  @moduledoc """
+  3-Layer Email Triage & Self-Learning Engine:
+
+  1. **Deterministic Fast-Path (`0 ms`, `€0`):** User blocking rules (sender/domain/tracker)
+     and `Sent`-derived Trusted Contact Graph (gated on non-suspicious provenance).
+  2. **Instant Few-Shot Memory (`BGE M3` + AES-GCM encrypted vectors):** Retrieves the user's
+     closest past `junk` and `keep` overrides via exact cosine similarity.
+  3. **LLM Classification (`GLM 5.3 Flash` / `Kolibri 1`):** Uses the user's structured +
+     custom categories and periodically distilled **Triage Playbook** (`GLM 5.3`).
+  """
+  import Ecto.Query
+
+  alias Cennad.AI.Provider
+  alias Cennad.{Mail, Privacy, Repo}
+  alias Cennad.Triage.{TriageExample, TriagePlaybook}
+
+  @distill_threshold 25
+
+  @doc """
+  Evaluates a parsed in-memory email (`mime`, `provenance`, `privacy_scan`) for `user_id`
+  and returns `{:ok, verdict_map}` or `{:error, reason}`.
+  """
+  @spec evaluate_message(Ecto.UUID.t(), map(), map(), map(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def evaluate_message(user_id, mime, provenance, privacy_scan, ai_overrides \\ %{}) do
+    categories = Mail.list_categories(user_id)
+    env = mime.envelope
+    from_addr = env.from_address || ""
+    from_domain = env.from_domain || ""
+
+    # Layer 1A: Deterministic user blocking rules
+    case Privacy.evaluate_rules(user_id, from_addr, from_domain, privacy_scan.detections) do
+      {:matched, action, rule} when action in ["quarantine", "delete"] ->
+        quarantine_cat = find_category(categories, "quarantine")
+
+        {:ok,
+         %{
+           category_id: quarantine_cat && quarantine_cat.id,
+           category_slug: "quarantine",
+           move_to_junk: true,
+           notify_policy: "none",
+           priority: "low",
+           spam_score: 1.0,
+           ai_model: "rule:#{rule.rule_type}",
+           reasoning: "Matched blocking rule #{rule.rule_type}=#{rule.pattern}"
+         }}
+
+      _ ->
+        # Layer 1B: Trusted Contact Graph (only when sender did not fail auth / spoof)
+        if from_addr != "" and provenance.trust_level != "suspicious" and
+             Mail.trusted_contact?(user_id, from_addr) do
+          personal_cat = find_category(categories, "personal")
+
+          {:ok,
+           %{
+             category_id: personal_cat && personal_cat.id,
+             category_slug: "personal",
+             move_to_junk: false,
+             notify_policy: (personal_cat && personal_cat.notify_policy) || "push",
+             priority: "normal",
+             spam_score: 0.0,
+             ai_model: "trusted_graph",
+             reasoning: "Known correspondent in your Trusted Contact Graph"
+           }}
+        else
+          # Layers 2 & 3: Few-shot vector lookup + LLM classification
+          classify_with_ai(user_id, categories, mime, provenance, privacy_scan, ai_overrides)
+        end
+    end
+  end
+
+  @doc """
+  Records an explicit user Junk / Keep / Re-categorize decision, embeds a structural summary
+  for immediate few-shot learning on the very next email, and triggers Playbook re-distillation
+  every #{@distill_threshold} overrides (or when `:force_distill` is true).
+  """
+  @spec record_feedback(Ecto.UUID.t(), Cennad.Mail.Message.t(), String.t(), String.t(), keyword()) ::
+          {:ok, Cennad.Mail.Message.t()} | {:error, term()}
+  def record_feedback(user_id, message, verdict, target_category_slug, opts \\ [])
+      when verdict in ["junk", "keep"] do
+    ai_overrides = Keyword.get(opts, :ai_config, %{})
+    force_distill? = Keyword.get(opts, :force_distill, false)
+    {provider, config} = Provider.resolve(ai_overrides)
+
+    categories = Mail.list_categories(user_id)
+    target_cat = find_category(categories, target_category_slug) || hd(categories)
+
+    summary = build_feedback_summary(message)
+
+    case provider.embed_text(summary, config) do
+      {:ok, vector} ->
+        _ =
+          Mail.record_triage_example(user_id, %{
+            verdict: verdict,
+            category_slug: target_cat.slug,
+            encrypted_summary: summary,
+            encrypted_embedding: vector
+          })
+
+      {:error, _} ->
+        :ok
+    end
+
+    if verdict == "keep" do
+      from_addr = message.encrypted_envelope["from_address"]
+
+      if is_binary(from_addr) and from_addr != "",
+        do: Mail.trust_contact(user_id, from_addr, "manual")
+    end
+
+    {:ok, updated_msg} =
+      Mail.upsert_message_metadata(user_id, %{
+        account_id: message.account_id,
+        mailbox: message.mailbox,
+        uid: message.uid,
+        uid_validity: message.uid_validity,
+        category_id: target_cat.id,
+        flags: message.flags,
+        encrypted_envelope: message.encrypted_envelope,
+        priority: if(verdict == "junk", do: "low", else: message.priority),
+        spam_score: if(verdict == "junk", do: 1.0, else: 0.0),
+        triage_status: "manual",
+        provenance: message.provenance,
+        tracker_count: message.tracker_count
+      })
+
+    maybe_bump_or_distill_playbook(user_id, provider, config, force_distill?)
+
+    {:ok, updated_msg}
+  end
+
+  @doc """
+  Distills (or updates) a new version of the user's plain-English Triage Playbook from
+  stored `triage_examples` and `trusted_contacts`.
+  """
+  @spec distill_user_playbook(Ecto.UUID.t(), map()) ::
+          {:ok, TriagePlaybook.t()} | {:error, term()}
+  def distill_user_playbook(user_id, ai_overrides \\ %{}) do
+    {provider, config} = Provider.resolve(ai_overrides)
+    previous = Mail.latest_playbook(user_id)
+
+    examples =
+      from(te in TriageExample, order_by: [desc: te.inserted_at], limit: 60)
+      |> Repo.all(user_id: user_id)
+
+    junk_summaries =
+      examples |> Enum.filter(&(&1.verdict == "junk")) |> Enum.map(& &1.encrypted_summary)
+
+    keep_summaries =
+      examples |> Enum.filter(&(&1.verdict == "keep")) |> Enum.map(& &1.encrypted_summary)
+
+    bundle = %{
+      previous_markdown: previous && previous.encrypted_markdown,
+      junk_summaries: junk_summaries,
+      keep_summaries: keep_summaries
+    }
+
+    with {:ok, %{markdown: markdown, model_used: model}} <-
+           provider.distill_playbook(bundle, config) do
+      next_ver = if previous, do: previous.version + 1, else: 1
+
+      %TriagePlaybook{}
+      |> TriagePlaybook.changeset(%{
+        user_id: user_id,
+        version: next_ver,
+        encrypted_markdown: markdown,
+        overrides_since_distill: 0,
+        distilled_by_model: model
+      })
+      |> Repo.insert(user_id: user_id)
+    end
+  end
+
+  @doc """
+  Saves a user's manual plain-English edits to their Triage Playbook directly from the client UI.
+  """
+  @spec save_manual_playbook(Ecto.UUID.t(), String.t()) ::
+          {:ok, TriagePlaybook.t()} | {:error, Ecto.Changeset.t()}
+  def save_manual_playbook(user_id, markdown) when is_binary(markdown) do
+    previous = Mail.latest_playbook(user_id)
+    next_ver = if previous, do: previous.version + 1, else: 1
+
+    %TriagePlaybook{}
+    |> TriagePlaybook.changeset(%{
+      user_id: user_id,
+      version: next_ver,
+      encrypted_markdown: markdown,
+      overrides_since_distill: 0,
+      distilled_by_model: "user_edited"
+    })
+    |> Repo.insert(user_id: user_id)
+  end
+
+  @doc """
+  Bootstraps a user's triage intelligence from parsed envelopes sampled from `Sent`, `Junk`,
+  and `INBOX`:
+  1. Populates `trusted_contacts` from `Sent` recipients (`To` / `Cc`).
+  2. Seeds initial `junk` and `keep` vector examples and distills Playbook v1.
+  3. Identifies unreplied first-time `INBOX` senders for the 60-second onboarding calibration view.
+  """
+  @spec bootstrap_from_samples(Ecto.UUID.t(), map(), map()) :: {:ok, map()}
+  def bootstrap_from_samples(user_id, samples, ai_overrides \\ %{}) do
+    {provider, config} = Provider.resolve(ai_overrides)
+
+    sent_envelopes = Map.get(samples, :sent, [])
+    junk_envelopes = Map.get(samples, :junk, [])
+    inbox_envelopes = Map.get(samples, :inbox, [])
+
+    trusted_count =
+      sent_envelopes
+      |> Enum.flat_map(fn env -> (env[:to] || []) ++ (env[:cc] || []) end)
+      |> Enum.map(& &1.address)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+      |> Enum.reduce(0, fn addr, acc ->
+        case Mail.trust_contact(user_id, addr, "sent") do
+          {:ok, _} -> acc + 1
+          _ -> acc
+        end
+      end)
+
+    for env <- Enum.take(junk_envelopes, 25) do
+      summary = envelope_sample_summary(env, "junk_folder")
+
+      case provider.embed_text(summary, config) do
+        {:ok, vec} ->
+          Mail.record_triage_example(user_id, %{
+            verdict: "junk",
+            category_slug: "quarantine",
+            encrypted_summary: summary,
+            encrypted_embedding: vec
+          })
+
+        _ ->
+          :ok
+      end
+    end
+
+    for env <- Enum.take(sent_envelopes, 15) do
+      summary = envelope_sample_summary(env, "sent_thread")
+
+      case provider.embed_text(summary, config) do
+        {:ok, vec} ->
+          Mail.record_triage_example(user_id, %{
+            verdict: "keep",
+            category_slug: "personal",
+            encrypted_summary: summary,
+            encrypted_embedding: vec
+          })
+
+        _ ->
+          :ok
+      end
+    end
+
+    playbook_result =
+      if junk_envelopes != [] or sent_envelopes != [] do
+        distill_user_playbook(user_id, ai_overrides)
+      else
+        {:ok, nil}
+      end
+
+    calibration_candidates =
+      inbox_envelopes
+      |> Enum.filter(fn env ->
+        addr = env[:from_address] || ""
+        addr != "" and is_nil(env[:in_reply_to]) and not Mail.trusted_contact?(user_id, addr)
+      end)
+      |> Enum.uniq_by(& &1[:from_address])
+      |> Enum.take(20)
+
+    {:ok,
+     %{
+       trusted_contacts_seeded: trusted_count,
+       playbook_created?: match?({:ok, %TriagePlaybook{}}, playbook_result),
+       calibration_candidates: calibration_candidates
+     }}
+  end
+
+  # Internal AI pipeline
+
+  defp classify_with_ai(user_id, categories, mime, provenance, privacy_scan, ai_overrides) do
+    {provider, config} = Provider.resolve(ai_overrides)
+    env = mime.envelope
+    body_excerpt = mime.text_plain || env.preview || ""
+
+    tracker_vendors =
+      privacy_scan.detections
+      |> Enum.map(& &1.vendor)
+      |> Enum.uniq()
+
+    signals = %{
+      from_domain: env.from_domain,
+      return_path_aligned: provenance.return_path_aligned,
+      reply_to_mismatch: provenance.reply_to_mismatch,
+      trust_level: provenance.trust_level,
+      spf: provenance.auth.spf,
+      dkim: provenance.auth.dkim,
+      dkim_aligned: provenance.auth.dkim_aligned,
+      dmarc: provenance.auth.dmarc,
+      sending_esp: provenance.sending_esp,
+      cold_outreach_signals: provenance.cold_outreach_signals,
+      tracker_vendors: tracker_vendors,
+      blocked_beacons: privacy_scan.blocked_beacon_count,
+      disguised_links_count: length(privacy_scan.disguised_links)
+    }
+
+    embed_query_text =
+      "domain=#{env.from_domain} esp=#{provenance.sending_esp || "none"} trackers=#{Enum.join(tracker_vendors, ",")} subject=#{env.subject} #{String.slice(body_excerpt, 0, 600)}"
+
+    similar_examples =
+      case provider.embed_text(embed_query_text, config) do
+        {:ok, vec} -> Mail.similar_triage_examples(user_id, vec, limit: 5)
+        {:error, _} -> []
+      end
+
+    playbook = Mail.latest_playbook(user_id)
+
+    bundle = %{
+      categories: categories,
+      playbook_markdown: playbook && playbook.encrypted_markdown,
+      signals: signals,
+      similar_examples: similar_examples,
+      from_display: format_from_display(env),
+      subject: env.subject,
+      body_excerpt: body_excerpt
+    }
+
+    with {:ok, ai_res} <- provider.classify_email(bundle, config) do
+      matched_cat =
+        find_category(categories, ai_res.category_slug) ||
+          if(ai_res.spam_score >= 0.75,
+            do: find_category(categories, "quarantine"),
+            else: find_category(categories, "personal")
+          ) || hd(categories)
+
+      {:ok,
+       %{
+         category_id: matched_cat.id,
+         category_slug: matched_cat.slug,
+         move_to_junk: matched_cat.move_to_junk,
+         notify_policy: matched_cat.notify_policy,
+         priority: ai_res.priority,
+         spam_score: ai_res.spam_score,
+         ai_model: ai_res.model_used,
+         reasoning: ai_res.reasoning
+       }}
+    end
+  end
+
+  defp maybe_bump_or_distill_playbook(user_id, _provider, _config, true) do
+    _ = distill_user_playbook(user_id)
+    :ok
+  end
+
+  defp maybe_bump_or_distill_playbook(user_id, _provider, _config, false) do
+    case Mail.latest_playbook(user_id) do
+      %TriagePlaybook{} = pb ->
+        new_count = pb.overrides_since_distill + 1
+
+        if new_count >= @distill_threshold do
+          _ = distill_user_playbook(user_id)
+        else
+          pb
+          |> TriagePlaybook.changeset(%{overrides_since_distill: new_count})
+          |> Repo.update(user_id: user_id)
+        end
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp find_category(categories, slug) do
+    Enum.find(categories, &(&1.slug == slug))
+  end
+
+  defp format_from_display(%{from_name: name, from_address: addr})
+       when is_binary(name) and name != "" do
+    "#{name} <#{addr}>"
+  end
+
+  defp format_from_display(%{from_address: addr}), do: addr || ""
+
+  defp build_feedback_summary(message) do
+    env = message.encrypted_envelope || %{}
+    prov = message.provenance || %{}
+
+    "domain=#{prov["from_domain"] || env["from_domain"]} esp=#{prov["sending_esp"] || "none"} signals=#{Enum.join(prov["cold_outreach_signals"] || [], ",")} subject=#{env["subject"]} preview=#{String.slice(env["preview"] || "", 0, 240)}"
+  end
+
+  defp envelope_sample_summary(env, tag) do
+    "source=#{tag} domain=#{env[:from_domain]} subject=#{env[:subject]} preview=#{String.slice(env[:preview] || "", 0, 200)}"
+  end
+end

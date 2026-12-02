@@ -1,7 +1,8 @@
 defmodule Cennad.VaultAndTenantIsolationTest do
   use Cennad.DataCase, async: true
+  import ExUnit.CaptureLog
 
-  alias Cennad.{Accounts, Mail, Repo, TenantIsolationError, Vault}
+  alias Cennad.{Accounts, Mail, Repo, Runtime, TenantIsolationError, Vault}
   alias Cennad.Mail.{Category, MailAccount, Message}
 
   describe "Cennad.Vault AES-256-GCM encryption & Vector math" do
@@ -32,6 +33,39 @@ defmodule Cennad.VaultAndTenantIsolationTest do
 
       assert_in_delta Vault.Vector.cosine_similarity(vec_a, vec_b), 1.0, 1.0e-6
       assert_in_delta Vault.Vector.cosine_similarity(vec_a, vec_orth), 0.0, 1.0e-6
+    end
+
+    test "scrubs sensitive user task state from OTP crash logs via Process.flag(:sensitive, true)" do
+      user_id = Ecto.UUID.generate()
+      secret_marker = "CRASH-HEAP-SECRET-EMAIL-CONTENT-551199"
+      test_pid = self()
+
+      log_output =
+        capture_log([level: :error], fn ->
+          {:ok, pid1} =
+            Runtime.async_in_user_tree(user_id, fn ->
+              # Deliberate MatchError carrying secret email content in the unmatched term
+              unmatched = Process.get(:missing_key, {:raw_email_body, secret_marker})
+              :expected_atom = unmatched
+            end)
+
+          mref1 = Process.monitor(pid1)
+          assert_receive {:DOWN, ^mref1, :process, ^pid1, _}, 1_000
+
+          {:ok, pid2} =
+            Runtime.async_in_user_tree(user_id, fn ->
+              _ = test_pid
+              exit({:unexpected_crash, secret_marker})
+            end)
+
+          mref2 = Process.monitor(pid2)
+          assert_receive {:DOWN, ^mref2, :process, ^pid2, _}, 1_000
+          Process.sleep(30)
+        end)
+
+      Runtime.stop_user(user_id)
+      assert log_output =~ "payload redacted"
+      refute log_output =~ secret_marker
     end
   end
 
