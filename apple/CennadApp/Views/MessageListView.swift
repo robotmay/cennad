@@ -83,9 +83,16 @@ private struct MessageRowView: View {
         return f
     }()
 
-    private static let dateFormatter: DateFormatter = {
+    private static let sameYearDateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.setLocalizedDateFormatFromTemplate("d MMM")
+        return f
+    }()
+
+    private static let fullDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .short
+        f.timeStyle = .none
         return f
     }()
 
@@ -182,10 +189,14 @@ private struct MessageRowView: View {
     }
 
     private var formattedTimestamp: String {
-        if Calendar.current.isDateInToday(message.receivedAt) {
+        let cal = Calendar.current
+        if cal.isDateInToday(message.receivedAt) {
             return Self.timeFormatter.string(from: message.receivedAt)
         }
-        return Self.dateFormatter.string(from: message.receivedAt)
+        if cal.isDate(message.receivedAt, equalTo: Date(), toGranularity: .year) {
+            return Self.sameYearDateFormatter.string(from: message.receivedAt)
+        }
+        return Self.fullDateFormatter.string(from: message.receivedAt)
     }
 }
 

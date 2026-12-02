@@ -101,6 +101,17 @@ defmodule Cennad.MimeAndProvenanceTest do
       assert reparsed.html_raw == "<p>HTML body text</p>"
       assert [%{filename: "notes.txt", bytes: "Attachment hello"}] = reparsed.attachments
     end
+
+    test "parses IMAP INTERNALDATE and RFC 2822 Date headers with timezone offsets into exact UTC DateTime" do
+      assert MIME.parse_email_datetime("15-Aug-2025 09:41:22 +0100", nil) ==
+               ~U[2025-08-15 08:41:22Z]
+
+      assert MIME.parse_email_datetime(nil, "Fri, 14 Nov 2025 18:05:11 -0500 (EST)") ==
+               ~U[2025-11-14 23:05:11Z]
+
+      assert MIME.parse_email_datetime(nil, "2 Mar 2026 07:15 GMT") ==
+               ~U[2026-03-02 07:15:00Z]
+    end
   end
 
   describe "Cennad.Provenance True-Origin header forensics" do

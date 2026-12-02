@@ -268,6 +268,12 @@ defmodule Cennad.Ingest do
         mailbox
       end
 
+    true_date =
+      MIME.parse_email_datetime(
+        Map.get(fetched, :internal_date_raw),
+        mime.envelope.date_raw
+      )
+
     msg_attrs =
       Map.merge(
         %{
@@ -278,7 +284,7 @@ defmodule Cennad.Ingest do
           message_id_header: mime.envelope.message_id,
           thread_key: mime.envelope.thread_key,
           flags: Map.get(fetched, :flags, []),
-          internal_date: DateTime.utc_now() |> DateTime.truncate(:second),
+          internal_date: true_date,
           size_bytes: Map.get(fetched, :size_bytes, byte_size(raw)),
           has_attachments: mime.has_attachments,
           encrypted_envelope: stringify_envelope(mime.envelope),

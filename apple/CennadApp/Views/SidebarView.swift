@@ -12,23 +12,20 @@ struct SidebarView: View {
     var body: some View {
         List(selection: $selection) {
             Section("Inbox") {
-                NavigationLink(value: SidebarDestination.allInbox) {
-                    Label("All Non-Junk", systemImage: "tray.full")
-                }
-                .badge(engine.totalNonJunkCount)
+                Label("All Non-Junk", systemImage: "tray.full")
+                    .badge(engine.totalNonJunkCount)
+                    .tag(SidebarDestination.allInbox)
 
-                NavigationLink(value: SidebarDestination.priority) {
-                    Label("Urgent & Priority", systemImage: "bolt.fill")
-                }
-                .badge(engine.totalUrgentCount)
+                Label("Urgent & Priority", systemImage: "bolt.fill")
+                    .badge(engine.totalUrgentCount)
+                    .tag(SidebarDestination.priority)
             }
 
             Section("Categories") {
                 ForEach(engine.categories) { category in
-                    NavigationLink(value: SidebarDestination.category(category.slug)) {
-                        Label(category.name, systemImage: category.icon)
-                    }
-                    .badge(engine.categoryCounts[category.slug] ?? 0)
+                    Label(category.name, systemImage: category.icon)
+                        .badge(engine.categoryCounts[category.slug] ?? 0)
+                        .tag(SidebarDestination.category(category.slug))
                 }
 
                 Button {
@@ -40,12 +37,11 @@ struct SidebarView: View {
             }
 
             Section("Intelligence & Security") {
-                NavigationLink(value: SidebarDestination.triageStudio) {
-                    Label("Triage Studio", systemImage: "slider.horizontal.3")
-                }
-                NavigationLink(value: SidebarDestination.privacyDashboard) {
-                    Label("Tracker Shield", systemImage: "shield.lefthalf.filled")
-                }
+                Label("Triage Studio", systemImage: "slider.horizontal.3")
+                    .tag(SidebarDestination.triageStudio)
+
+                Label("Tracker Shield", systemImage: "shield.lefthalf.filled")
+                    .tag(SidebarDestination.privacyDashboard)
             }
 
             Section("Connected Accounts") {

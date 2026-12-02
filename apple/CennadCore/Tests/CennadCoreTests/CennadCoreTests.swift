@@ -519,6 +519,21 @@ struct CennadCoreTests {
         #expect(syncedMsg.isHydrated == true)
         #expect((syncedMsg.textPlain ?? "").contains("Live end-to-end Swift-Elixir body!"))
 
+        // Verify true server INTERNALDATE (2025-10-14) was preserved rather than fetch time!
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        #expect(utcCal.component(.year, from: syncedMsg.receivedAt) == 2025)
+        #expect(utcCal.component(.month, from: syncedMsg.receivedAt) == 10)
+        #expect(utcCal.component(.day, from: syncedMsg.receivedAt) == 14)
+
+        // Verify sidebar category filtering works across every category
+        aliceEngine.selectedCategorySlug = "transactional"
+        aliceEngine.reloadFromLocalStore()
+        #expect(aliceEngine.messages.count == 1)
+        #expect(aliceEngine.messages.first?.subject == "Order #1042 Confirmed")
+        aliceEngine.selectedCategorySlug = nil
+        aliceEngine.reloadFromLocalStore()
+
         // Flow 5: Read, Flag, Search, Mark Junk & Rescue, Blocking Rules
         await aliceEngine.setRead(syncedMsg.id, read: true)
         await aliceEngine.toggleFlagged(syncedMsg.id)

@@ -526,13 +526,9 @@ public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, Fetchab
             String(data: try encoder.encode($0), encoding: .utf8) ?? "{}"
         }
 
-        let parsedDate: Date = {
-            if let iso = dto.internalDate {
-                let fmt = ISO8601DateFormatter()
-                if let d = fmt.date(from: iso) { return d }
-            }
-            return existingBody?.receivedAt ?? Date()
-        }()
+        let parsedDate: Date = Self.parseWireDate(iso: dto.internalDate, rfc2822: dto.envelope.dateRaw)
+            ?? existingBody?.receivedAt
+            ?? Date()
 
         return StoredMessage(
             id: dto.id,
@@ -569,6 +565,34 @@ public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, Fetchab
             unwrappedLinkCount: existingBody?.unwrappedLinkCount ?? 0,
             attachmentsJSON: existingBody?.attachmentsJSON
         )
+    }
+
+    public static func parseWireDate(iso: String?, rfc2822: String?) -> Date? {
+        if let iso, !iso.isEmpty {
+            let frac = ISO8601DateFormatter()
+            frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let d = frac.date(from: iso) { return d }
+
+            let plain = ISO8601DateFormatter()
+            plain.formatOptions = [.withInternetDateTime]
+            if let d = plain.date(from: iso) { return d }
+        }
+
+        if let rfc2822, !rfc2822.isEmpty {
+            let cleaned = rfc2822.replacingOccurrences(of: #"\s*\([^)]*\)"#, with: "", options: .regularExpression)
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            for fmt in [
+                "EEE, d MMM yyyy HH:mm:ss Z",
+                "EEE, dd MMM yyyy HH:mm:ss Z",
+                "d MMM yyyy HH:mm:ss Z",
+                "EEE, d MMM yyyy HH:mm Z"
+            ] {
+                df.dateFormat = fmt
+                if let d = df.date(from: cleaned) { return d }
+            }
+        }
+        return nil
     }
 }
 

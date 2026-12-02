@@ -152,6 +152,127 @@ defmodule Cennad.MIME do
     |> Enum.flat_map(&parse_single_address/1)
   end
 
+  @months %{
+    "jan" => 1,
+    "feb" => 2,
+    "mar" => 3,
+    "apr" => 4,
+    "may" => 5,
+    "jun" => 6,
+    "jul" => 7,
+    "aug" => 8,
+    "sep" => 9,
+    "oct" => 10,
+    "nov" => 11,
+    "dec" => 12
+  }
+
+  @doc """
+  Parses an IMAP `INTERNALDATE` (`"02-Dec-2026 14:22:10 +0000"`) or RFC 5322 `Date:` header
+  (`"Wed, 2 Dec 2026 14:22:10 +0100"`) into a UTC `%DateTime{}`.
+  Prefers `internal_date_raw` (authoritative server receipt timestamp) over `rfc2822_raw`.
+  """
+  @spec parse_email_datetime(String.t() | nil, String.t() | nil) :: DateTime.t()
+  def parse_email_datetime(internal_date_raw, rfc2822_raw) do
+    parse_imap_internaldate(internal_date_raw) ||
+      parse_rfc2822_date(rfc2822_raw) ||
+      DateTime.truncate(DateTime.utc_now(), :second)
+  end
+
+  @spec parse_imap_internaldate(String.t() | nil) :: DateTime.t() | nil
+  def parse_imap_internaldate(nil), do: nil
+
+  def parse_imap_internaldate(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+
+    case Regex.run(
+           ~r/\A(\d{1,2})-([A-Za-z]{3})-(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+([+-]\d{4})\z/,
+           trimmed
+         ) do
+      [_, d, mon, y, hh, mm, ss, tz] ->
+        build_utc_datetime(y, mon, d, hh, mm, ss, tz)
+
+      _ ->
+        nil
+    end
+  end
+
+  @spec parse_rfc2822_date(String.t() | nil) :: DateTime.t() | nil
+  def parse_rfc2822_date(nil), do: nil
+
+  def parse_rfc2822_date(raw) when is_binary(raw) do
+    # Strip trailing parenthesized comments like `(UTC)` or `(PST)`
+    cleaned =
+      raw
+      |> String.replace(~r/\([^)]*\)/, " ")
+      |> String.trim()
+
+    case Regex.run(
+           ~r/(?:[A-Za-z]{3}\s*,\s*)?(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s+([+-]\d{4}|[A-Za-z]{2,5}))?/,
+           cleaned
+         ) do
+      [_, d, mon, y, hh, mm, ss, tz] ->
+        build_utc_datetime(y, mon, d, hh, mm, if(ss == "", do: "0", else: ss), tz)
+
+      [_, d, mon, y, hh, mm, ss] ->
+        build_utc_datetime(y, mon, d, hh, mm, if(ss == "", do: "0", else: ss), "+0000")
+
+      [_, d, mon, y, hh, mm] ->
+        build_utc_datetime(y, mon, d, hh, mm, "0", "+0000")
+
+      _ ->
+        nil
+    end
+  end
+
+  defp build_utc_datetime(y_str, mon_str, d_str, hh_str, mm_str, ss_str, tz_str) do
+    with {:ok, month} <- Map.fetch(@months, String.downcase(mon_str)),
+         {year, ""} <- Integer.parse(y_str),
+         {day, ""} <- Integer.parse(d_str),
+         {hour, ""} <- Integer.parse(hh_str),
+         {minute, ""} <- Integer.parse(mm_str),
+         {second, ""} <- Integer.parse(ss_str),
+         {:ok, date} <- Date.new(year, month, day),
+         {:ok, time} <- Time.new(hour, minute, min(second, 59)),
+         {:ok, naive} <- NaiveDateTime.new(date, time),
+         {:ok, dt} <- DateTime.from_naive(naive, "Etc/UTC") do
+      offset_seconds = parse_tz_offset_seconds(tz_str)
+      DateTime.add(dt, -offset_seconds, :second) |> DateTime.truncate(:second)
+    else
+      _ -> nil
+    end
+  end
+
+  defp parse_tz_offset_seconds(<<sign, h1, h2, m1, m2>>) when sign in [?+, ?-] do
+    with {hours, ""} <- Integer.parse(<<h1, h2>>),
+         {mins, ""} <- Integer.parse(<<m1, m2>>) do
+      total = hours * 3600 + mins * 60
+      if sign == ?-, do: -total, else: total
+    else
+      _ -> 0
+    end
+  end
+
+  defp parse_tz_offset_seconds(tz) when is_binary(tz) do
+    case String.upcase(String.trim(tz)) do
+      z when z in ["UTC", "GMT", "UT", "Z"] -> 0
+      "BST" -> 3600
+      "CET" -> 3600
+      "CEST" -> 7200
+      "EDT" -> -4 * 3600
+      "EST" -> -5 * 3600
+      "CDT" -> -5 * 3600
+      "CST" -> -6 * 3600
+      "MDT" -> -6 * 3600
+      "MST" -> -7 * 3600
+      "PDT" -> -7 * 3600
+      "PST" -> -8 * 3600
+      _ -> 0
+    end
+  end
+
+  defp parse_tz_offset_seconds(_), do: 0
+
   # Internal parsing
 
   defp split_headers_and_body(raw) do
