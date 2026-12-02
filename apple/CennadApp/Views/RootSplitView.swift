@@ -20,6 +20,7 @@ public struct RootSplitView: View {
     @State private var iOSComposeDraft: ComposeDraft?
     @State private var showingAddAccount: Bool = false
     @State private var editingAccount: MailAccountRecord?
+    @State private var correctingMessage: StoredMessage?
 
     public init(engine: SyncEngine) {
         self.engine = engine
@@ -67,7 +68,11 @@ public struct RootSplitView: View {
                         case .privacyDashboard:
                             PrivacyDashboardView(engine: engine)
                         default:
-                            MessageListView(engine: engine)
+                            MessageListView(
+                                engine: engine,
+                                onCompose: { draft in triggerCompose(draft) },
+                                onCorrectAI: { msg in correctingMessage = msg }
+                            )
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 315, ideal: 370, max: 480)
@@ -85,6 +90,9 @@ public struct RootSplitView: View {
                                     message: selected,
                                     onReply: { msg in
                                         triggerCompose(.reply(to: msg))
+                                    },
+                                    onCorrectAI: { msg in
+                                        correctingMessage = msg
                                     }
                                 )
                             } else if engine.accounts.isEmpty {
@@ -141,6 +149,9 @@ public struct RootSplitView: View {
                 }
                 .sheet(item: $editingAccount) { acc in
                     MailAccountFormSheet(engine: engine, existingAccount: acc)
+                }
+                .sheet(item: $correctingMessage) { msg in
+                    CorrectAITriageSheet(engine: engine, message: msg)
                 }
             } else {
                 AccountSetupView(engine: engine)

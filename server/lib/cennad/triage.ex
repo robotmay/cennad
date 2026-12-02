@@ -81,12 +81,14 @@ defmodule Cennad.Triage do
       when verdict in ["junk", "keep"] do
     ai_overrides = Keyword.get(opts, :ai_config, %{})
     force_distill? = Keyword.get(opts, :force_distill, false)
+    clean_note = sanitize_user_note(Keyword.get(opts, :user_note))
+    priority_override = normalize_optional_priority(Keyword.get(opts, :priority))
     {provider, config} = Provider.resolve(ai_overrides)
 
     categories = Mail.list_categories(user_id)
     target_cat = find_category(categories, target_category_slug) || hd(categories)
 
-    summary = build_feedback_summary(message)
+    summary = build_feedback_summary(message, clean_note)
 
     case provider.embed_text(summary, config) do
       {:ok, vector} ->
@@ -109,6 +111,20 @@ defmodule Cennad.Triage do
         do: Mail.trust_contact(user_id, from_addr, "manual")
     end
 
+    effective_priority =
+      cond do
+        not is_nil(priority_override) -> priority_override
+        verdict == "junk" -> "low"
+        true -> message.priority
+      end
+
+    correction_reasoning =
+      if clean_note != "" do
+        "Corrected to #{target_cat.name}: #{clean_note}"
+      else
+        "Corrected to #{target_cat.name}"
+      end
+
     {:ok, updated_msg} =
       Mail.upsert_message_metadata(user_id, %{
         account_id: message.account_id,
@@ -118,12 +134,18 @@ defmodule Cennad.Triage do
         category_id: target_cat.id,
         flags: message.flags,
         encrypted_envelope: message.encrypted_envelope,
-        priority: if(verdict == "junk", do: "low", else: message.priority),
+        priority: effective_priority,
         spam_score: if(verdict == "junk", do: 1.0, else: 0.0),
         triage_status: "manual",
+        ai_model: "user_corrected",
+        ai_reasoning_encrypted: correction_reasoning,
         provenance: message.provenance,
         tracker_count: message.tracker_count
       })
+
+    if clean_note != "" do
+      append_correction_note_to_playbook(user_id, target_cat, message, clean_note)
+    end
 
     maybe_bump_or_distill_playbook(user_id, provider, config, force_distill?)
 
@@ -383,12 +405,66 @@ defmodule Cennad.Triage do
 
   defp format_from_display(%{from_address: addr}), do: addr || ""
 
-  defp build_feedback_summary(message) do
+  defp build_feedback_summary(message, clean_note) do
     env = message.encrypted_envelope || %{}
     prov = message.provenance || %{}
 
-    "domain=#{prov["from_domain"] || env["from_domain"]} esp=#{prov["sending_esp"] || "none"} signals=#{Enum.join(prov["cold_outreach_signals"] || [], ",")} subject=#{env["subject"]} preview=#{String.slice(env["preview"] || "", 0, 240)}"
+    base =
+      "domain=#{prov["from_domain"] || env["from_domain"]} esp=#{prov["sending_esp"] || "none"} signals=#{Enum.join(prov["cold_outreach_signals"] || [], ",")} subject=#{env["subject"]} preview=#{String.slice(env["preview"] || "", 0, 240)}"
+
+    if clean_note != "" do
+      base <> " | user_reason=" <> clean_note
+    else
+      base
+    end
   end
+
+  defp append_correction_note_to_playbook(user_id, target_cat, message, clean_note) do
+    env = message.encrypted_envelope || %{}
+    domain = env["from_domain"] || message.provenance["from_domain"] || "sender"
+    bullet = "- **#{target_cat.name}** (`@#{domain}`): #{clean_note}"
+
+    previous = Mail.latest_playbook(user_id)
+    next_ver = if previous, do: previous.version + 1, else: 1
+
+    updated_md =
+      case previous && String.trim(previous.encrypted_markdown || "") do
+        existing when is_binary(existing) and existing != "" ->
+          if String.contains?(existing, bullet) do
+            existing
+          else
+            existing <> "\n" <> bullet
+          end
+
+        _ ->
+          "## Explicit User Triage Rules\n" <> bullet
+      end
+
+    _ =
+      %TriagePlaybook{}
+      |> TriagePlaybook.changeset(%{
+        user_id: user_id,
+        version: next_ver,
+        encrypted_markdown: updated_md,
+        overrides_since_distill: (previous && previous.overrides_since_distill) || 0,
+        distilled_by_model: "user_correction"
+      })
+      |> Repo.insert(user_id: user_id)
+
+    :ok
+  end
+
+  defp sanitize_user_note(note) when is_binary(note) do
+    note
+    |> String.replace(~r/\s+/, " ")
+    |> String.trim()
+    |> String.slice(0, 1_000)
+  end
+
+  defp sanitize_user_note(_), do: ""
+
+  defp normalize_optional_priority(p) when p in ["urgent", "normal", "low"], do: p
+  defp normalize_optional_priority(_), do: nil
 
   defp envelope_sample_summary(env, tag) do
     "source=#{tag} domain=#{env[:from_domain]} subject=#{env[:subject]} preview=#{String.slice(env[:preview] || "", 0, 200)}"

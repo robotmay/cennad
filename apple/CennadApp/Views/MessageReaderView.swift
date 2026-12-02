@@ -13,6 +13,7 @@ struct MessageReaderView: View {
     @Bindable var engine: SyncEngine
     let message: StoredMessage
     let onReply: (StoredMessage) -> Void
+    let onCorrectAI: (StoredMessage) -> Void
 
     @State private var showProvenanceDetails: Bool = false
     @State private var unsubscribeStatus: String?
@@ -85,7 +86,8 @@ struct MessageReaderView: View {
                 hasUnloadedRemoteImages: message.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
                 preferPlainText: effectivePlainTextBinding,
                 showDetails: $showProvenanceDetails,
-                unsubscribeStatus: $unsubscribeStatus
+                unsubscribeStatus: $unsubscribeStatus,
+                onCorrectAI: { onCorrectAI(message) }
             )
 
             Divider()
@@ -160,6 +162,14 @@ struct MessageReaderView: View {
                 .help(message.isFlagged ? "Remove Flag" : "Flag Message")
 
                 Menu {
+                    Button {
+                        onCorrectAI(message)
+                    } label: {
+                        Label("Correct AI Triage & Explain Why…", systemImage: "sparkles")
+                    }
+
+                    Divider()
+
                     ForEach(engine.categories) { cat in
                         Button {
                             Task {
@@ -177,7 +187,7 @@ struct MessageReaderView: View {
                 } label: {
                     Label("Move / Train AI", systemImage: "tray.and.arrow.down")
                 }
-                .help("Move to Category & Train AI")
+                .help("Move to Category or Correct AI Triage")
 
                 Button(role: .destructive) {
                     Task {
@@ -296,6 +306,7 @@ private struct MessageHeaderView: View {
     @Binding var preferPlainText: Bool
     @Binding var showDetails: Bool
     @Binding var unsubscribeStatus: String?
+    let onCorrectAI: () -> Void
 
     private var prov: MessageProvenance { message.provenance }
 
@@ -476,7 +487,12 @@ private struct MessageHeaderView: View {
 
             // Expandable Origin & AI Inspector Card
             if showDetails {
-                OriginInspectorCard(engine: engine, message: message, prov: prov)
+                OriginInspectorCard(
+                    engine: engine,
+                    message: message,
+                    prov: prov,
+                    onCorrectAI: onCorrectAI
+                )
             }
         }
         .padding(.horizontal, 20)
@@ -581,6 +597,7 @@ private struct OriginInspectorCard: View {
     @Bindable var engine: SyncEngine
     let message: StoredMessage
     let prov: MessageProvenance
+    let onCorrectAI: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -628,6 +645,14 @@ private struct OriginInspectorCard: View {
             }
 
             HStack(spacing: 8) {
+                Button {
+                    onCorrectAI()
+                } label: {
+                    Label("Correct AI Triage…", systemImage: "sparkles")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
                 Button("Quarantine @\(message.fromDomain)") {
                     Task {
                         try? await engine.addBlockingRule(

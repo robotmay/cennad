@@ -419,7 +419,9 @@ defmodule CennadWeb.ApiController do
          %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, msg.account_id),
          {:ok, updated} <-
            Triage.record_feedback(user_id, msg, verdict, target_slug,
-             ai_config: account.ai_config || %{}
+             ai_config: account.ai_config || %{},
+             user_note: params["user_note"],
+             priority: params["priority"]
            ) do
       # Sync upstream mailbox move on Junk or Rescue
       cond do
@@ -434,7 +436,12 @@ defmodule CennadWeb.ApiController do
       end
 
       categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
-      json(conn, %{message: Ingest.serialize_message_metadata(updated, categories_map)})
+      playbook = Mail.latest_playbook(user_id)
+
+      json(conn, %{
+        message: Ingest.serialize_message_metadata(updated, categories_map),
+        playbook: serialize_playbook(playbook)
+      })
     else
       _ ->
         conn |> put_status(:not_found) |> json(%{error: "not_found"})

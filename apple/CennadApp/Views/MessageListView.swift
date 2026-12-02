@@ -1,14 +1,28 @@
 import SwiftUI
 import CennadCore
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 struct MessageListView: View {
     @Bindable var engine: SyncEngine
+    let onCompose: (ComposeDraft) -> Void
+    let onCorrectAI: (StoredMessage) -> Void
+
+    private var myAccountAddresses: Set<String> {
+        Set(engine.accounts.map { $0.emailAddress.lowercased() })
+    }
 
     var body: some View {
         List(selection: $engine.selectedMessageId) {
             ForEach(engine.messages) { msg in
                 MessageRowView(message: msg)
                     .tag(msg.id)
+                    .contextMenu {
+                        messageContextMenu(for: msg)
+                    }
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         if msg.categorySlug != "quarantine" {
                             Button(role: .destructive) {
@@ -66,12 +80,362 @@ struct MessageListView: View {
         .navigationTitle(currentTitle)
     }
 
+    @ViewBuilder
+    private func messageContextMenu(for msg: StoredMessage) -> some View {
+        Button {
+            Task {
+                await engine.ensureMessageHydrated(msg.id)
+                let hydrated = (try? engine.store.getMessage(id: msg.id)) ?? msg
+                onCompose(.reply(to: hydrated))
+            }
+        } label: {
+            Label("Reply", systemImage: "arrowshape.turn.up.left")
+        }
+
+        Button {
+            Task {
+                await engine.ensureMessageHydrated(msg.id)
+                let hydrated = (try? engine.store.getMessage(id: msg.id)) ?? msg
+                onCompose(.replyAll(to: hydrated, myAddresses: myAccountAddresses))
+            }
+        } label: {
+            Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
+        }
+
+        Button {
+            Task {
+                await engine.ensureMessageHydrated(msg.id)
+                let hydrated = (try? engine.store.getMessage(id: msg.id)) ?? msg
+                onCompose(.forward(of: hydrated))
+            }
+        } label: {
+            Label("Forward", systemImage: "arrowshape.turn.up.right")
+        }
+
+        Divider()
+
+        Button {
+            Task { await engine.setRead(msg.id, read: msg.isUnread) }
+        } label: {
+            Label(
+                msg.isUnread ? "Mark as Read" : "Mark as Unread",
+                systemImage: msg.isUnread ? "envelope.open" : "envelope.badge"
+            )
+        }
+
+        Button {
+            Task { await engine.toggleFlagged(msg.id) }
+        } label: {
+            Label(
+                msg.isFlagged ? "Remove Flag" : "Flag",
+                systemImage: msg.isFlagged ? "flag.slash" : "flag"
+            )
+        }
+
+        Divider()
+
+        Button {
+            onCorrectAI(msg)
+        } label: {
+            Label("Correct AI Triage…", systemImage: "sparkles")
+        }
+
+        Menu {
+            ForEach(engine.categories) { cat in
+                Button {
+                    Task {
+                        let verdict = cat.moveToJunk ? "junk" : "keep"
+                        await engine.markVerdict(
+                            messageId: msg.id,
+                            verdict: verdict,
+                            categorySlug: cat.slug
+                        )
+                    }
+                } label: {
+                    if cat.slug == msg.categorySlug {
+                        Label("\(cat.name) (Current)", systemImage: "checkmark")
+                    } else {
+                        Label(cat.name, systemImage: cat.icon)
+                    }
+                }
+            }
+        } label: {
+            Label("Move to Category", systemImage: "folder")
+        }
+
+        Divider()
+
+        if msg.categorySlug != "quarantine" {
+            Button(role: .destructive) {
+                Task {
+                    await engine.markVerdict(
+                        messageId: msg.id,
+                        verdict: "junk",
+                        categorySlug: "quarantine"
+                    )
+                }
+            } label: {
+                Label("Mark as Junk", systemImage: "shield.slash")
+            }
+        } else {
+            Button {
+                Task {
+                    await engine.markVerdict(
+                        messageId: msg.id,
+                        verdict: "keep",
+                        categorySlug: "personal"
+                    )
+                }
+            } label: {
+                Label("Move to Inbox (Not Junk)", systemImage: "checkmark.shield")
+            }
+        }
+
+        if !msg.fromDomain.isEmpty {
+            Button(role: .destructive) {
+                Task {
+                    try? await engine.addBlockingRule(ruleType: "domain", pattern: msg.fromDomain)
+                    await engine.markVerdict(messageId: msg.id, verdict: "junk", categorySlug: "quarantine")
+                }
+            } label: {
+                Label("Block @\(msg.fromDomain)", systemImage: "hand.raised")
+            }
+        }
+
+        Divider()
+
+        Button {
+            copyToClipboard(msg.fromAddress)
+        } label: {
+            Label("Copy Sender Address", systemImage: "doc.on.doc")
+        }
+    }
+
+    private func copyToClipboard(_ value: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = value
+        #endif
+    }
+
     private var currentTitle: String {
         if engine.showPriorityOnly { return "Urgent & Priority" }
         guard let slug = engine.selectedCategorySlug else { return "All Non-Junk" }
         return engine.categories.first(where: { $0.slug == slug })?.name ?? slug.capitalized
     }
 }
+
+// MARK: - Correct AI Triage & Explanation Sheet
+
+struct CorrectAITriageSheet: View {
+    @Bindable var engine: SyncEngine
+    let message: StoredMessage
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedCategorySlug: String = ""
+    @State private var selectedPriority: String = "normal"
+    @State private var explanationNote: String = ""
+    @State private var isSubmitting: Bool = false
+
+    private var currentCategoryName: String {
+        engine.categories.first(where: { $0.slug == message.categorySlug })?.name
+            ?? message.categorySlug.capitalized
+    }
+
+    private var selectedCategory: CategoryRecord? {
+        engine.categories.first(where: { $0.slug == selectedCategorySlug })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // Header
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Correct AI Triage", systemImage: "sparkles")
+                    .font(.system(size: 18, weight: .semibold))
+                Text(message.cleanSubject)
+                    .font(.system(size: 14, weight: .medium))
+                    .lineLimit(1)
+                Text("From \(message.fromName ?? message.fromAddress) · \(message.fromAddress)")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            // What AI originally chose
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text("Current verdict:")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text(currentCategoryName)
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("· \(message.priority.capitalized)")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                    if let model = message.aiModel, !model.isEmpty {
+                        Text("(\(model))")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                if let reason = message.aiReasoning, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("“\(reason)”")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 8))
+
+            // Correct Category Selection
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Where should this email go?")
+                    .font(.system(size: 13.5, weight: .semibold))
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    ForEach(engine.categories) { cat in
+                        let isSelected = (selectedCategorySlug == cat.slug)
+                        let accent = CategoryPalette.swiftUIColor(for: cat.color)
+
+                        Button {
+                            selectedCategorySlug = cat.slug
+                            if cat.moveToJunk {
+                                selectedPriority = "low"
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: cat.icon)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(accent)
+                                    .frame(width: 22)
+                                Text(cat.name)
+                                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(accent)
+                                }
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 9)
+                            .background(
+                                isSelected ? accent.opacity(0.15) : Color.secondary.opacity(0.08),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                            .overlay {
+                                if isSelected {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .strokeBorder(accent, lineWidth: 1.5)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Priority Override
+            HStack(spacing: 12) {
+                Text("Priority")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+                Picker("Priority", selection: $selectedPriority) {
+                    Text("Urgent").tag("urgent")
+                    Text("Normal").tag("normal")
+                    Text("Low").tag("low")
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 220)
+                .disabled(selectedCategory?.moveToJunk == true)
+            }
+
+            // Optional Why / Explanation Field
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Why was the AI wrong? (Optional)")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text("Plain-English notes are saved to your encrypted few-shot memory and Personal Triage Playbook so similar emails are classified accurately next time.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                ZStack(alignment: .topLeading) {
+                    if explanationNote.isEmpty {
+                        Text("e.g. Print lab invoices from this supplier are transactional orders, not marketing newsletters.")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                            .allowsHitTesting(false)
+                    }
+
+                    TextEditor(text: $explanationNote)
+                        .font(.system(size: 13.5))
+                        .scrollContentBackground(.hidden)
+                        .padding(5)
+                }
+                .frame(minHeight: 82, maxHeight: 110)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 1)
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Button("Cancel") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                Button("Save & Train AI") {
+                    Task { await submitCorrection() }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(isSubmitting || selectedCategorySlug.isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 480, idealWidth: 520)
+        .onAppear {
+            selectedCategorySlug = message.categorySlug
+            selectedPriority = message.priority
+        }
+    }
+
+    private func submitCorrection() async {
+        isSubmitting = true
+        defer { isSubmitting = false }
+
+        let targetCat = selectedCategory
+        let verdict = (targetCat?.moveToJunk == true || selectedCategorySlug == "quarantine") ? "junk" : "keep"
+        let trimmedNote = explanationNote.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        await engine.markVerdict(
+            messageId: message.id,
+            verdict: verdict,
+            categorySlug: selectedCategorySlug,
+            userNote: trimmedNote.isEmpty ? nil : trimmedNote,
+            priority: selectedPriority
+        )
+        dismiss()
+    }
+}
+
+// MARK: - Message List Row
 
 private struct MessageRowView: View {
     let message: StoredMessage
@@ -119,6 +483,12 @@ private struct MessageRowView: View {
                 }
 
                 Spacer(minLength: 6)
+
+                if message.isFlagged {
+                    Image(systemName: "flag.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                }
 
                 if message.priority == "urgent" {
                     Image(systemName: "bolt.fill")

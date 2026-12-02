@@ -270,6 +270,15 @@ struct CennadCoreTests {
         #expect(replyDraft.toRecipients == ["sian@wales.org"])
         #expect(replyDraft.subject == "Re: Live Push")
         #expect(replyDraft.inReplyTo == "<thread-99@wales.org>")
+
+        let replyAllDraft = ComposeDraft.replyAll(to: stored, myAddresses: ["alex@cennad.example"])
+        #expect(replyAllDraft.toRecipients == ["sian@wales.org"])
+        #expect(replyAllDraft.ccRecipients.isEmpty)
+
+        let fwdDraft = ComposeDraft.forward(of: stored)
+        #expect(fwdDraft.subject == "Fwd: Live Push")
+        #expect(fwdDraft.toRecipients.isEmpty)
+        #expect(fwdDraft.bodyText.contains("Begin forwarded message:"))
     }
 
     @Test("End-to-end SyncEngine integration: auth, offline outbox replay, delta sync, non-junk hydration, and blind image proxy")
@@ -597,8 +606,20 @@ struct CennadCoreTests {
 
         await aliceEngine.markVerdict(messageId: syncedMsg.id, verdict: "junk", categorySlug: "quarantine")
         #expect(aliceEngine.totalNonJunkCount == 1)
-        await aliceEngine.markVerdict(messageId: syncedMsg.id, verdict: "keep", categorySlug: "personal")
+        await aliceEngine.markVerdict(
+            messageId: syncedMsg.id,
+            verdict: "keep",
+            categorySlug: "transactional",
+            userNote: "Print lab supplier invoices belong in Transactional",
+            priority: "urgent"
+        )
         #expect(aliceEngine.totalNonJunkCount == 2)
+        let corrected = try #require(try aliceStore.getMessage(id: syncedMsg.id))
+        #expect(corrected.categorySlug == "transactional")
+        #expect(corrected.priority == "urgent")
+        #expect((corrected.aiReasoning ?? "").contains("Print lab supplier invoices"))
+        let updatedPlaybookMD = aliceEngine.playbook?.markdown ?? ""
+        #expect(updatedPlaybookMD.contains("Print lab supplier invoices"))
 
         await aliceEngine.refreshPrivacyDashboard()
         #expect(aliceEngine.privacyStats.totalBlocked >= 1)

@@ -279,25 +279,57 @@ public final class SyncEngine {
         }
     }
 
-    public func markVerdict(messageId: String, verdict: String, categorySlug: String) async {
+    public func markVerdict(
+        messageId: String,
+        verdict: String,
+        categorySlug: String,
+        userNote: String? = nil,
+        priority: String? = nil
+    ) async {
         if let token = currentToken, let client = try? makeClient() {
-            try? store.applyLocalFeedback(messageId: messageId, verdict: verdict, categorySlug: categorySlug, queueOffline: false)
+            try? store.applyLocalFeedback(
+                messageId: messageId,
+                verdict: verdict,
+                categorySlug: categorySlug,
+                userNote: userNote,
+                priority: priority,
+                queueOffline: false
+            )
             reloadFromLocalStore()
             do {
-                let updated = try await client.submitFeedback(
+                let res = try await client.submitFeedback(
                     token: token,
                     messageId: messageId,
                     verdict: verdict,
-                    categorySlug: categorySlug
+                    categorySlug: categorySlug,
+                    userNote: userNote,
+                    priority: priority
                 )
-                try? store.upsertMessagesFromWire([updated], newSyncSeq: updated.syncSeq)
+                if let pb = res.playbook {
+                    self.playbook = pb
+                }
+                try? store.upsertMessagesFromWire([res.message], newSyncSeq: res.message.syncSeq)
                 reloadFromLocalStore()
                 return
             } catch {
-                try? store.applyLocalFeedback(messageId: messageId, verdict: verdict, categorySlug: categorySlug, queueOffline: true)
+                try? store.applyLocalFeedback(
+                    messageId: messageId,
+                    verdict: verdict,
+                    categorySlug: categorySlug,
+                    userNote: userNote,
+                    priority: priority,
+                    queueOffline: true
+                )
             }
         } else {
-            try? store.applyLocalFeedback(messageId: messageId, verdict: verdict, categorySlug: categorySlug, queueOffline: true)
+            try? store.applyLocalFeedback(
+                messageId: messageId,
+                verdict: verdict,
+                categorySlug: categorySlug,
+                userNote: userNote,
+                priority: priority,
+                queueOffline: true
+            )
             reloadFromLocalStore()
         }
     }
@@ -598,8 +630,18 @@ public final class SyncEngine {
                     if let dict = try JSONSerialization.jsonObject(with: data) as? [String: String],
                        let verdict = dict["verdict"],
                        let slug = dict["category_slug"] {
-                        let updated = try await client.submitFeedback(token: token, messageId: item.messageId, verdict: verdict, categorySlug: slug)
-                        try store.upsertMessagesFromWire([updated], newSyncSeq: updated.syncSeq)
+                        let res = try await client.submitFeedback(
+                            token: token,
+                            messageId: item.messageId,
+                            verdict: verdict,
+                            categorySlug: slug,
+                            userNote: dict["user_note"],
+                            priority: dict["priority"]
+                        )
+                        if let pb = res.playbook {
+                            self.playbook = pb
+                        }
+                        try store.upsertMessagesFromWire([res.message], newSyncSeq: res.message.syncSeq)
                     }
                 case "preferences":
                     let synced = try await client.patchPreferencesRaw(token: token, bodyData: data)

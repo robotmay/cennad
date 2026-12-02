@@ -657,13 +657,29 @@ public final class MailStore: Sendable {
         }
     }
 
-    public func applyLocalFeedback(messageId: String, verdict: String, categorySlug: String, queueOffline: Bool) throws {
+    public func applyLocalFeedback(
+        messageId: String,
+        verdict: String,
+        categorySlug: String,
+        userNote: String? = nil,
+        priority: String? = nil,
+        queueOffline: Bool
+    ) throws {
         try dbWriter.write { db in
             if var msg = try StoredMessage.fetchOne(db, key: messageId) {
                 msg.categorySlug = categorySlug
                 msg.triageStatus = "manual"
-                if verdict == "junk" {
+                msg.aiModel = "user_corrected"
+                let trimmedNote = (userNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedNote.isEmpty {
+                    msg.aiReasoning = "Corrected: \(trimmedNote)"
+                }
+                if let priority, ["urgent", "normal", "low"].contains(priority) {
+                    msg.priority = priority
+                } else if verdict == "junk" {
                     msg.priority = "low"
+                }
+                if verdict == "junk" {
                     msg.spamScore = 1.0
                     msg.mailbox = "Junk"
                 } else {
@@ -674,7 +690,13 @@ public final class MailStore: Sendable {
             }
 
             if queueOffline {
-                let payload = ["verdict": verdict, "category_slug": categorySlug]
+                var payload: [String: String] = ["verdict": verdict, "category_slug": categorySlug]
+                if let userNote, !userNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    payload["user_note"] = userNote
+                }
+                if let priority {
+                    payload["priority"] = priority
+                }
                 let data = try JSONEncoder().encode(payload)
                 let mut = PendingMutation(
                     kind: "feedback",

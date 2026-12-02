@@ -251,20 +251,37 @@ public final class CennadAPIClient: Sendable {
         return res.message
     }
 
-    public func submitFeedback(token: String, messageId: String, verdict: String, categorySlug: String) async throws -> MessageWireDTO {
+    public struct FeedbackResponse: Decodable, Sendable {
+        public let message: MessageWireDTO
+        public let playbook: TriagePlaybookDTO?
+    }
+
+    public func submitFeedback(
+        token: String,
+        messageId: String,
+        verdict: String,
+        categorySlug: String,
+        userNote: String? = nil,
+        priority: String? = nil
+    ) async throws -> FeedbackResponse {
         struct Body: Encodable {
             let verdict: String
             let categorySlug: String
-            enum CodingKeys: String, CodingKey { case verdict; case categorySlug = "category_slug" }
+            let userNote: String?
+            let priority: String?
+            enum CodingKeys: String, CodingKey {
+                case verdict
+                case categorySlug = "category_slug"
+                case userNote = "user_note"
+                case priority
+            }
         }
-        struct Wrapper: Decodable { let message: MessageWireDTO }
-        let res: Wrapper = try await requestJSON(
+        return try await requestJSON(
             method: "POST",
             path: "/api/v1/messages/\(messageId)/feedback",
             token: token,
-            body: Body(verdict: verdict, categorySlug: categorySlug)
+            body: Body(verdict: verdict, categorySlug: categorySlug, userNote: userNote, priority: priority)
         )
-        return res.message
     }
 
     public func oneClickUnsubscribe(token: String, messageId: String) async throws {

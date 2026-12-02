@@ -883,6 +883,59 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
         )
     }
 
+    public static func replyAll(to message: StoredMessage, myAddresses: Set<String> = []) -> ComposeDraft {
+        var draft = reply(to: message)
+        let excluded = Set(myAddresses.map { $0.lowercased() } + draft.toRecipients.map { $0.lowercased() })
+        var extras: [String] = []
+        var seen = excluded
+
+        if let env = message.envelope {
+            for entry in env.to + env.cc {
+                let norm = entry.address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !norm.isEmpty && seen.insert(norm).inserted {
+                    extras.append(entry.address)
+                }
+            }
+        }
+        draft.ccRecipients = extras
+        return draft
+    }
+
+    public static func forward(of message: StoredMessage) -> ComposeDraft {
+        let baseSubject = message.cleanSubject
+        let fwdSubject: String = {
+            let lower = baseSubject.lowercased()
+            if lower.hasPrefix("fwd:") || lower.hasPrefix("fw:") {
+                return baseSubject
+            }
+            return "Fwd: \(baseSubject)"
+        }()
+
+        let senderLine = message.fromName.map { "\($0) <\(message.fromAddress)>" } ?? message.fromAddress
+        let dateStr = message.envelope?.dateRaw ?? "earlier"
+        let toLine = message.envelope?.to.map(\.address).joined(separator: ", ") ?? ""
+
+        let headerBlock = [
+            "Begin forwarded message:",
+            "",
+            "From: \(senderLine)",
+            "Subject: \(baseSubject)",
+            "Date: \(dateStr)",
+            toLine.isEmpty ? nil : "To: \(toLine)",
+            "",
+            message.readablePlainTextBody
+        ]
+        .compactMap { $0 }
+        .joined(separator: "\n")
+
+        return ComposeDraft(
+            accountId: message.accountId,
+            subject: fwdSubject,
+            bodyText: "\n\n\(headerBlock)",
+            isReply: true
+        )
+    }
+
     /// Splits typed recipient text (comma/semicolon/newline separated) into clean addresses.
     public static func parseRecipientTokens(_ raw: String) -> [String] {
         raw
