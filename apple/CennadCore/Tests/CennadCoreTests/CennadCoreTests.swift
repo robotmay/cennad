@@ -140,6 +140,10 @@ struct CennadCoreTests {
 
         try store.upsertMessagesFromWire([inboxMsg, spamMsg], newSyncSeq: 2)
 
+        // Unhydrated non-junk messages MUST NOT appear in inbox list or non-junk badge counts until fully downloaded!
+        #expect(try store.listMessages().isEmpty)
+        #expect(try store.sidebarCounts().nonJunk == 0)
+
         // Only non-junk message should be queued for automatic body hydration
         let unhydrated = try store.unhydratedNonJunkMessageIds()
         #expect(unhydrated == ["m-inbox"])

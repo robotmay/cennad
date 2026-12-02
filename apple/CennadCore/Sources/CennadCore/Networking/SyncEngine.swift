@@ -159,10 +159,12 @@ public final class SyncEngine {
             hasMore = delta.hasMore && !delta.messages.isEmpty
         }
 
-        // 4. Batch-hydrate ONLY non-junk messages missing local bodies
-        let missingIds = try store.unhydratedNonJunkMessageIds(limit: 30)
-        if !missingIds.isEmpty {
+        // 4. Batch-hydrate ALL non-junk messages missing local bodies BEFORE refreshing the UI
+        while true {
+            let missingIds = try store.unhydratedNonJunkMessageIds(limit: 30)
+            if missingIds.isEmpty { break }
             let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
+            if hydrated.isEmpty { break }
             try store.saveHydratedBodies(hydrated)
         }
 
@@ -362,12 +364,14 @@ public final class SyncEngine {
 
         let storeRef = self.store
         wsTask = client.connectLiveChannel(token: token, userId: userId) { [weak self] frame in
-            try? storeRef.upsertMessagesFromWire([frame.message], newSyncSeq: frame.message.syncSeq)
-            if let hyd = frame.hydrated {
-                try? storeRef.saveHydratedBodies([hyd])
-            }
+            try? storeRef.upsertLiveMessage(frame.message, hydrated: frame.hydrated)
             Task { @MainActor [weak self] in
-                self?.reloadFromLocalStore()
+                guard let self else { return }
+                if frame.hydrated == nil && frame.message.categorySlug != "quarantine" {
+                    await self.ensureMessageHydrated(frame.message.id)
+                } else {
+                    self.reloadFromLocalStore()
+                }
             }
         }
     }

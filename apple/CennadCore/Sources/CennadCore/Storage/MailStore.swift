@@ -219,7 +219,12 @@ public final class MailStore: Sendable {
         try dbWriter.read { db in
             let rows = try Row.fetchAll(
                 db,
-                sql: "SELECT categorySlug, COUNT(*) AS cnt FROM messages GROUP BY categorySlug"
+                sql: """
+                    SELECT categorySlug, COUNT(*) AS cnt
+                    FROM messages
+                    WHERE isHydrated = 1 OR categorySlug = 'quarantine'
+                    GROUP BY categorySlug
+                    """
             )
             var map: [String: Int] = [:]
             var nonJunk = 0
@@ -231,7 +236,12 @@ public final class MailStore: Sendable {
             }
             let urgent = try Int.fetchOne(
                 db,
-                sql: "SELECT COUNT(*) FROM messages WHERE priority = 'urgent' AND categorySlug != 'quarantine'"
+                sql: """
+                    SELECT COUNT(*) FROM messages
+                    WHERE isHydrated = 1
+                      AND priority = 'urgent'
+                      AND categorySlug != 'quarantine'
+                    """
             ) ?? 0
             return (map, nonJunk, urgent)
         }
@@ -317,17 +327,56 @@ public final class MailStore: Sendable {
         }
     }
 
+    /// Atomically persists both a live WebSocket message envelope and its hydrated body
+    /// in a single SQLite write transaction so UI observers never see a half-hydrated row.
+    public func upsertLiveMessage(_ dto: MessageWireDTO, hydrated: HydratedBodyDTO?) throws {
+        let encoder = JSONEncoder()
+
+        try dbWriter.write { db in
+            let existing = try StoredMessage.fetchOne(db, key: dto.id)
+            var merged = try StoredMessage.fromWire(dto, existingBody: existing)
+
+            if let item = hydrated {
+                merged.isHydrated = true
+                merged.textPlain = item.textPlain
+                merged.htmlSanitized = item.htmlSanitized
+                merged.remoteImageCount = item.remoteImageCount
+                merged.blockedBeaconCount = item.blockedBeaconCount
+                merged.unwrappedLinkCount = item.unwrappedLinkCount
+                merged.attachmentsJSON = String(data: try encoder.encode(item.attachments), encoding: .utf8)
+            }
+
+            try merged.save(db)
+            try Self.reindexFTS(db: db, message: merged)
+
+            let prev = Int64(try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'last_sync_seq'") ?? "0") ?? 0
+            if dto.syncSeq > prev {
+                try db.execute(
+                    sql: "INSERT INTO kv_meta (key, value) VALUES ('last_sync_seq', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    arguments: [String(dto.syncSeq)]
+                )
+            }
+        }
+    }
+
     public func listMessages(categorySlug: String? = nil, priorityOnly: Bool = false) throws -> [StoredMessage] {
         try dbWriter.read { db in
             var request = StoredMessage.all()
 
             if priorityOnly {
-                request = request
-                    .filter(Column("priority") == "urgent" && Column("categorySlug") != "quarantine")
+                request = request.filter(
+                    Column("isHydrated") == true &&
+                    Column("priority") == "urgent" &&
+                    Column("categorySlug") != "quarantine"
+                )
             } else if let slug = categorySlug {
-                request = request.filter(Column("categorySlug") == slug)
+                if slug == "quarantine" {
+                    request = request.filter(Column("categorySlug") == slug)
+                } else {
+                    request = request.filter(Column("isHydrated") == true && Column("categorySlug") == slug)
+                }
             } else {
-                request = request.filter(Column("categorySlug") != "quarantine")
+                request = request.filter(Column("isHydrated") == true && Column("categorySlug") != "quarantine")
             }
 
             return try request

@@ -69,7 +69,7 @@ struct MessageListView: View {
 
     private var currentTitle: String {
         if engine.showPriorityOnly { return "Urgent & Priority" }
-        guard let slug = engine.selectedCategorySlug else { return "Inbox" }
+        guard let slug = engine.selectedCategorySlug else { return "All Non-Junk" }
         return engine.categories.first(where: { $0.slug == slug })?.name ?? slug.capitalized
     }
 }
@@ -77,51 +77,116 @@ struct MessageListView: View {
 private struct MessageRowView: View {
     let message: StoredMessage
 
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        f.dateStyle = .none
+        return f
+    }()
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("d MMM")
+        return f
+    }()
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+            // Line 1: Sender (single line) + status badges & timestamp
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if message.isUnread {
                     Circle()
                         .fill(.blue)
                         .frame(width: 8, height: 8)
                 }
-                Text(message.fromName ?? message.fromAddress)
-                    .font(.subheadline.weight(message.isUnread ? .semibold : .regular))
+
+                Text(senderPrimaryLabel)
+                    .font(.system(size: 14, weight: message.isUnread ? .semibold : .medium))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
 
-                Spacer()
+                if let domainHint = senderDomainSubtitle {
+                    Text(domainHint)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
 
                 if message.priority == "urgent" {
                     Image(systemName: "bolt.fill")
-                        .font(.caption)
+                        .font(.system(size: 11))
                         .foregroundStyle(.orange)
                 }
-                if message.trackerCount > 0 {
-                    Label("\(message.trackerCount)", systemImage: "shield.lefthalf.filled")
-                        .font(.caption2)
+
+                if message.hasAttachments {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
+
                 ProvenanceTrustDot(trustLevel: message.provenance.trustLevel)
+
+                Text(formattedTimestamp)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
             }
 
-            // Always show the real underlying sender address — never hide behind display name
-            Text(message.fromAddress)
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
+            // Line 2: Subject (prominent)
+            Text(displaySubject)
+                .font(.system(size: 13.5, weight: message.isUnread ? .semibold : .regular))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
 
-            Text(message.subject)
-                .font(.subheadline.weight(message.isUnread ? .medium : .regular))
-                .lineLimit(1)
-
-            if !message.preview.isEmpty {
-                Text(message.preview)
-                    .font(.caption)
+            // Line 3: Blurb / Body excerpt (2 lines)
+            if !displayBlurb.isEmpty {
+                Text(displayBlurb)
+                    .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 2)
+    }
+
+    private var senderPrimaryLabel: String {
+        if let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return message.fromAddress
+    }
+
+    private var senderDomainSubtitle: String? {
+        guard let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty,
+              !message.fromDomain.isEmpty,
+              !name.lowercased().contains(message.fromDomain.lowercased()) else {
+            return nil
+        }
+        return "@\(message.fromDomain)"
+    }
+
+    private var displaySubject: String {
+        let trimmed = message.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "(No Subject)" : trimmed
+    }
+
+    private var displayBlurb: String {
+        let p = message.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !p.isEmpty { return p }
+        guard let plain = message.textPlain else { return "" }
+        return plain
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var formattedTimestamp: String {
+        if Calendar.current.isDateInToday(message.receivedAt) {
+            return Self.timeFormatter.string(from: message.receivedAt)
+        }
+        return Self.dateFormatter.string(from: message.receivedAt)
     }
 }
 
@@ -133,12 +198,12 @@ struct ProvenanceTrustDot: View {
             switch trustLevel {
             case "verified": return ("checkmark.seal.fill", .green)
             case "suspicious": return ("exclamationmark.triangle.fill", .red)
-            default: return ("questionmark.Diamond", .orange)
+            default: return ("exclamationmark.circle", .orange)
             }
         }()
 
-        Image(systemName: icon == "questionmark.Diamond" ? "exclamationmark.circle" : icon)
-            .font(.caption)
+        Image(systemName: icon)
+            .font(.system(size: 11))
             .foregroundStyle(color)
     }
 }

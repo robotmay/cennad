@@ -87,13 +87,9 @@ struct SidebarView: View {
                 Button {
                     Task { try? await engine.performFullSync() }
                 } label: {
-                    if engine.isSyncing {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Label("Sync", systemImage: "arrow.clockwise")
-                    }
+                    Label("Sync", systemImage: "arrow.clockwise")
                 }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
             }
 
             ToolbarItem(placement: .automatic) {
