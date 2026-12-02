@@ -1,0 +1,238 @@
+defmodule Cennad.ImapAndRuntimeTest do
+  use Cennad.DataCase, async: false
+
+  alias Cennad.{Accounts, FakeImapServer, Mail, Runtime}
+  alias Cennad.IMAP.{Transport, Wire}
+
+  describe "Cennad.IMAP.Wire streaming parser & injection guards" do
+    test "parses multi-chunk counted literals containing embedded CRLF without losing framing" do
+      raw_email =
+        "From: <real@sender.org>\r\nSubject: Hello \"World\"\r\n\r\nLine 1\r\nLine 2\r\n"
+
+      wire_bytes =
+        "* 1 FETCH (UID 501 FLAGS (\\Seen \\Flagged) RFC822.SIZE #{byte_size(raw_email)} BODY[] {#{byte_size(raw_email)}}\r\n" <>
+          raw_email <>
+          ")\r\nC0001 OK UID FETCH completed\r\n"
+
+      # Feed 11 bytes at a time to stress chunk boundaries inside headers and literals
+      {frames, rest} =
+        wire_bytes
+        |> Stream.unfold(fn
+          <<>> -> nil
+          bin when byte_size(bin) <= 11 -> {bin, <<>>}
+          <<chunk::binary-size(11), tail::binary>> -> {chunk, tail}
+        end)
+        |> Enum.reduce({[], <<>>}, fn chunk, {acc, buf} ->
+          {new_frames, rem_buf} = Wire.extract_frames(buf <> chunk)
+          {acc ++ new_frames, rem_buf}
+        end)
+
+      assert rest == <<>>
+
+      assert [
+               {:untagged, {:fetch, 1, attrs}},
+               {:tagged, "C0001", :ok, "UID FETCH completed"}
+             ] = frames
+
+      assert attrs.uid == 501
+      assert attrs.flags == ["\\Seen", "\\Flagged"]
+      assert attrs.bodies["BODY[]"] == raw_email
+    end
+
+    test "rejects CRLF injection in quoted IMAP strings" do
+      assert_raise ArgumentError, fn ->
+        Wire.quote_astring("INBOX\"\r\nA999 DELETE \"INBOX")
+      end
+    end
+  end
+
+  describe "Per-user OTP Supervision, IDLE push, BODY.PEEK hydration & cross-user isolation" do
+    setup do
+      {:ok, alice} =
+        Accounts.register_user(%{email: "alice-rt@cennad.wales", password: "alice-password-123"})
+
+      {:ok, bob} =
+        Accounts.register_user(%{email: "bob-rt@cennad.wales", password: "bob-password-123"})
+
+      initial_msg = %{
+        uid: 10,
+        raw: "From: peer@wales.org\r\nSubject: Croeso\r\n\r\nShwmae!\r\n",
+        flags: [],
+        parts: %{"2" => "PDF-BINARY-PAYLOAD"}
+      }
+
+      {:ok, imap_server} =
+        FakeImapServer.start_link(
+          username: "alice@cennad.wales",
+          password: "imap-secret-password",
+          messages: %{"INBOX" => [initial_msg], "Junk" => [], "Sent" => []}
+        )
+
+      port = FakeImapServer.port(imap_server)
+
+      {:ok, alice_acc} =
+        Mail.create_mail_account(alice.id, %{
+          label: "Alice Main",
+          email_address: "alice@cennad.wales",
+          imap_host: "127.0.0.1",
+          imap_port: port,
+          smtp_host: "127.0.0.1",
+          smtp_port: 2525,
+          encrypted_credentials: %{
+            "username" => "alice@cennad.wales",
+            "password" => "imap-secret-password"
+          }
+        })
+
+      on_exit(fn ->
+        Runtime.stop_user(alice.id)
+        Runtime.stop_user(bob.id)
+      end)
+
+      %{alice: alice, bob: bob, alice_acc: alice_acc, imap_server: imap_server, port: port}
+    end
+
+    test "isolates PubSub IDLE notifications, enforces BODY.PEEK, and blocks cross-tenant worker calls",
+         ctx do
+      Phoenix.PubSub.subscribe(Cennad.PubSub, Runtime.user_topic(ctx.alice.id))
+
+      # Subscribe a separate process to Bob's topic to prove zero cross-tenant leakage
+      test_pid = self()
+
+      spawn_link(fn ->
+        Phoenix.PubSub.subscribe(Cennad.PubSub, Runtime.user_topic(ctx.bob.id))
+
+        receive do
+          leaked -> send(test_pid, {:bob_received_leak, leaked})
+        end
+      end)
+
+      {:ok, _sup} =
+        Runtime.ensure_account_started(ctx.alice.id, ctx.alice_acc, transport: Transport.TCP)
+
+      # Initial unseen UID 10 discovered on connect before entering IDLE
+      assert_receive {:imap_new_uids, %{user_id: uid_a, uids: [10], mailbox: "INBOX"}}, 2_000
+      assert uid_a == ctx.alice.id
+      assert_receive {:imap_idle_connected, %{account_id: _}}, 2_000
+
+      # Verify IDLE status and that Bob is strictly blocked from inspecting or hydrating Alice's worker
+      assert {:ok, %{connected?: true, idling?: true, last_uid: 10}} =
+               Runtime.idle_status(ctx.alice.id, ctx.alice_acc.id)
+
+      assert {:error, :account_not_running} =
+               Runtime.hydrate_messages(ctx.bob.id, ctx.alice_acc.id, "INBOX", [10])
+
+      [{cmd_pid, _}] =
+        Registry.lookup(Cennad.Runtime.Registry, {:imap_cmd, ctx.alice.id, ctx.alice_acc.id})
+
+      assert {:error, :unauthorized_tenant} =
+               GenServer.call(cmd_pid, {:hydrate, ctx.bob.id, {"INBOX", [10], ["BODY.PEEK[]"]}})
+
+      # Verify Process.flag(:sensitive, true) scrubs state inspection (:sys.get_state / process_info)
+      [{idle_pid, _}] =
+        Registry.lookup(Cennad.Runtime.Registry, {:imap_idle, ctx.alice.id, ctx.alice_acc.id})
+
+      refute inspect(Process.info(idle_pid)) =~ "imap-secret-password"
+      refute inspect(Process.info(cmd_pid)) =~ "imap-secret-password"
+
+      # Push a live new message (UID 11) while IDLE is active
+      raw_11 =
+        "From: pitch@burner-appdev.io\r\nSubject: Re: Your iOS app\r\n\r\nWe build apps!\r\n"
+
+      :ok = FakeImapServer.push_new_message(ctx.imap_server, "INBOX", 11, raw_11)
+
+      assert_receive {:imap_new_uids, %{user_id: _, uids: [11]}}, 2_000
+
+      # Batched on-demand hydration uses BODY.PEEK[] (even if caller passes BODY[])
+      assert {:ok, hydrated} =
+               Runtime.hydrate_messages(ctx.alice.id, ctx.alice_acc.id, "INBOX", [10, 11], [
+                 "BODY[]"
+               ])
+
+      assert Enum.map(hydrated, & &1.uid) == [10, 11]
+      assert Enum.at(hydrated, 1).bodies["BODY[]"] == raw_11
+
+      # Lazy single-part attachment fetch
+      assert {:ok, "PDF-BINARY-PAYLOAD"} =
+               Runtime.fetch_part(ctx.alice.id, ctx.alice_acc.id, "INBOX", 10, "2")
+
+      # Move UID 11 to Junk and append outbound message to Sent
+      assert {:ok, :ok} =
+               Runtime.move_messages(ctx.alice.id, ctx.alice_acc.id, "INBOX", [11], "Junk")
+
+      assert [%{uid: 11}] = FakeImapServer.mailbox_messages(ctx.imap_server, "Junk")
+      assert [%{uid: 10}] = FakeImapServer.mailbox_messages(ctx.imap_server, "INBOX")
+
+      sent_raw =
+        "From: alice@cennad.wales\r\nTo: peer@wales.org\r\nSubject: Re: Croeso\r\n\r\nDiolch!\r\n"
+
+      assert :ok =
+               Runtime.append_message(
+                 ctx.alice.id,
+                 ctx.alice_acc.id,
+                 "Sent",
+                 ["\\Seen"],
+                 sent_raw
+               )
+
+      assert [%{raw: ^sent_raw, flags: ["\\Seen"]}] =
+               FakeImapServer.mailbox_messages(ctx.imap_server, "Sent")
+
+      # Verify every FETCH command sent over the wire used BODY.PEEK (never plain BODY[)
+      fetch_cmds =
+        FakeImapServer.recorded_commands(ctx.imap_server)
+        |> Enum.filter(&String.contains?(&1, "UID FETCH"))
+
+      assert fetch_cmds != []
+
+      for cmd <- fetch_cmds do
+        assert cmd =~ "BODY.PEEK["
+        refute Regex.match?(~r/\sBODY\[/i, cmd)
+      end
+
+      refute_receive {:bob_received_leak, _}, 100
+    end
+
+    test "falls back cleanly to UID COPY + Deleted + EXPUNGE when server lacks MOVE capability",
+         ctx do
+      {:ok, legacy_imap} =
+        FakeImapServer.start_link(
+          capabilities: ["IMAP4rev1", "IDLE", "UIDPLUS"],
+          username: "alice@cennad.wales",
+          password: "imap-secret-password",
+          messages: %{
+            "INBOX" => [%{uid: 77, raw: "Subject: Junk\r\n\r\nSpam\r\n", flags: [], parts: %{}}],
+            "Junk" => []
+          }
+        )
+
+      legacy_port = FakeImapServer.port(legacy_imap)
+
+      {:ok, legacy_acc} =
+        Mail.create_mail_account(ctx.alice.id, %{
+          label: "Legacy IMAP",
+          email_address: "legacy@cennad.wales",
+          imap_host: "127.0.0.1",
+          imap_port: legacy_port,
+          smtp_host: "127.0.0.1",
+          smtp_port: 2525,
+          encrypted_credentials: %{
+            "username" => "alice@cennad.wales",
+            "password" => "imap-secret-password"
+          }
+        })
+
+      {:ok, _} =
+        Runtime.ensure_account_started(ctx.alice.id, legacy_acc,
+          transport: Transport.TCP,
+          auto_connect: false
+        )
+
+      assert {:ok, :ok} =
+               Runtime.move_messages(ctx.alice.id, legacy_acc.id, "INBOX", [77], "Junk")
+
+      assert FakeImapServer.mailbox_messages(legacy_imap, "INBOX") == []
+      assert [%{uid: 77}] = FakeImapServer.mailbox_messages(legacy_imap, "Junk")
+    end
+  end
+end

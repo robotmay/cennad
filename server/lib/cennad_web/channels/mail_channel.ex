@@ -1,0 +1,46 @@
+defmodule CennadWeb.MailChannel do
+  @moduledoc """
+  Per-user real-time sync channel (`"user:<user_id>"`).
+  Strictly rejects any attempt to join a topic not matching the verified socket `user_id`.
+  """
+  use CennadWeb, :channel
+
+  alias Cennad.Runtime
+
+  @impl true
+  def join("user:" <> requested_user_id, _payload, socket) do
+    if requested_user_id == socket.assigns.user_id do
+      Phoenix.PubSub.subscribe(Cennad.PubSub, Runtime.user_topic(requested_user_id))
+      {:ok, %{user_id: requested_user_id}, socket}
+    else
+      {:error, %{reason: "unauthorized_tenant"}}
+    end
+  end
+
+  @impl true
+  def handle_info({:imap_new_uids, event}, socket) do
+    if event.user_id == socket.assigns.user_id do
+      push(socket, "imap_new_uids", event)
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:imap_idle_connected, event}, socket) do
+    if event.user_id == socket.assigns.user_id do
+      push(socket, "imap_idle_connected", event)
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:mail_synced, payload}, socket) do
+    if payload[:user_id] == socket.assigns.user_id do
+      push(socket, "mail_synced", payload)
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info(_other, socket), do: {:noreply, socket}
+end

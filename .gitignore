@@ -1,0 +1,24 @@
+# Elixir / Mix
+server/_build/
+server/deps/
+server/.elixir_ls/
+server/cover/
+server/erl_crash.dump
+*.ez
+
+# Xcode / Swift
+apple/build/
+apple/DerivedData/
+apple/.build/
+apple/*.xcodeproj/project.xcworkspace/xcuserdata/
+apple/*.xcodeproj/xcuserdata/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# OS / Scratch
+.DS_Store
+tmp/
+.env
+.env.*
+!.env.example

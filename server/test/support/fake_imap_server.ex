@@ -1,0 +1,408 @@
+defmodule Cennad.FakeImapServer do
+  @moduledoc """
+  Deterministic loopback TCP IMAP4rev1 server for ExUnit tests.
+  Supports `CAPABILITY`, `LOGIN`, `SELECT`, `UID SEARCH`, `UID FETCH` (recording exact commands
+  so tests can assert `BODY.PEEK` usage), `UID STORE`, `UID MOVE` / `UID COPY` + `EXPUNGE`,
+  `APPEND`, and live `IDLE` server push notifications.
+  """
+  use GenServer
+
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, opts)
+  end
+
+  def port(server), do: GenServer.call(server, :port)
+  def recorded_commands(server), do: GenServer.call(server, :recorded_commands)
+  def mailbox_messages(server, mailbox), do: GenServer.call(server, {:mailbox_messages, mailbox})
+
+  def push_new_message(server, mailbox, uid, raw_rfc5322, flags \\ []) do
+    GenServer.call(server, {:push_message, mailbox, uid, raw_rfc5322, flags})
+  end
+
+  @impl true
+  def init(opts) do
+    capabilities = Keyword.get(opts, :capabilities, ["IMAP4rev1", "IDLE", "MOVE", "UIDPLUS"])
+    expected_user = Keyword.get(opts, :username, "alice@cennad.wales")
+    expected_pass = Keyword.get(opts, :password, "hunter2-secret")
+    initial_messages = Keyword.get(opts, :messages, %{"INBOX" => [], "Junk" => [], "Sent" => []})
+
+    {:ok, listen_socket} =
+      :gen_tcp.listen(0, [
+        :binary,
+        packet: :raw,
+        active: false,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1}
+      ])
+
+    {:ok, port} = :inet.port(listen_socket)
+
+    state = %{
+      listen_socket: listen_socket,
+      port: port,
+      capabilities: capabilities,
+      expected_user: expected_user,
+      expected_pass: expected_pass,
+      uid_validity: Keyword.get(opts, :uid_validity, 424_242),
+      mailboxes: initial_messages,
+      commands: [],
+      idle_sockets: MapSet.new()
+    }
+
+    server = self()
+    spawn_link(fn -> accept_loop(listen_socket, server) end)
+
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_call(:port, _from, state), do: {:reply, state.port, state}
+
+  def handle_call(:recorded_commands, _from, state),
+    do: {:reply, Enum.reverse(state.commands), state}
+
+  def handle_call({:mailbox_messages, box}, _from, state),
+    do: {:reply, Map.get(state.mailboxes, box, []), state}
+
+  def handle_call({:register_idle, sock}, _from, state) do
+    {:reply, :ok, %{state | idle_sockets: MapSet.put(state.idle_sockets, sock)}}
+  end
+
+  def handle_call({:unregister_idle, sock}, _from, state) do
+    {:reply, :ok, %{state | idle_sockets: MapSet.delete(state.idle_sockets, sock)}}
+  end
+
+  def handle_call({:record_cmd, line}, _from, state) do
+    {:reply, :ok, %{state | commands: [line | state.commands]}}
+  end
+
+  def handle_call(:get_config, _from, state) do
+    {:reply, state, state}
+  end
+
+  def handle_call({:push_message, mailbox, uid, raw, flags}, _from, state) do
+    existing = Map.get(state.mailboxes, mailbox, [])
+
+    updated =
+      existing ++
+        [%{uid: uid, raw: raw, flags: flags, parts: %{"2" => "ATTACHMENT-BYTES-#{uid}"}}]
+
+    mailboxes = Map.put(state.mailboxes, mailbox, updated)
+
+    if mailbox == "INBOX" do
+      count = length(updated)
+
+      for sock <- state.idle_sockets do
+        _ = :gen_tcp.send(sock, "* #{count} EXISTS\r\n")
+      end
+    end
+
+    {:reply, :ok, %{state | mailboxes: mailboxes}}
+  end
+
+  def handle_call({:mutate_mailboxes, fun}, _from, state) do
+    {reply, new_boxes} = fun.(state.mailboxes)
+    {:reply, reply, %{state | mailboxes: new_boxes}}
+  end
+
+  @impl true
+  def terminate(_reason, state) do
+    :gen_tcp.close(state.listen_socket)
+    :ok
+  end
+
+  defp accept_loop(listen_socket, server) do
+    case :gen_tcp.accept(listen_socket) do
+      {:ok, sock} ->
+        spawn_link(fn -> session_loop(sock, server) end)
+        accept_loop(listen_socket, server)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  defp session_loop(sock, server) do
+    cfg = GenServer.call(server, :get_config)
+    caps = Enum.join(cfg.capabilities, " ")
+    :ok = :gen_tcp.send(sock, "* OK [CAPABILITY #{caps}] FakeImap ready\r\n")
+    conn_loop(sock, server, %{selected: nil, idling_tag: nil, buffer: <<>>})
+  end
+
+  defp conn_loop(sock, server, sess) do
+    case next_line(sock, sess.buffer) do
+      {:ok, line, rest_buf} ->
+        sess = %{sess | buffer: rest_buf}
+
+        if sess.idling_tag && String.upcase(String.trim(line)) == "DONE" do
+          GenServer.call(server, {:unregister_idle, sock})
+          :ok = :gen_tcp.send(sock, "#{sess.idling_tag} OK IDLE terminated\r\n")
+          conn_loop(sock, server, %{sess | idling_tag: nil})
+        else
+          GenServer.call(server, {:record_cmd, line})
+
+          case handle_client_line(sock, server, sess, line) do
+            {:cont, new_sess} -> conn_loop(sock, server, new_sess)
+            :stop -> :gen_tcp.close(sock)
+          end
+        end
+
+      {:error, _} ->
+        GenServer.call(server, {:unregister_idle, sock})
+        :gen_tcp.close(sock)
+    end
+  end
+
+  defp next_line(sock, buf) do
+    case :binary.split(buf, "\r\n") do
+      [line, rest] ->
+        {:ok, line, rest}
+
+      [_incomplete] ->
+        case :gen_tcp.recv(sock, 0, 30_000) do
+          {:ok, chunk} -> next_line(sock, buf <> chunk)
+          {:error, reason} -> {:error, reason}
+        end
+    end
+  end
+
+  defp read_exact(_sock, buf, n) when byte_size(buf) >= n do
+    <<bytes::binary-size(n), rest::binary>> = buf
+    {:ok, bytes, rest}
+  end
+
+  defp read_exact(sock, buf, n) do
+    case :gen_tcp.recv(sock, 0, 10_000) do
+      {:ok, chunk} -> read_exact(sock, buf <> chunk, n)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp handle_client_line(sock, server, sess, line) do
+    [tag, rest] = String.split(line, " ", parts: 2)
+    cfg = GenServer.call(server, :get_config)
+
+    cond do
+      Regex.match?(~r/^CAPABILITY\z/i, rest) ->
+        caps = Enum.join(cfg.capabilities, " ")
+        :ok = :gen_tcp.send(sock, "* CAPABILITY #{caps}\r\n#{tag} OK CAPABILITY completed\r\n")
+        {:cont, sess}
+
+      match = Regex.run(~r/^LOGIN\s+"([^"]+)"\s+"([^"]+)"\z/i, rest) ->
+        [_, u, p] = match
+
+        if u == cfg.expected_user and p == cfg.expected_pass do
+          :ok = :gen_tcp.send(sock, "#{tag} OK LOGIN completed\r\n")
+        else
+          :ok = :gen_tcp.send(sock, "#{tag} NO Invalid credentials\r\n")
+        end
+
+        {:cont, sess}
+
+      match = Regex.run(~r/^(?:SELECT|EXAMINE)\s+"([^"]+)"\z/i, rest) ->
+        [_, box] = match
+        msgs = Map.get(cfg.mailboxes, box, [])
+        uid_next = (Enum.map(msgs, & &1.uid) |> Enum.max(fn -> 0 end)) + 1
+
+        resp = [
+          "* #{length(msgs)} EXISTS\r\n",
+          "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n",
+          "* OK [UIDVALIDITY #{cfg.uid_validity}] UIDs valid\r\n",
+          "* OK [UIDNEXT #{uid_next}] Predicted next UID\r\n",
+          "#{tag} OK [READ-WRITE] SELECT completed\r\n"
+        ]
+
+        :ok = :gen_tcp.send(sock, resp)
+        {:cont, %{sess | selected: box}}
+
+      Regex.match?(~r/^IDLE\z/i, rest) ->
+        GenServer.call(server, {:register_idle, sock})
+        :ok = :gen_tcp.send(sock, "+ idling\r\n")
+        {:cont, %{sess | idling_tag: tag}}
+
+      match = Regex.run(~r/^UID SEARCH UID (\d+):\*$/i, rest) ->
+        [_, min_str] = match
+        min_uid = String.to_integer(min_str)
+        msgs = Map.get(cfg.mailboxes, sess.selected, [])
+        uids = msgs |> Enum.map(& &1.uid) |> Enum.filter(&(&1 >= min_uid)) |> Enum.join(" ")
+        search_line = if uids == "", do: "* SEARCH\r\n", else: "* SEARCH #{uids}\r\n"
+        :ok = :gen_tcp.send(sock, [search_line, "#{tag} OK UID SEARCH completed\r\n"])
+        {:cont, sess}
+
+      Regex.match?(~r/^UID SEARCH ALL$/i, rest) ->
+        msgs = Map.get(cfg.mailboxes, sess.selected, [])
+        uids = msgs |> Enum.map(& &1.uid) |> Enum.join(" ")
+        :ok = :gen_tcp.send(sock, ["* SEARCH #{uids}\r\n", "#{tag} OK UID SEARCH completed\r\n"])
+        {:cont, sess}
+
+      match = Regex.run(~r/^UID FETCH ([0-9,:]+)\s+\((.+)\)\z/i, rest) ->
+        [_, uid_set, items_str] = match
+        wanted = parse_uid_set(uid_set)
+        msgs = Map.get(cfg.mailboxes, sess.selected, [])
+
+        msgs
+        |> Enum.with_index(1)
+        |> Enum.filter(fn {m, _idx} -> m.uid in wanted end)
+        |> Enum.each(fn {m, seq} ->
+          flags = Enum.join(m.flags, " ")
+
+          cond do
+            part_match = Regex.run(~r/BODY\.PEEK\[([0-9.]+)\]/i, items_str) ->
+              [_, part_num] = part_match
+              payload = Map.get(m.parts || %{}, part_num, "")
+              head = "* #{seq} FETCH (UID #{m.uid} BODY[#{part_num}] {#{byte_size(payload)}}\r\n"
+              # Deliberately split literal across two writes to exercise streaming framing!
+              :ok = :gen_tcp.send(sock, head)
+              :ok = :gen_tcp.send(sock, [payload, ")\r\n"])
+
+            String.contains?(String.upcase(items_str), "BODY.PEEK[]") ->
+              payload = m.raw
+
+              head =
+                "* #{seq} FETCH (UID #{m.uid} FLAGS (#{flags}) RFC822.SIZE #{byte_size(payload)} INTERNALDATE \"02-Dec-2026 17:00:00 +0000\" BODY[] {#{byte_size(payload)}}\r\n"
+
+              half = div(byte_size(payload), 2)
+              <<p1::binary-size(half), p2::binary>> = payload
+              :ok = :gen_tcp.send(sock, [head, p1])
+              Process.sleep(5)
+              :ok = :gen_tcp.send(sock, [p2, ")\r\n"])
+
+            true ->
+              :ok = :gen_tcp.send(sock, "* #{seq} FETCH (UID #{m.uid} FLAGS (#{flags}))\r\n")
+          end
+        end)
+
+        :ok = :gen_tcp.send(sock, "#{tag} OK UID FETCH completed\r\n")
+        {:cont, sess}
+
+      match = Regex.run(~r/^UID STORE ([0-9,]+)\s+(\+|-)?FLAGS\.SILENT\s+\(([^)]*)\)\z/i, rest) ->
+        [_, uid_set, sign, raw_flags] = match
+        wanted = parse_uid_set(uid_set)
+        delta_flags = String.split(raw_flags, ~r/\s+/, trim: true)
+
+        GenServer.call(
+          server,
+          {:mutate_mailboxes,
+           fn boxes ->
+             updated =
+               Map.update(boxes, sess.selected, [], fn list ->
+                 Enum.map(list, fn m ->
+                   if m.uid in wanted do
+                     new_f =
+                       case sign do
+                         "+" -> Enum.uniq(m.flags ++ delta_flags)
+                         "-" -> m.flags -- delta_flags
+                         _ -> delta_flags
+                       end
+
+                     %{m | flags: new_f}
+                   else
+                     m
+                   end
+                 end)
+               end)
+
+             {:ok, updated}
+           end}
+        )
+
+        :ok = :gen_tcp.send(sock, "#{tag} OK UID STORE completed\r\n")
+        {:cont, sess}
+
+      match = Regex.run(~r/^UID MOVE ([0-9,]+)\s+"([^"]+)"\z/i, rest) ->
+        [_, uid_set, dest] = match
+        wanted = parse_uid_set(uid_set)
+        move_between(server, sess.selected, dest, wanted, true)
+        :ok = :gen_tcp.send(sock, "#{tag} OK UID MOVE completed\r\n")
+        {:cont, sess}
+
+      match = Regex.run(~r/^UID COPY ([0-9,]+)\s+"([^"]+)"\z/i, rest) ->
+        [_, uid_set, dest] = match
+        wanted = parse_uid_set(uid_set)
+        move_between(server, sess.selected, dest, wanted, false)
+        :ok = :gen_tcp.send(sock, "#{tag} OK UID COPY completed\r\n")
+        {:cont, sess}
+
+      Regex.match?(~r/^(?:UID )?EXPUNGE/i, rest) ->
+        GenServer.call(
+          server,
+          {:mutate_mailboxes,
+           fn boxes ->
+             updated =
+               Map.update(boxes, sess.selected, [], fn list ->
+                 Enum.reject(list, &("\\Deleted" in &1.flags))
+               end)
+
+             {:ok, updated}
+           end}
+        )
+
+        :ok = :gen_tcp.send(sock, "#{tag} OK EXPUNGE completed\r\n")
+        {:cont, sess}
+
+      match = Regex.run(~r/^APPEND\s+"([^"]+)"(?:\s+\(([^)]*)\))?\s+\{(\d+)\}\z/i, rest) ->
+        [_, box, raw_flags, len_str] = match
+        len = String.to_integer(len_str)
+        :ok = :gen_tcp.send(sock, "+ Ready for literal\r\n")
+        {:ok, raw_msg, after_lit} = read_exact(sock, sess.buffer, len)
+        {:ok, _crlf, remaining_buf} = next_line(sock, after_lit)
+        flags = String.split(raw_flags || "", ~r/\s+/, trim: true)
+
+        GenServer.call(
+          server,
+          {:mutate_mailboxes,
+           fn boxes ->
+             cur = Map.get(boxes, box, [])
+             next_uid = (Enum.map(cur, & &1.uid) |> Enum.max(fn -> 0 end)) + 1
+             entry = %{uid: next_uid, raw: raw_msg, flags: flags, parts: %{}}
+             {:ok, Map.put(boxes, box, cur ++ [entry])}
+           end}
+        )
+
+        :ok = :gen_tcp.send(sock, "#{tag} OK APPEND completed\r\n")
+        {:cont, %{sess | buffer: remaining_buf}}
+
+      Regex.match?(~r/^LOGOUT\z/i, rest) ->
+        :ok = :gen_tcp.send(sock, "* BYE Logging out\r\n#{tag} OK LOGOUT completed\r\n")
+        :stop
+
+      true ->
+        :ok = :gen_tcp.send(sock, "#{tag} BAD Unknown command\r\n")
+        {:cont, sess}
+    end
+  end
+
+  defp move_between(server, src, dest, wanted, remove_from_src?) do
+    GenServer.call(
+      server,
+      {:mutate_mailboxes,
+       fn boxes ->
+         src_msgs = Map.get(boxes, src, [])
+         moving = Enum.filter(src_msgs, &(&1.uid in wanted))
+         dest_msgs = Map.get(boxes, dest, []) ++ moving
+
+         boxes =
+           if remove_from_src? do
+             Map.put(boxes, src, Enum.reject(src_msgs, &(&1.uid in wanted)))
+           else
+             boxes
+           end
+           |> Map.put(dest, dest_msgs)
+
+         {:ok, boxes}
+       end}
+    )
+  end
+
+  defp parse_uid_set(str) do
+    str
+    |> String.split(",", trim: true)
+    |> Enum.flat_map(fn part ->
+      case String.split(part, ":") do
+        [a, b] -> Enum.to_list(String.to_integer(a)..String.to_integer(b))
+        [a] -> [String.to_integer(a)]
+      end
+    end)
+    |> MapSet.new()
+  end
+end

@@ -1,0 +1,180 @@
+defmodule Cennad.Runtime.ImapCommandWorker do
+  @moduledoc """
+  On-demand per-account `GenServer` executing batched `BODY.PEEK[]` hydrations,
+  partial MIME attachment fetches (`BODY.PEEK[part]`), flag updates, `UID MOVE` to `Junk`,
+  and `APPEND` without interrupting `ImapIdleWorker`.
+
+  - Opens an upstream socket lazily on first command and closes it after inactivity.
+  - Sets `Process.flag(:sensitive, true)` so crash dumps never contain plaintext mail or secrets.
+  - Returns `:hibernate` after every payload-bearing call so transient email buffers are
+    garbage-collected off the BEAM process heap immediately.
+  """
+  use GenServer
+
+  alias Cennad.IMAP.{Client, Transport}
+  alias Cennad.Runtime
+
+  @default_inactivity_ms :timer.minutes(2)
+
+  def start_link(%{user_id: user_id, account_id: account_id} = config) do
+    GenServer.start_link(
+      __MODULE__,
+      config,
+      name: Runtime.via({:imap_cmd, user_id, account_id})
+    )
+  end
+
+  @impl true
+  def init(config) do
+    Process.flag(:sensitive, true)
+
+    state = %{
+      user_id: config.user_id,
+      account_id: config.account_id,
+      host: config.imap_host,
+      port: config.imap_port,
+      username: config.username,
+      password: config.password,
+      transport: Map.get(config, :transport, Transport.SSL),
+      connect_opts: Map.get(config, :connect_opts, []),
+      inactivity_ms: Map.get(config, :inactivity_ms, @default_inactivity_ms),
+      client: nil,
+      idle_timer_ref: nil
+    }
+
+    {:ok, state, :hibernate}
+  end
+
+  @impl true
+  def handle_call({op, caller_user_id, _args}, _from, %{user_id: owner_id} = state)
+      when caller_user_id != owner_id and is_atom(op) do
+    {:reply, {:error, :unauthorized_tenant}, state, :hibernate}
+  end
+
+  def handle_call({:hydrate, _user_id, {mailbox, uids, items}}, _from, state) do
+    run_with_mailbox(state, mailbox, fn client ->
+      Client.uid_fetch(client, uids, items)
+    end)
+  end
+
+  def handle_call({:fetch_part, _user_id, {mailbox, uid, part_spec}}, _from, state) do
+    section = "BODY.PEEK[#{part_spec}]"
+    norm_key = "BODY[#{String.upcase(part_spec)}]"
+
+    run_with_mailbox(state, mailbox, fn client ->
+      case Client.uid_fetch(client, [uid], ["UID", section]) do
+        {:ok, client, [msg | _]} ->
+          {:ok, client, get_in(msg, [:bodies, norm_key])}
+
+        {:ok, client, []} ->
+          {:ok, client, nil}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end)
+  end
+
+  def handle_call({:store_flags, _user_id, {mailbox, uids, mode, flags}}, _from, state) do
+    run_with_mailbox(state, mailbox, fn client ->
+      case Client.uid_store_flags(client, uids, mode, flags) do
+        {:ok, client} -> {:ok, client, :ok}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  def handle_call({:move_uids, _user_id, {source_mailbox, uids, dest_mailbox}}, _from, state) do
+    run_with_mailbox(state, source_mailbox, fn client ->
+      case Client.uid_move(client, uids, dest_mailbox) do
+        {:ok, client} -> {:ok, client, :ok}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  def handle_call({:append, _user_id, {mailbox, flags, raw_rfc5322}}, _from, state) do
+    with {:ok, client, state} <- ensure_connected(state),
+         {:ok, client} <- Client.append(client, mailbox, flags, raw_rfc5322) do
+      {:reply, :ok, bump_inactivity_timer(%{state | client: client}), :hibernate}
+    else
+      {:error, reason} ->
+        {:reply, {:error, reason}, reset_connection(state), :hibernate}
+    end
+  end
+
+  def handle_call({:connected?, _user_id, _}, _from, state) do
+    {:reply, {:ok, not is_nil(state.client)}, state, :hibernate}
+  end
+
+  @impl true
+  def handle_info(:inactivity_timeout, %{client: %Client{} = client} = state) do
+    Client.close(client)
+    {:noreply, %{state | client: nil, idle_timer_ref: nil}, :hibernate}
+  end
+
+  def handle_info(:inactivity_timeout, state) do
+    {:noreply, %{state | idle_timer_ref: nil}, :hibernate}
+  end
+
+  def handle_info({closed_tag, socket}, %{client: %Client{socket: socket}} = state)
+      when closed_tag in [:ssl_closed, :tcp_closed] do
+    {:noreply, reset_connection(state), :hibernate}
+  end
+
+  def handle_info(_other, state), do: {:noreply, state, :hibernate}
+
+  @impl true
+  def terminate(_reason, %{client: %Client{} = client}) do
+    Client.close(client)
+    :ok
+  end
+
+  def terminate(_reason, _state), do: :ok
+
+  # Helpers
+
+  defp run_with_mailbox(state, mailbox, fun) do
+    with {:ok, client, state} <- ensure_connected(state),
+         {:ok, client} <- ensure_selected(client, mailbox),
+         {:ok, client, result} <- fun.(client) do
+      {:reply, {:ok, result}, bump_inactivity_timer(%{state | client: client}), :hibernate}
+    else
+      {:error, reason} ->
+        {:reply, {:error, reason}, reset_connection(state), :hibernate}
+    end
+  end
+
+  defp ensure_connected(%{client: %Client{} = client} = state), do: {:ok, client, state}
+
+  defp ensure_connected(state) do
+    opts =
+      [host: state.host, port: state.port, transport: state.transport] ++ state.connect_opts
+
+    with {:ok, client} <- Client.connect(opts),
+         {:ok, client} <- Client.login(client, state.username, state.password) do
+      {:ok, client, %{state | client: client}}
+    end
+  end
+
+  defp ensure_selected(%Client{selected_mailbox: mailbox} = client, mailbox), do: {:ok, client}
+
+  defp ensure_selected(client, mailbox) do
+    case Client.select(client, mailbox) do
+      {:ok, client, _info} -> {:ok, client}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp bump_inactivity_timer(state) do
+    if state.idle_timer_ref, do: Process.cancel_timer(state.idle_timer_ref)
+    ref = Process.send_after(self(), :inactivity_timeout, state.inactivity_ms)
+    %{state | idle_timer_ref: ref}
+  end
+
+  defp reset_connection(state) do
+    if state.idle_timer_ref, do: Process.cancel_timer(state.idle_timer_ref)
+    if state.client, do: Client.close(state.client)
+    %{state | client: nil, idle_timer_ref: nil}
+  end
+end

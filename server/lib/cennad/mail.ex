@@ -1,0 +1,208 @@
+defmodule Cennad.Mail do
+  @moduledoc """
+  Tenant-isolated operations for IMAP mail accounts, structured/custom categories,
+  message metadata delta sync, trusted contacts, and vector few-shot triage memory.
+  """
+  import Ecto.Query
+
+  alias Cennad.Accounts
+  alias Cennad.Mail.{Category, MailAccount, Message}
+  alias Cennad.Privacy.{BlockingRule, TrackerDetection}
+  alias Cennad.Repo
+  alias Cennad.Triage.{TriageExample, TriagePlaybook, TrustedContact}
+  alias Cennad.Vault
+
+  @spec list_mail_accounts(Ecto.UUID.t()) :: [MailAccount.t()]
+  def list_mail_accounts(user_id) do
+    MailAccount
+    |> order_by([a], asc: a.inserted_at)
+    |> Repo.all(user_id: user_id)
+  end
+
+  @spec get_mail_account(Ecto.UUID.t(), Ecto.UUID.t()) :: MailAccount.t() | nil
+  def get_mail_account(user_id, account_id) do
+    Repo.get(MailAccount, account_id, user_id: user_id)
+  end
+
+  @spec create_mail_account(Ecto.UUID.t(), map()) ::
+          {:ok, MailAccount.t()} | {:error, Ecto.Changeset.t()}
+  def create_mail_account(user_id, attrs) when is_map(attrs) do
+    %MailAccount{}
+    |> MailAccount.changeset(Map.put(attrs, :user_id, user_id))
+    |> Repo.insert(user_id: user_id)
+  end
+
+  @spec list_categories(Ecto.UUID.t()) :: [Category.t()]
+  def list_categories(user_id) do
+    Category
+    |> order_by([c], asc: c.sort_order, asc: c.name)
+    |> Repo.all(user_id: user_id)
+  end
+
+  @spec get_category_by_slug(Ecto.UUID.t(), String.t()) :: Category.t() | nil
+  def get_category_by_slug(user_id, slug) when is_binary(slug) do
+    Category
+    |> where([c], c.slug == ^slug)
+    |> Repo.one(user_id: user_id)
+  end
+
+  @spec create_category(Ecto.UUID.t(), map()) ::
+          {:ok, Category.t()} | {:error, Ecto.Changeset.t()}
+  def create_category(user_id, attrs) when is_map(attrs) do
+    %Category{}
+    |> Category.changeset(attrs |> Map.put(:user_id, user_id) |> Map.put(:is_system, false))
+    |> Repo.insert(user_id: user_id)
+  end
+
+  @doc """
+  Upserts message envelope + triage metadata (never body content) and stamps a new
+  per-user `sync_seq` so connected devices pick up the delta immediately.
+  """
+  @spec upsert_message_metadata(Ecto.UUID.t(), map()) ::
+          {:ok, Message.t()} | {:error, Ecto.Changeset.t()}
+  def upsert_message_metadata(user_id, attrs) when is_map(attrs) do
+    Repo.transaction(fn ->
+      seq = Accounts.next_sync_seq!(user_id)
+
+      full_attrs =
+        attrs
+        |> Map.drop([:body, :raw_body, :html, :text, "body", "raw_body", "html", "text"])
+        |> Map.put(:user_id, user_id)
+        |> Map.put(:sync_seq, seq)
+
+      existing =
+        from(m in Message,
+          where:
+            m.account_id == ^fetch_attr!(full_attrs, :account_id) and
+              m.mailbox == ^fetch_attr!(full_attrs, :mailbox) and
+              m.uid_validity == ^fetch_attr!(full_attrs, :uid_validity) and
+              m.uid == ^fetch_attr!(full_attrs, :uid)
+        )
+        |> Repo.one(user_id: user_id)
+
+      target = existing || %Message{}
+
+      case target |> Message.changeset(full_attrs) |> Repo.insert_or_update(user_id: user_id) do
+        {:ok, msg} -> msg
+        {:error, cs} -> Repo.rollback(cs)
+      end
+    end)
+  end
+
+  @spec list_changes_since(Ecto.UUID.t(), non_neg_integer(), keyword()) :: [Message.t()]
+  def list_changes_since(user_id, since_seq, opts \\ []) when is_integer(since_seq) do
+    limit = Keyword.get(opts, :limit, 250)
+
+    from(m in Message,
+      where: m.sync_seq > ^since_seq,
+      order_by: [asc: m.sync_seq],
+      limit: ^limit
+    )
+    |> Repo.all(user_id: user_id)
+  end
+
+  @spec trust_contact(Ecto.UUID.t(), String.t(), String.t()) ::
+          {:ok, TrustedContact.t()} | {:error, Ecto.Changeset.t()}
+  def trust_contact(user_id, email, source \\ "sent") when is_binary(email) do
+    now = DateTime.utc_now()
+    hash = Vault.blind_index("trusted_contact", email)
+
+    case Repo.one(from(tc in TrustedContact, where: tc.email_hash == ^hash), user_id: user_id) do
+      %TrustedContact{} = existing ->
+        existing
+        |> TrustedContact.changeset(%{last_seen_at: now})
+        |> Repo.update(user_id: user_id)
+
+      nil ->
+        %TrustedContact{}
+        |> TrustedContact.changeset(%{
+          user_id: user_id,
+          encrypted_email: email,
+          source: source,
+          last_seen_at: now
+        })
+        |> Repo.insert(user_id: user_id)
+    end
+  end
+
+  @spec trusted_contact?(Ecto.UUID.t(), String.t()) :: boolean()
+  def trusted_contact?(user_id, email) when is_binary(email) do
+    hash = Vault.blind_index("trusted_contact", email)
+
+    from(tc in TrustedContact, where: tc.email_hash == ^hash)
+    |> Repo.exists?(user_id: user_id)
+  end
+
+  @spec record_triage_example(Ecto.UUID.t(), map()) ::
+          {:ok, TriageExample.t()} | {:error, Ecto.Changeset.t()}
+  def record_triage_example(user_id, attrs) when is_map(attrs) do
+    %TriageExample{}
+    |> TriageExample.changeset(Map.put(attrs, :user_id, user_id))
+    |> Repo.insert(user_id: user_id)
+  end
+
+  @spec similar_triage_examples(Ecto.UUID.t(), [float()], keyword()) :: [
+          %{example: TriageExample.t(), similarity: float()}
+        ]
+  def similar_triage_examples(user_id, query_embedding, opts \\ [])
+      when is_list(query_embedding) do
+    limit = Keyword.get(opts, :limit, 5)
+    verdict = Keyword.get(opts, :verdict)
+
+    base =
+      if verdict do
+        from(te in TriageExample, where: te.verdict == ^verdict)
+      else
+        from(te in TriageExample)
+      end
+
+    base
+    |> Repo.all(user_id: user_id)
+    |> Enum.map(fn ex ->
+      %{
+        example: ex,
+        similarity: Vault.Vector.cosine_similarity(query_embedding, ex.encrypted_embedding)
+      }
+    end)
+    |> Enum.sort_by(& &1.similarity, :desc)
+    |> Enum.take(limit)
+  end
+
+  @spec record_tracker_detections(Ecto.UUID.t(), Ecto.UUID.t(), [map()]) :: non_neg_integer()
+  def record_tracker_detections(user_id, message_id, detections) when is_list(detections) do
+    Enum.reduce(detections, 0, fn attrs, count ->
+      full =
+        attrs
+        |> Map.put(:user_id, user_id)
+        |> Map.put(:message_id, message_id)
+
+      case %TrackerDetection{}
+           |> TrackerDetection.changeset(full)
+           |> Repo.insert(user_id: user_id) do
+        {:ok, _} -> count + 1
+        {:error, _} -> count
+      end
+    end)
+  end
+
+  @spec create_blocking_rule(Ecto.UUID.t(), map()) ::
+          {:ok, BlockingRule.t()} | {:error, Ecto.Changeset.t()}
+  def create_blocking_rule(user_id, attrs) when is_map(attrs) do
+    %BlockingRule{}
+    |> BlockingRule.changeset(Map.put(attrs, :user_id, user_id))
+    |> Repo.insert(user_id: user_id)
+  end
+
+  @spec latest_playbook(Ecto.UUID.t()) :: TriagePlaybook.t() | nil
+  def latest_playbook(user_id) do
+    from(p in TriagePlaybook, order_by: [desc: p.version], limit: 1)
+    |> Repo.one(user_id: user_id)
+  end
+
+  defp fetch_attr!(map, key) do
+    case Map.fetch(map, key) do
+      {:ok, val} -> val
+      :error -> Map.fetch!(map, Atom.to_string(key))
+    end
+  end
+end
