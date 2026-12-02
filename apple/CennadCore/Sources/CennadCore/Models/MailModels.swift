@@ -565,22 +565,47 @@ public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, Fetchab
     /// or only includes a tiny `"View in browser"` stub `text/plain` part (never falling back to the
     /// 200-char list `preview` unless neither body exists).
     public var readablePlainTextBody: String {
-        let trimmedPlain = (textPlain ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPlain = (textPlain ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedPlain: String = {
+            guard !rawPlain.isEmpty else { return "" }
+            if rawPlain.range(of: #"<\s*(?i:!doctype|html|head|body|style|table|div|p|br|span)\b"#, options: .regularExpression) != nil {
+                return HardenedHTMLBuilder.extractPlainText(fromHTML: rawPlain)
+            }
+            return rawPlain
+        }()
+
         let htmlFallback: String = {
             guard let html = htmlSanitized, !html.isEmpty else { return "" }
             return HardenedHTMLBuilder.extractPlainText(fromHTML: html)
         }()
 
-        if !trimmedPlain.isEmpty {
-            if trimmedPlain.count < 120 && htmlFallback.count > trimmedPlain.count * 3 {
+        if !normalizedPlain.isEmpty {
+            if normalizedPlain.count < 120 && htmlFallback.count > normalizedPlain.count * 3 {
                 return htmlFallback
             }
-            return trimmedPlain
+            return normalizedPlain
         }
         if !htmlFallback.isEmpty {
             return htmlFallback
         }
-        return preview
+        return HardenedHTMLBuilder.cleanInlineText(preview)
+    }
+
+    public var cleanSubject: String {
+        let cleaned = HardenedHTMLBuilder.cleanInlineText(subject)
+        return cleaned.isEmpty ? "(No Subject)" : cleaned
+    }
+
+    public var cleanListPreview: String {
+        let base: String
+        if isHydrated {
+            base = readablePlainTextBody
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            base = HardenedHTMLBuilder.cleanInlineText(preview)
+        }
+        return String(base.prefix(240))
     }
 
     public static func fromWire(_ dto: MessageWireDTO, existingBody: StoredMessage? = nil) throws -> StoredMessage {

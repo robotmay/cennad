@@ -529,7 +529,7 @@ defmodule Cennad.MIME do
     subject =
       case first_header(header_map, "subject") do
         nil -> "(No Subject)"
-        raw -> decode_header_value(raw)
+        raw -> raw |> decode_header_value() |> clean_inline_header_text()
       end
 
     from_addrs =
@@ -596,7 +596,23 @@ defmodule Cennad.MIME do
   end
 
   defp resolve_effective_plain_text(raw_text_plain, html_raw) do
-    trimmed_plain = if is_binary(raw_text_plain), do: String.trim(raw_text_plain), else: ""
+    trimmed_plain =
+      case raw_text_plain do
+        bin when is_binary(bin) ->
+          trimmed = String.trim(bin)
+
+          if Regex.match?(
+               ~r/<\s*(?:!doctype|html|head|body|style|table|div|p|br|span)\b/i,
+               trimmed
+             ) do
+            html_to_plain_text(trimmed)
+          else
+            trimmed
+          end
+
+        _ ->
+          ""
+      end
 
     html_plain =
       if is_binary(html_raw) and String.trim(html_raw) != "" do
@@ -609,13 +625,13 @@ defmodule Cennad.MIME do
       trimmed_plain != "" and
           not (String.length(trimmed_plain) < 120 and
                    String.length(html_plain) > String.length(trimmed_plain) * 3) ->
-        raw_text_plain
+        trimmed_plain
 
       html_plain != "" ->
         html_plain
 
       trimmed_plain != "" ->
-        raw_text_plain
+        trimmed_plain
 
       true ->
         nil
@@ -624,13 +640,22 @@ defmodule Cennad.MIME do
 
   @doc """
   Extracts full, structured plain text from an HTML body (preserving paragraph/line breaks
-  and stripping `<style>`/`<script>`/`<head>` blocks without truncating length).
+  and stripping comments + `<style>`/`<script>`/`<title>`/`<head>` blocks without truncating length).
   """
   @spec html_to_plain_text(String.t()) :: String.t()
   def html_to_plain_text(html_raw) when is_binary(html_raw) do
     cleaned_html =
       html_raw
-      |> String.replace(~r/<(?:style|script|head)\b[^>]*>[\s\S]*?<\/(?:style|script|head)>/i, "")
+      |> String.replace(~r/<!--[\s\S]*?-->/, "")
+      |> strip_paired_non_visible_tags([
+        "style",
+        "script",
+        "title",
+        "noscript",
+        "xml",
+        "svg",
+        "head"
+      ])
       |> String.replace(~r/<br\s*\/?>/i, "\n")
       |> String.replace(~r/<li\b[^>]*>/i, "\n• ")
       |> String.replace(~r/<\/(?:td|th)>/i, "  ")
@@ -643,7 +668,7 @@ defmodule Cennad.MIME do
       case Floki.parse_document(cleaned_html) do
         {:ok, tree} ->
           tree
-          |> Floki.filter_out("style, script, head")
+          |> Floki.filter_out("style, script, title, noscript, xml, svg, head")
           |> Floki.text()
 
         _ ->
@@ -660,6 +685,26 @@ defmodule Cennad.MIME do
     |> String.trim()
   end
 
+  defp strip_paired_non_visible_tags(html, tags) do
+    Enum.reduce(tags, html, fn tag, acc ->
+      {:ok, re} = Regex.compile("<#{tag}\\b[^>]*>[\\s\\S]*?<\\/#{tag}>", "i")
+      Regex.replace(re, acc, "")
+    end)
+  end
+
+  defp clean_inline_header_text(val) when is_binary(val) do
+    cleaned =
+      if Regex.match?(~r/<\/?[a-z][a-z0-9]*\b[^>]*>|&(?:#\d+|#x[0-9a-f]+|[a-z]+);/i, val) do
+        html_to_plain_text(val)
+      else
+        val
+      end
+      |> String.replace(~r/\s+/, " ")
+      |> String.trim()
+
+    if cleaned == "", do: "(No Subject)", else: cleaned
+  end
+
   defp build_preview(text_plain, html_raw) do
     source =
       cond do
@@ -667,12 +712,7 @@ defmodule Cennad.MIME do
           text_plain
 
         is_binary(html_raw) and String.trim(html_raw) != "" ->
-          html_raw
-          |> Floki.parse_document()
-          |> case do
-            {:ok, tree} -> Floki.text(tree, sep: " ")
-            _ -> String.replace(html_raw, ~r/<[^>]+>/, " ")
-          end
+          html_to_plain_text(html_raw)
 
         true ->
           ""

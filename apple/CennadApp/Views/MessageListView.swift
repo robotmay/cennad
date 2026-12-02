@@ -175,17 +175,11 @@ private struct MessageRowView: View {
     }
 
     private var displaySubject: String {
-        let trimmed = message.subject.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "(No Subject)" : trimmed
+        message.cleanSubject
     }
 
     private var displayBlurb: String {
-        let p = message.preview.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !p.isEmpty { return p }
-        guard let plain = message.textPlain else { return "" }
-        return plain
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        message.cleanListPreview
     }
 
     private var formattedTimestamp: String {

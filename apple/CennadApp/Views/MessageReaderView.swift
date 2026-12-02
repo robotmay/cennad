@@ -379,7 +379,7 @@ private struct MessageHeaderView: View {
             }
 
             // Tier 2: Full-Width Subject Headline
-            Text(message.subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(No Subject)" : message.subject)
+            Text(message.cleanSubject)
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)

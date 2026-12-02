@@ -246,15 +246,19 @@ defmodule Cennad.MimeAndProvenanceTest do
       assert MIME.decode_fetched_part(raw_part_b64, part_mime_hdr, nil) == "PDF-BINARY-BYTES"
 
       long_html_only =
-        "From: Shop <shop@example.com>\r\nTo: alex@cennad.example\r\nSubject: Order\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" <>
-          "<html><head><style>.x{color:red}</style></head><body><p>" <>
+        "From: Shop <shop@example.com>\r\nTo: alex@cennad.example\r\nSubject: <b>Order &amp; Receipt</b>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" <>
+          "<html><head><title>Template</title><style>.x{color:red}</style><!--[if mso]><style>.mso{width:600px}</style><![endif]--><style>.second{margin:0}</style></head><body><p>" <>
           String.duplicate("Full paragraph text without 200-char truncation. ", 12) <>
           "</p><p>Final footer line.</p></body></html>"
 
       parsed_html_only = MIME.parse(long_html_only)
+      assert parsed_html_only.envelope.subject == "Order & Receipt"
       assert String.length(parsed_html_only.text_plain) > 500
       assert parsed_html_only.text_plain =~ "Final footer line."
       refute parsed_html_only.text_plain =~ ".x{color:red}"
+      refute parsed_html_only.text_plain =~ ".second{margin:0}"
+      refute parsed_html_only.envelope.preview =~ ".second"
+      refute parsed_html_only.envelope.preview =~ "{"
     end
   end
 end

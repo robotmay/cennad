@@ -179,13 +179,19 @@ public enum HardenedHTMLBuilder {
         guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
 
         var s = html
-        // Remove <style>, <script>, and <head> blocks if any remain
-        s = s.replacingOccurrences(
-            of: #"<(?i:style|script|head)\b[^>]*>[\s\S]*?</(?i:style|script|head)>"#,
-            with: "",
-            options: .regularExpression
-        )
-        // Line and block breaks
+        // 1. Remove HTML comments (including Outlook <!--[if mso]>...<![endif]--> blocks)
+        s = s.replacingOccurrences(of: #"<!--[\s\S]*?-->"#, with: "", options: .regularExpression)
+
+        // 2. Remove each non-visible element strictly paired with its own closing tag before <head>
+        for tag in ["style", "script", "title", "noscript", "xml", "svg", "head"] {
+            s = s.replacingOccurrences(
+                of: "<(?i:\(tag))\\b[^>]*>[\\s\\S]*?</(?i:\(tag))>",
+                with: "",
+                options: .regularExpression
+            )
+        }
+
+        // 3. Line and block breaks
         s = s.replacingOccurrences(of: #"<(?i:br)\s*/?>"#, with: "\n", options: .regularExpression)
         s = s.replacingOccurrences(of: #"<(?i:hr)\b[^>]*>"#, with: "\n────────────────────\n", options: .regularExpression)
         s = s.replacingOccurrences(of: #"<(?i:li)\b[^>]*>"#, with: "\n• ", options: .regularExpression)
@@ -195,7 +201,7 @@ public enum HardenedHTMLBuilder {
             with: "\n\n",
             options: .regularExpression
         )
-        // Strip remaining tags
+        // 4. Strip remaining tags and decode entities
         s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
         s = decodeHTMLEntities(s)
 
@@ -212,6 +218,15 @@ public enum HardenedHTMLBuilder {
         return lines
             .joined(separator: "\n")
             .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Cleans a single-line header or snippet (stripping any stray HTML tags/entities and collapsing whitespace).
+    public static func cleanInlineText(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        let plain = extractPlainText(fromHTML: raw)
+        return plain
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
