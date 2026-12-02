@@ -77,38 +77,18 @@ struct MessageReaderView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ProvenanceHeaderBanner(
+            MessageHeaderView(
                 engine: engine,
                 message: message,
                 hasHTMLBody: hasHTMLBody,
+                showingPlainText: showingPlainText,
+                hasUnloadedRemoteImages: message.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
                 preferPlainText: effectivePlainTextBinding,
                 showDetails: $showProvenanceDetails,
                 unsubscribeStatus: $unsubscribeStatus
             )
 
             Divider()
-
-            // Remote content image gate
-            if message.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText {
-                HStack(spacing: 10) {
-                    Image(systemName: "eye.slash")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(.secondary)
-                    Text("\(message.remoteImageCount) remote image(s) blocked to hide your IP.")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Load via Blind Proxy") {
-                        Task { await engine.loadRemoteImages(for: message.id) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 9)
-                .background(.quaternary.opacity(0.35))
-                Divider()
-            }
 
             // Body + Inline Attachments Reader
             Group {
@@ -305,12 +285,14 @@ struct MessageReaderView: View {
     }
 }
 
-// MARK: - Provenance & Message Viewer Header (with HTML / Plain Text Toggle)
+// MARK: - Apple Mail-Style Message Header & Compact Trust Bar
 
-private struct ProvenanceHeaderBanner: View {
+private struct MessageHeaderView: View {
     @Bindable var engine: SyncEngine
     let message: StoredMessage
     let hasHTMLBody: Bool
+    let showingPlainText: Bool
+    let hasUnloadedRemoteImages: Bool
     @Binding var preferPlainText: Bool
     @Binding var showDetails: Bool
     @Binding var unsubscribeStatus: String?
@@ -325,199 +307,230 @@ private struct ProvenanceHeaderBanner: View {
     }()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Subject + HTML / Plain Text Segmented Toggle
+        VStack(alignment: .leading, spacing: 12) {
+            // Tier 1: Sender Monogram + Identity (From / To) on left, Date & Unsubscribe on right
             HStack(alignment: .top, spacing: 12) {
-                Text(message.subject.isEmpty ? "(No Subject)" : message.subject)
-                    .font(.system(size: 20, weight: .semibold))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                SenderAvatarCircle(name: message.fromName, email: message.fromAddress)
 
-                Picker("Format", selection: $preferPlainText) {
-                    Text("HTML").tag(false)
-                    Text("Plain Text").tag(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(primarySenderLabel)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                            .textSelection(.enabled)
+
+                        if let secondaryEmail = secondarySenderAddress {
+                            Text(secondaryEmail)
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if let unsub = message.unsubscribeInfo, unsub.oneClick == true {
+                            if let status = unsubscribeStatus {
+                                Text(status)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            } else {
+                                Button("Unsubscribe") {
+                                    Task {
+                                        do {
+                                            try await engine.triggerOneClickUnsubscribe(messageId: message.id)
+                                            unsubscribeStatus = "Unsubscribed"
+                                        } catch {
+                                            unsubscribeStatus = "Unsubscribe failed"
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .fixedSize()
+                                .help("Send RFC 8058 One-Click List-Unsubscribe request via server")
+
+                                Text("·")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+
+                        Text(Self.detailDateFormatter.string(from: message.receivedAt))
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+
+                    if !recipientSummaryLine.isEmpty {
+                        Text(recipientSummaryLine)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .textSelection(.enabled)
+                    }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .fixedSize()
-                .disabled(!hasHTMLBody)
-                .help(
-                    hasHTMLBody
-                        ? "Toggle HTML or Plain Text (saved as default for \(message.fromAddress))"
-                        : "This message was sent as plain text only"
-                )
             }
 
-            // True Origin Row: Display name + raw address + timestamp + verified origin pill
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                if let name = message.fromName, !name.isEmpty {
-                    Text(name)
-                        .font(.system(size: 15, weight: .semibold))
-                }
-                Text("<\(message.fromAddress)>")
-                    .font(.system(size: 14, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+            // Tier 2: Full-Width Subject Headline
+            Text(message.subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(No Subject)" : message.subject)
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Spacer(minLength: 8)
-
-                Text(Self.detailDateFormatter.string(from: message.receivedAt))
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-
+            // Tier 3: Unified Security Pills (left) + HTML/Plain Text Toggle (right)
+            HStack(spacing: 8) {
                 Button {
-                    showDetails.toggle()
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showDetails.toggle()
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         ProvenanceTrustDot(trustLevel: prov.trustLevel)
-                        Text(trustLabel)
-                            .font(.system(size: 13, weight: .medium))
+                        Text(compactTrustSummary)
+                            .font(.system(size: 12.5, weight: .medium))
+                        Image(systemName: showDetails ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(trustColor.opacity(0.15), in: Capsule())
+                    .background(trustColor.opacity(0.13), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("Click to inspect SPF, DKIM, DMARC, Return-Path, and relay hops")
-            }
+                .help("Inspect SPF, DKIM, DMARC, Return-Path, relay hops, and AI triage details")
 
-            if !recipientSummaryLine.isEmpty {
-                Text(recipientSummaryLine)
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .textSelection(.enabled)
-            }
-
-            HStack(spacing: 14) {
-                if let dkimDomains = prov.auth?.dkimDomains, !dkimDomains.isEmpty {
-                    Text("DKIM: \(dkimDomains.joined(separator: ", "))")
-                        .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-                if let esp = prov.sendingEsp {
-                    Text("Via \(esp)")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                }
                 if message.trackerCount > 0 {
-                    Label("\(message.trackerCount) tracker(s) stripped", systemImage: "shield.lefthalf.filled")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.teal)
+                    HStack(spacing: 4) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .font(.system(size: 11))
+                        Text("\(message.trackerCount) \(message.trackerCount == 1 ? "tracker" : "trackers") stripped")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundStyle(.teal)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.teal.opacity(0.11), in: Capsule())
                 }
 
-                Spacer()
-
-                if let unsub = message.unsubscribeInfo, unsub.oneClick == true {
-                    if let status = unsubscribeStatus {
-                        Text(status)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button("1-Click Unsubscribe") {
-                            Task {
-                                do {
-                                    try await engine.triggerOneClickUnsubscribe(messageId: message.id)
-                                    unsubscribeStatus = "Unsubscribed"
-                                } catch {
-                                    unsubscribeStatus = "Unsubscribe failed"
-                                }
-                            }
+                if hasUnloadedRemoteImages {
+                    Button {
+                        Task { await engine.loadRemoteImages(for: message.id) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "photo")
+                                .font(.system(size: 11))
+                            Text("Load \(message.remoteImageCount) \(message.remoteImageCount == 1 ? "Image" : "Images")")
+                                .font(.system(size: 12.5, weight: .medium))
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("Send RFC 8058 One-Click List-Unsubscribe request via server")
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(.quaternary.opacity(0.55), in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .help("Fetch blocked remote images anonymously through Cennad's blind proxy")
+                }
+
+                Spacer(minLength: 8)
+
+                if hasHTMLBody {
+                    Picker("Format", selection: $preferPlainText) {
+                        Text("HTML").tag(false)
+                        Text("Plain Text").tag(true)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Toggle HTML or Plain Text (saved as default for \(message.fromAddress))")
                 }
             }
 
-            // Prominent Spoofing / Reply-To / Disguised-Link Warnings
+            // Conditional Warning Banner (only shown when genuine spoofing / mismatch signals exist)
             if !prov.warnings.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(prov.warnings, id: \.self) { warning in
                         HStack(alignment: .top, spacing: 7) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 13.5))
+                                .font(.system(size: 13))
                                 .foregroundStyle(prov.trustLevel == "suspicious" ? .red : .orange)
                             Text(warning)
-                                .font(.system(size: 13.5, weight: .medium))
+                                .font(.system(size: 13, weight: .medium))
                         }
                     }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
-                    (prov.trustLevel == "suspicious" ? Color.red : Color.orange).opacity(0.14),
+                    (prov.trustLevel == "suspicious" ? Color.red : Color.orange).opacity(0.13),
                     in: RoundedRectangle(cornerRadius: 8)
                 )
             }
 
+            // Expandable Origin & AI Inspector Card
             if showDetails {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Return-Path: \(prov.returnPath ?? "none")")
-                    Text("SPF: \(prov.auth?.spf ?? "none") · DKIM: \(prov.auth?.dkim ?? "none") · DMARC: \(prov.auth?.dmarc ?? "none")")
-                    if let relays = prov.relays, !relays.isEmpty {
-                        Text("Relays: \(relays.joined(separator: " → "))")
-                    }
-                    if let aiModel = message.aiModel {
-                        Text("AI Verdict (\(aiModel)): \(message.categorySlug) · \(message.aiReasoning ?? "")")
-                    }
-                    HStack(spacing: 10) {
-                        Button("Quarantine Domain (\(message.fromDomain))") {
-                            Task {
-                                try? await engine.addBlockingRule(
-                                    ruleType: "domain",
-                                    pattern: message.fromDomain
-                                )
-                            }
-                        }
-                        .controlSize(.small)
-
-                        if let esp = prov.sendingEsp {
-                            Button("Block Tracker Vendor (\(esp))") {
-                                Task {
-                                    try? await engine.addBlockingRule(
-                                        ruleType: "tracker_vendor",
-                                        pattern: esp
-                                    )
-                                }
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-                .font(.system(size: 13, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .padding(10)
-                .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
+                OriginInspectorCard(engine: engine, message: message, prov: prov)
             }
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 16)
+        .padding(.vertical, 15)
+    }
+
+    private var primarySenderLabel: String {
+        if let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return message.fromAddress
+    }
+
+    private var secondarySenderAddress: String? {
+        guard let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty,
+              name.lowercased() != message.fromAddress.lowercased() else {
+            return nil
+        }
+        return message.fromAddress
+    }
+
+    private var compactTrustSummary: String {
+        let base: String
+        switch prov.trustLevel {
+        case "verified": base = "Verified"
+        case "suspicious": base = "Suspicious Origin"
+        default: base = "Unaligned"
+        }
+        if let esp = prov.sendingEsp, !esp.isEmpty {
+            return "\(base) · via \(esp)"
+        }
+        return base
     }
 
     private var recipientSummaryLine: String {
         guard let env = message.envelope else { return "" }
         let toAddrs = env.to.map { entry in
-            if let n = entry.name, !n.isEmpty { return "\(n) <\(entry.address)>" }
+            if let n = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+                return n
+            }
             return entry.address
         }
         guard !toAddrs.isEmpty else { return "" }
-        let ccAddrs = env.cc.map(\.address)
+        let ccAddrs = env.cc.map { entry in
+            if let n = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+                return n
+            }
+            return entry.address
+        }
         if ccAddrs.isEmpty {
             return "To: \(toAddrs.joined(separator: ", "))"
         }
         return "To: \(toAddrs.joined(separator: ", ")) · Cc: \(ccAddrs.joined(separator: ", "))"
-    }
-
-    private var trustLabel: String {
-        switch prov.trustLevel {
-        case "verified": return "Verified Origin"
-        case "suspicious": return "Suspicious Origin"
-        default: return "Unaligned / Caution"
-        }
     }
 
     private var trustColor: Color {
@@ -526,6 +539,144 @@ private struct ProvenanceHeaderBanner: View {
         case "suspicious": return .red
         default: return .orange
         }
+    }
+}
+
+private struct SenderAvatarCircle: View {
+    let name: String?
+    let email: String
+
+    private static let palette: [Color] = [.blue, .indigo, .teal, .cyan, .purple, .mint, .orange]
+
+    private var initials: String {
+        let source = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? email
+        let words = source
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        if words.count >= 2,
+           let c1 = words[0].first,
+           let c2 = words[1].first {
+            return "\(c1)\(c2)".uppercased()
+        }
+        return String(source.prefix(1)).uppercased()
+    }
+
+    private var tint: Color {
+        let seed = email.lowercased().utf8.reduce(0) { ($0 &* 31) &+ Int($1) }
+        let idx = abs(seed) % Self.palette.count
+        return Self.palette[idx]
+    }
+
+    var body: some View {
+        Text(initials)
+            .font(.system(size: 14, weight: .semibold, design: .rounded))
+            .foregroundStyle(tint)
+            .frame(width: 36, height: 36)
+            .background(tint.opacity(0.15), in: Circle())
+            .padding(.top, 1)
+    }
+}
+
+private struct OriginInspectorCard: View {
+    @Bindable var engine: SyncEngine
+    let message: StoredMessage
+    let prov: MessageProvenance
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 6) {
+                GridRow {
+                    InspectorLabel("Auth")
+                    Text("SPF \(prov.auth?.spf ?? "none") · DKIM \(prov.auth?.dkim ?? "none") · DMARC \(prov.auth?.dmarc ?? "none")")
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+
+                if let dkimDomains = prov.auth?.dkimDomains, !dkimDomains.isEmpty {
+                    GridRow {
+                        InspectorLabel("DKIM")
+                        Text(dkimDomains.joined(separator: ", "))
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+
+                GridRow {
+                    InspectorLabel("Return-Path")
+                    Text(prov.returnPath ?? "none")
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+
+                if let relays = prov.relays, !relays.isEmpty {
+                    GridRow {
+                        InspectorLabel("Relays")
+                        Text(relays.joined(separator: " → "))
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+
+                if let aiModel = message.aiModel {
+                    GridRow {
+                        InspectorLabel("AI Triage")
+                        Text("\(message.categorySlug) (\(aiModel))\(aiReasonSuffix)")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button("Quarantine @\(message.fromDomain)") {
+                    Task {
+                        try? await engine.addBlockingRule(
+                            ruleType: "domain",
+                            pattern: message.fromDomain
+                        )
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if let esp = prov.sendingEsp {
+                    Button("Block \(esp)") {
+                        Task {
+                            try? await engine.addBlockingRule(
+                                ruleType: "tracker_vendor",
+                                pattern: esp
+                            )
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.top, 2)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private var aiReasonSuffix: String {
+        guard let reason = message.aiReasoning?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !reason.isEmpty else {
+            return ""
+        }
+        return " — \(reason)"
+    }
+}
+
+private struct InspectorLabel: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .gridColumnAlignment(.trailing)
     }
 }
 
