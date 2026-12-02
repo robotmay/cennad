@@ -20,6 +20,29 @@ if System.get_env("PHX_SERVER") do
   config :cennad, CennadWeb.Endpoint, server: true
 end
 
+if config_env() == :dev do
+  dotenv_path = Path.expand("../../.env", __DIR__)
+
+  if File.exists?(dotenv_path) do
+    dotenv_path
+    |> File.read!()
+    |> String.split(~r/\r?\n/, trim: true)
+    |> Enum.each(fn line ->
+      case String.split(line, "=", parts: 2) do
+        [key, val] ->
+          k = String.trim(key)
+
+          if not String.starts_with?(k, "#") and is_nil(System.get_env(k)) do
+            System.put_env(k, String.trim(val))
+          end
+
+        _ ->
+          :ok
+      end
+    end)
+  end
+end
+
 default_port = if config_env() == :prod, do: "4000", else: "4050"
 
 config :cennad, CennadWeb.Endpoint,

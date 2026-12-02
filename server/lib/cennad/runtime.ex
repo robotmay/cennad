@@ -71,7 +71,8 @@ defmodule Cennad.Runtime do
           username: account.encrypted_credentials["username"],
           password: account.encrypted_credentials["password"],
           initial_uid_validity: account.inbox_uid_validity,
-          initial_last_uid: account.inbox_last_uid
+          initial_last_uid: account.inbox_last_uid,
+          on_new_uids: &Cennad.Ingest.process_new_uids/1
         }
         |> Map.merge(Map.new(extra_opts))
 

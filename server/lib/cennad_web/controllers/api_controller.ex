@@ -70,6 +70,10 @@ defmodule CennadWeb.ApiController do
     user = conn.assigns.current_user
     user_id = user.id
 
+    if Application.get_env(:cennad, :start_runtime_on_boot, true) do
+      Runtime.ensure_all_user_accounts_started(user_id)
+    end
+
     categories = Mail.list_categories(user_id) |> Enum.map(&serialize_category/1)
     accounts = Mail.list_mail_accounts(user_id) |> Enum.map(&serialize_account/1)
     playbook = Mail.latest_playbook(user_id)

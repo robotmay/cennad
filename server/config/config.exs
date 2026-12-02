@@ -18,9 +18,9 @@ config :cennad, Oban,
 
 config :cennad, :ai,
   base_url: "https://inference.hetzner.com/v1",
-  chat_model: "glm-5.3-flash",
-  distill_model: "glm-5.3",
-  embedding_model: "bge-m3"
+  chat_model: "z-ai/glm-5.3-flash",
+  distill_model: "z-ai/glm-5.3",
+  embedding_model: "baai/bge-m3"
 
 # Configure the endpoint
 config :cennad, CennadWeb.Endpoint,

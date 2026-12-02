@@ -10,9 +10,9 @@ defmodule Cennad.AI.OpenAICompatible do
   @behaviour Cennad.AI.Provider
 
   @default_base_url "https://inference.hetzner.com/v1"
-  @default_chat_model "glm-5.3-flash"
-  @default_distill_model "glm-5.3"
-  @default_embedding_model "bge-m3"
+  @default_chat_model "z-ai/glm-5.3-flash"
+  @default_distill_model "z-ai/glm-5.3"
+  @default_embedding_model "baai/bge-m3"
 
   @impl true
   def classify_email(bundle, config) do
@@ -20,15 +20,17 @@ defmodule Cennad.AI.OpenAICompatible do
     system_prompt = build_triage_system_prompt(bundle.categories, bundle.playbook_markdown)
     user_prompt = build_triage_user_prompt(bundle)
 
-    payload = %{
-      model: model,
-      temperature: 0.0,
-      response_format: %{type: "json_object"},
-      messages: [
-        %{role: "system", content: system_prompt},
-        %{role: "user", content: user_prompt}
-      ]
-    }
+    payload =
+      %{
+        model: model,
+        temperature: 0.0,
+        response_format: %{type: "json_object"},
+        messages: [
+          %{role: "system", content: system_prompt},
+          %{role: "user", content: user_prompt}
+        ]
+      }
+      |> maybe_put_low_reasoning(model)
 
     with {:ok, resp_body} <- post_json("/chat/completions", payload, config),
          {:ok, content} <- extract_chat_content(resp_body),
@@ -236,4 +238,12 @@ defmodule Cennad.AI.OpenAICompatible do
 
   defp clamp_score(n) when is_number(n), do: n |> max(0.0) |> min(1.0) |> Kernel.*(1.0)
   defp clamp_score(_), do: 0.0
+
+  defp maybe_put_low_reasoning(payload, model) when is_binary(model) do
+    if String.contains?(String.downcase(model), "glm-5.3") do
+      Map.put(payload, :reasoning_effort, "low")
+    else
+      payload
+    end
+  end
 end

@@ -87,9 +87,9 @@ defmodule CennadWeb.RuntimeDashboardPage do
       idle_workers: idle_workers,
       total_users: total_users,
       ai_base_url: Map.get(ai_cfg, :base_url, "https://inference.hetzner.com/v1"),
-      chat_model: Map.get(ai_cfg, :chat_model, "glm-5.3-flash"),
-      distill_model: Map.get(ai_cfg, :distill_model, "glm-5.3"),
-      embedding_model: Map.get(ai_cfg, :embedding_model, "bge-m3"),
+      chat_model: Map.get(ai_cfg, :chat_model, "z-ai/glm-5.3-flash"),
+      distill_model: Map.get(ai_cfg, :distill_model, "z-ai/glm-5.3"),
+      embedding_model: Map.get(ai_cfg, :embedding_model, "baai/bge-m3"),
       api_key_present?: is_binary(api_key) and api_key != "",
       oban_pending:
         Map.get(oban_map, "available", 0) + Map.get(oban_map, "retryable", 0) +
