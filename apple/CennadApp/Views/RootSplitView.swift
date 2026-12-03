@@ -23,7 +23,11 @@ public struct RootSplitView: View {
     @Environment(\.openWindow) private var openWindow
     #endif
 
+    #if os(macOS)
     @State private var destination: SidebarDestination? = .allInbox
+    #else
+    @State private var destination: SidebarDestination? = nil
+    #endif
     @State private var studioSelection: TriageStudioItem? = .newCategory
     @State private var iOSComposeDraft: ComposeDraft?
     @State private var showingAddAccount: Bool = false
@@ -32,6 +36,37 @@ public struct RootSplitView: View {
 
     public init(engine: SyncEngine) {
         self.engine = engine
+    }
+
+    private var destinationBinding: Binding<SidebarDestination?> {
+        Binding(
+            get: { destination },
+            set: { newDest in
+                destination = newDest
+                applyDestinationFilter(newDest)
+            }
+        )
+    }
+
+    private func applyDestinationFilter(_ newDest: SidebarDestination?) {
+        switch newDest {
+        case .priority:
+            engine.selectMailboxFilter(categorySlug: nil, priorityOnly: true)
+        case .allInbox:
+            engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+        case .category(let slug):
+            engine.selectMailboxFilter(categorySlug: slug, priorityOnly: false)
+        case .sent:
+            engine.selectSpecialMailbox(.sent)
+        case .archive:
+            engine.selectSpecialMailbox(.archive)
+        case .trash:
+            engine.selectSpecialMailbox(.trash)
+        case .privacyDashboard:
+            Task { await engine.refreshPrivacyDashboard() }
+        case .drafts, .triageStudio, .none:
+            break
+        }
     }
 
     private func triggerCompose(_ draft: ComposeDraft) {
@@ -51,12 +86,12 @@ public struct RootSplitView: View {
                 NavigationSplitView {
                     SidebarView(
                         engine: engine,
-                        selection: $destination,
+                        selection: destinationBinding,
                         showingAddAccount: $showingAddAccount,
                         editingAccount: $editingAccount,
                         onAddCategory: {
                             studioSelection = .newCategory
-                            destination = .triageStudio
+                            destinationBinding.wrappedValue = .triageStudio
                         },
                         onComposeNew: {
                             triggerCompose(.newMessage(defaultAccountId: engine.accounts.first?.id))
@@ -143,26 +178,6 @@ public struct RootSplitView: View {
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 480, ideal: 680)
-                }
-                .onChange(of: destination) { _, newDest in
-                    switch newDest {
-                    case .priority:
-                        engine.selectMailboxFilter(categorySlug: nil, priorityOnly: true)
-                    case .allInbox:
-                        engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
-                    case .category(let slug):
-                        engine.selectMailboxFilter(categorySlug: slug, priorityOnly: false)
-                    case .sent:
-                        engine.selectSpecialMailbox(.sent)
-                    case .archive:
-                        engine.selectSpecialMailbox(.archive)
-                    case .trash:
-                        engine.selectSpecialMailbox(.trash)
-                    case .privacyDashboard:
-                        Task { await engine.refreshPrivacyDashboard() }
-                    case .drafts, .triageStudio, .none:
-                        break
-                    }
                 }
                 #if os(iOS)
                 .sheet(item: $iOSComposeDraft) { draft in
@@ -281,6 +296,9 @@ private struct DraftsListView: View {
             }
         }
         .navigationTitle("Drafts")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
     }
 }
 

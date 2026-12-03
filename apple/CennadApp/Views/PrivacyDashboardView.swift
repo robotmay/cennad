@@ -86,6 +86,9 @@ struct PrivacyDashboardView: View {
             }
         }
         .navigationTitle("Tracker Shield")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .task {
             await engine.refreshPrivacyDashboard()
         }

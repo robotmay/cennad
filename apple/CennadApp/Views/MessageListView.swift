@@ -192,32 +192,12 @@ struct MessageListView: View {
             }
         }
         #elseif os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if #available(iOS 26.0, *) {
-                ToolbarItem(placement: .largeTitle) {
-                    HStack(alignment: .center, spacing: 9) {
-                        Text(currentTitle)
-                            .font(.largeTitle.bold())
-                            .lineLimit(1)
-                        if engine.isSyncing {
-                            CompactHeaderSyncBadge(text: engine.syncStatusMessage)
-                                .padding(.top, 3)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                ToolbarItem(placement: .title) {
-                    HStack(spacing: 6) {
-                        Text(currentTitle)
-                            .font(.headline)
-                            .lineLimit(1)
-                        if engine.isSyncing {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                    }
+            if engine.isSyncing {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ProgressView()
+                        .controlSize(.small)
                 }
             }
 

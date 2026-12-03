@@ -112,37 +112,10 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .navigationTitle("Cennad")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
-            #if os(iOS)
-            if #available(iOS 26.0, *) {
-                ToolbarItem(placement: .largeTitle) {
-                    HStack(alignment: .center, spacing: 9) {
-                        Text("Cennad")
-                            .font(.largeTitle.bold())
-                            .lineLimit(1)
-                        if engine.isSyncing {
-                            CompactHeaderSyncBadge(text: engine.syncStatusMessage)
-                                .padding(.top, 3)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                ToolbarItem(placement: .title) {
-                    HStack(spacing: 6) {
-                        Text("Cennad")
-                            .font(.headline)
-                            .lineLimit(1)
-                        if engine.isSyncing {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                    }
-                }
-            }
-            #endif
-
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     onComposeNew()
@@ -152,13 +125,18 @@ struct SidebarView: View {
                 .help("Compose New Message (⌘N)")
                 .keyboardShortcut("n", modifiers: [.command])
 
-                Button {
-                    Task { try? await engine.performFullSync() }
-                } label: {
-                    Label("Sync", systemImage: "arrow.clockwise")
+                if engine.isSyncing {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Button {
+                        Task { try? await engine.performFullSync() }
+                    } label: {
+                        Label("Sync", systemImage: "arrow.clockwise")
+                    }
+                    .help("Sync All Mail Accounts Now (⇧⌘N)")
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
                 }
-                .help("Sync All Mail Accounts Now (⇧⌘N)")
-                .keyboardShortcut("n", modifiers: [.command, .shift])
             }
         }
         #if os(iOS)

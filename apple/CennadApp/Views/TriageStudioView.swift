@@ -67,6 +67,9 @@ struct TriageStudioListView: View {
             }
         }
         .navigationTitle("Sorting & Rules")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
     }
 
     private var playbookSubtitle: String {
