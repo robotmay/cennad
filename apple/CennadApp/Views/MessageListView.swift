@@ -42,48 +42,60 @@ struct MessageListView: View {
                engine.selectedCategorySlug != nil,
                engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                !engine.otherCategoriesNewSummaries.isEmpty {
-                Section {
+                HStack(spacing: 8) {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(engine.otherCategoriesNewSummaries) { item in
+                        HStack(spacing: 6) {
+                            Text("Since last here:")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.secondary)
+
+                            ForEach(Array(engine.otherCategoriesNewSummaries.enumerated()), id: \.element.id) { index, item in
+                                if index > 0 {
+                                    Text("·")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.tertiary)
+                                }
+
                                 Button {
                                     onSwitchCategory?(item.category.slug)
                                 } label: {
-                                    HStack(spacing: 5) {
+                                    HStack(spacing: 3.5) {
                                         Image(systemName: item.category.icon)
-                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .font(.system(size: 11.5, weight: .semibold))
                                             .foregroundStyle(CategoryPalette.swiftUIColor(for: item.category.color))
                                         Text(item.category.name)
-                                            .font(.system(size: 13.5, weight: .medium))
+                                            .font(.system(size: 13, weight: .medium))
                                             .foregroundStyle(.primary)
                                         Text("\(item.newCount)")
                                             .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(CategoryPalette.swiftUIColor(for: item.category.color))
                                     }
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 6)
-                                    .background(.quaternary.opacity(0.6), in: Capsule())
+                                    .padding(.vertical, 2)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
-                        .padding(.vertical, 2)
                     }
-                } header: {
-                    HStack {
-                        Text("Since you were last here")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Dismiss") {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                engine.dismissOtherCategoriesNewSummaries()
-                            }
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            engine.dismissOtherCategoriesNewSummaries()
                         }
-                        .font(.footnote.weight(.medium))
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 4)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
                     }
-                    .textCase(nil)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss")
                 }
+                .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 14))
+                .listRowBackground(Color.secondary.opacity(0.06))
             }
             #endif
 
@@ -228,6 +240,8 @@ struct MessageListView: View {
             }
         }
         #elseif os(iOS)
+        .listStyle(.plain)
+        .environment(\.defaultMinListRowHeight, 28)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if engine.isSyncing {
