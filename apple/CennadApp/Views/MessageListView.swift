@@ -257,7 +257,8 @@ struct MessageListView: View {
                             CompactHeaderSyncBadge(text: engine.syncStatusMessage)
                         }
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.leading, 14)
+                    .padding(.trailing, 4)
                 }
                 .sharedBackgroundVisibility(.hidden)
             } else {
@@ -270,7 +271,8 @@ struct MessageListView: View {
                             CompactHeaderSyncBadge(text: engine.syncStatusMessage)
                         }
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.leading, 14)
+                    .padding(.trailing, 4)
                 }
             }
         }
