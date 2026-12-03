@@ -982,14 +982,16 @@ public struct SyncedLLMSettingsDTO: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.mode = (try? c.decodeIfPresent(String.self, forKey: .mode)) ?? "server_default"
+        let serverAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .serverLlmAvailable)) ?? true
+        let decodedMode = (try? c.decodeIfPresent(String.self, forKey: .mode)) ?? (serverAvailable ? "server_default" : "on_device")
+        self.mode = (decodedMode == "server_default" && !serverAvailable) ? "on_device" : decodedMode
         self.provider = (try? c.decodeIfPresent(String.self, forKey: .provider)) ?? "openai_compatible"
         self.baseUrl = (try? c.decodeIfPresent(String.self, forKey: .baseUrl)) ?? ""
         self.model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? ""
         self.embeddingModel = (try? c.decodeIfPresent(String.self, forKey: .embeddingModel)) ?? ""
         self.hasApiKey = (try? c.decodeIfPresent(Bool.self, forKey: .hasApiKey)) ?? false
         self.apiKeyHint = try? c.decodeIfPresent(String.self, forKey: .apiKeyHint)
-        self.serverLlmAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .serverLlmAvailable)) ?? true
+        self.serverLlmAvailable = serverAvailable
     }
 }
 

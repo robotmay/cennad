@@ -446,7 +446,7 @@ private struct AISortingSettingsPane: View {
 private struct AISortingSettingsSections: View {
     @Bindable var engine: SyncEngine
 
-    @State private var mode: String = "server_default"
+    @State private var mode: String = "on_device"
     @State private var provider: String = "openai_compatible"
     @State private var baseUrl: String = ""
     @State private var model: String = ""
@@ -469,12 +469,9 @@ private struct AISortingSettingsSections: View {
     var body: some View {
         Section {
             Picker("Classification Mode", selection: $mode) {
-                Text(
-                    engine.llmSettings.serverLlmAvailable
-                        ? "Server Default"
-                        : "Server Default (Not Provided)"
-                )
-                .tag("server_default")
+                if engine.llmSettings.serverLlmAvailable {
+                    Text("Server AI (Built-In)").tag("server_default")
+                }
 
                 Text("On-Device (Apple Intelligence)").tag("on_device")
                 Text("Custom Provider (Synced)").tag("custom")
@@ -513,18 +510,14 @@ private struct AISortingSettingsSections: View {
                 }
             }
 
-            if mode == "server_default" && !engine.llmSettings.serverLlmAvailable {
-                Label(
-                    "This server does not provide a shared AI key. Choose On-Device or Custom Provider below to enable AI sorting.",
-                    systemImage: "info.circle"
-                )
-                .font(.footnote)
-                .foregroundStyle(.orange)
-            }
         } header: {
             Text("AI Sorting")
         } footer: {
-            Text("Server Default and Custom Provider encrypt your configuration in your Cennad vault to sort incoming mail continuously. On-Device uses Apple Intelligence locally on this Mac or iPhone with zero external AI calls.")
+            if engine.llmSettings.serverLlmAvailable {
+                Text("On-Device uses Apple Intelligence locally on this Mac or iPhone with zero external AI calls. Server AI uses this server's built-in provider, and Custom Provider encrypts your own API key in your Cennad vault.")
+            } else {
+                Text("On-Device uses Apple Intelligence locally on this Mac or iPhone with zero external AI calls. Custom Provider encrypts your own API key in your Cennad vault to sort incoming mail continuously.")
+            }
         }
         .onAppear {
             loadFromEngine()
@@ -626,7 +619,7 @@ private struct AISortingSettingsSections: View {
 
     private func loadFromEngine() {
         let s = engine.llmSettings
-        mode = s.mode
+        mode = (s.mode == "server_default" && !s.serverLlmAvailable) ? "on_device" : s.mode
         provider = s.provider
         baseUrl = s.baseUrl
         model = s.model

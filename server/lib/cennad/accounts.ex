@@ -461,6 +461,14 @@ defmodule Cennad.Accounts do
   defp serialize_llm_settings(raw_llm) when is_map(raw_llm) do
     api_key = Map.get(raw_llm, "api_key")
     has_key? = is_binary(api_key) and String.trim(api_key) != ""
+    server_available? = Cennad.AI.Provider.server_llm_available?()
+
+    effective_mode =
+      case Map.get(raw_llm, "mode") do
+        m when m in ["custom", "disabled", "on_device"] -> m
+        "server_default" -> if server_available?, do: "server_default", else: "on_device"
+        _ -> Cennad.AI.Provider.default_mode()
+      end
 
     hint =
       if has_key? do
@@ -472,14 +480,14 @@ defmodule Cennad.Accounts do
       end
 
     %{
-      mode: Map.get(raw_llm, "mode", "server_default"),
+      mode: effective_mode,
       provider: Map.get(raw_llm, "provider", "openai_compatible"),
       base_url: Map.get(raw_llm, "base_url", ""),
       model: Map.get(raw_llm, "model", ""),
       embedding_model: Map.get(raw_llm, "embedding_model", ""),
       has_api_key: has_key?,
       api_key_hint: hint,
-      server_llm_available: Cennad.AI.Provider.server_llm_available?()
+      server_llm_available: server_available?
     }
   end
 
@@ -522,12 +530,21 @@ defmodule Cennad.Accounts do
 
   defp merge_llm_settings(current, incoming) when is_map(incoming) do
     base = current || %{}
+    server_available? = Cennad.AI.Provider.server_llm_available?()
+    default_mode = Cennad.AI.Provider.default_mode()
+
+    base_mode =
+      case Map.get(base, "mode") do
+        m when m in ["custom", "disabled", "on_device"] -> m
+        "server_default" -> if server_available?, do: "server_default", else: "on_device"
+        _ -> default_mode
+      end
 
     mode =
       case Map.get(incoming, "mode") || Map.get(incoming, :mode) do
-        m when m in ["server_default", "custom", "disabled", "on_device"] -> m
-        nil -> Map.get(base, "mode", "server_default")
-        _ -> Map.get(base, "mode", "server_default")
+        m when m in ["custom", "disabled", "on_device"] -> m
+        "server_default" -> if server_available?, do: "server_default", else: "on_device"
+        _ -> base_mode
       end
 
     provider =

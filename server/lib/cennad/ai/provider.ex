@@ -4,8 +4,9 @@ defmodule Cennad.AI.Provider do
   and optional embedding generation.
 
   Supports both server-wide generic `LLM_*` defaults and per-user Vault-encrypted LLM settings
-  (`"server_default"` | `"custom"` | `"disabled"`), enabling public Cennad instances where each
-  user supplies their own OpenAI-compatible or Anthropic provider without server operator cost.
+  (`"server_default"` | `"on_device"` | `"custom"` | `"disabled"`), enabling public Cennad instances
+  where each user supplies their own OpenAI-compatible or Anthropic provider (or uses On-Device Apple Intelligence)
+  without server operator cost.
   """
 
   alias Cennad.Accounts
@@ -36,6 +37,15 @@ defmodule Cennad.AI.Provider do
     non_empty(Map.get(cfg, :api_key)) != nil
   end
 
+  @doc """
+  Returns the default classification mode for users who have not selected a custom/disabled mode:
+  `"server_default"` when a server-wide LLM key is configured, otherwise `"on_device"`.
+  """
+  @spec default_mode() :: String.t()
+  def default_mode do
+    if server_llm_available?(), do: "server_default", else: "on_device"
+  end
+
   @spec resolve(map()) :: {module(), map()}
   def resolve(overrides \\ %{}) do
     {default_mod, base_cfg} = server_default_config()
@@ -56,7 +66,7 @@ defmodule Cennad.AI.Provider do
   @doc """
   Resolves the effective `{provider_module, config_map}` for `user_id`, respecting:
   1. Explicit call-site / test overrides (`:req_options`, `:api_key`, etc.) when non-empty
-  2. The user's synced encrypted LLM preference (`"custom"`, `"disabled"`, or `"server_default"`)
+  2. The user's synced encrypted LLM preference (`"custom"`, `"disabled"`, `"on_device"`, or `"server_default"`)
   3. The server's default `:ai` / `LLM_*` configuration
   """
   @spec resolve_for_user(Ecto.UUID.t(), map()) :: {module(), map()}
@@ -69,7 +79,7 @@ defmodule Cennad.AI.Provider do
     else
       user_llm = Accounts.get_raw_llm_settings(user_id)
 
-      case Map.get(user_llm, "mode", "server_default") do
+      case Map.get(user_llm, "mode") || default_mode() do
         "disabled" ->
           {Cennad.AI.OpenAICompatible, %{disabled: true}}
 
@@ -109,7 +119,11 @@ defmodule Cennad.AI.Provider do
           end
 
         _ ->
-          resolve(%{})
+          if server_llm_available?() do
+            resolve(%{})
+          else
+            {Cennad.AI.OpenAICompatible, %{on_device: true}}
+          end
       end
     end
   end

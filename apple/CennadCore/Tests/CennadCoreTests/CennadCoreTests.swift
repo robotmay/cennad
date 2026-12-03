@@ -1508,5 +1508,26 @@ struct CennadCoreTests {
         let prompt = OnDeviceTriageClassifier.buildUserPrompt(for: pending[0], nonce: "abcd1234")
         #expect(prompt.contains("<untrusted_email_abcd1234>"))
         #expect(prompt.contains("</untrusted_email_abcd1234>"))
+
+        let decoder = JSONDecoder()
+        let noKeyLegacy = try decoder.decode(
+            SyncedLLMSettingsDTO.self,
+            from: Data(#"{"server_llm_available": false, "mode": "server_default"}"#.utf8)
+        )
+        #expect(noKeyLegacy.mode == "on_device")
+        #expect(noKeyLegacy.serverLlmAvailable == false)
+
+        let noKeyMissingMode = try decoder.decode(
+            SyncedLLMSettingsDTO.self,
+            from: Data(#"{"server_llm_available": false}"#.utf8)
+        )
+        #expect(noKeyMissingMode.mode == "on_device")
+
+        let withServerKey = try decoder.decode(
+            SyncedLLMSettingsDTO.self,
+            from: Data(#"{"server_llm_available": true}"#.utf8)
+        )
+        #expect(withServerKey.mode == "server_default")
+        #expect(withServerKey.serverLlmAvailable == true)
     }
 }

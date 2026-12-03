@@ -755,8 +755,9 @@ public final class SyncEngine {
     }
 
     public func runOnDeviceTriageIfNeeded() async {
+        let usesOnDevice = llmSettings.mode == "on_device" || (llmSettings.mode == "server_default" && !llmSettings.serverLlmAvailable)
         guard isAuthenticated,
-              llmSettings.mode == "on_device",
+              usesOnDevice,
               !isRunningOnDeviceTriage,
               let token = currentToken,
               let client = try? makeClient() else { return }

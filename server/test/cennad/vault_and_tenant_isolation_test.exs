@@ -259,7 +259,12 @@ defmodule Cennad.VaultAndTenantIsolationTest do
                sender_formats: %{},
                general: %{},
                bucket_watermarks: %{},
-               llm: %{mode: "server_default", has_api_key: false, api_key_hint: nil}
+               llm: %{
+                 mode: "on_device",
+                 has_api_key: false,
+                 api_key_hint: nil,
+                 server_llm_available: false
+               }
              } = Accounts.get_preferences(ctx.alice.id)
 
       {:ok, p1} =
@@ -329,7 +334,7 @@ defmodule Cennad.VaultAndTenantIsolationTest do
                sender_formats: %{},
                general: %{},
                bucket_watermarks: %{},
-               llm: %{mode: "server_default", has_api_key: false}
+               llm: %{mode: "on_device", has_api_key: false, server_llm_available: false}
              } = Accounts.get_preferences(ctx.bob.id)
 
       {:ok, bob_visible_rows} =
@@ -338,6 +343,32 @@ defmodule Cennad.VaultAndTenantIsolationTest do
         end)
 
       assert bob_visible_rows == []
+    end
+
+    test "defaults to on_device when server LLM key is absent and server_default when present",
+         ctx do
+      assert %{llm: %{mode: "on_device", server_llm_available: false}} =
+               Accounts.get_preferences(ctx.alice.id)
+
+      assert {_mod, %{on_device: true}} = Cennad.AI.Provider.resolve_for_user(ctx.alice.id)
+
+      prev_ai = Application.get_env(:cennad, :ai)
+
+      Application.put_env(:cennad, :ai,
+        api_key: "test-server-key",
+        base_url: "https://api.openai.com/v1"
+      )
+
+      try do
+        assert %{llm: %{mode: "server_default", server_llm_available: true}} =
+                 Accounts.get_preferences(ctx.alice.id)
+      after
+        if is_nil(prev_ai) do
+          Application.delete_env(:cennad, :ai)
+        else
+          Application.put_env(:cennad, :ai, prev_ai)
+        end
+      end
     end
   end
 end
