@@ -121,27 +121,43 @@ struct SidebarView: View {
         }
         #if os(iOS)
         .safeAreaInset(edge: .bottom) {
-            HStack(spacing: 12) {
-                Button {
-                    showingSettingsSheet = true
-                } label: {
-                    Label("Settings", systemImage: "gearshape")
-                        .font(.caption)
+            VStack(spacing: 6) {
+                if engine.isSyncing {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(engine.syncStatusMessage ?? "Downloading messages…")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
                 }
-                if let email = engine.currentUser?.email {
-                    Text(email)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+
+                HStack(spacing: 12) {
+                    Button {
+                        showingSettingsSheet = true
+                    } label: {
+                        Label("Settings", systemImage: "gearshape")
+                            .font(.subheadline)
+                    }
+                    if let email = engine.currentUser?.email {
+                        Text(email)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button("Sign out", role: .destructive) {
+                        try? engine.logout()
+                    }
+                    .font(.subheadline)
                 }
-                Spacer()
-                Button("Sign Out", role: .destructive) {
-                    try? engine.logout()
-                }
-                .font(.caption)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
             .background(.bar)
         }
         .sheet(isPresented: $showingSettingsSheet) {

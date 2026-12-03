@@ -1,13 +1,17 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import CennadCore
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 private enum ComposeFocusField: Hashable {
     case to
     case cc
     case bcc
     case subject
-    case body
 }
 
 private struct AttachedFileItem: Identifiable, Sendable {
@@ -43,6 +47,8 @@ public struct ComposeMessageView: View {
     @State private var isDropTargeted: Bool = false
     @State private var isSending: Bool = false
     @State private var didDiscardOrSend: Bool = false
+    @State private var didHydrateDraft: Bool = false
+    @State private var bodyFocusToken: Int = 0
     @State private var draftSaveTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
@@ -141,7 +147,8 @@ public struct ComposeMessageView: View {
                         .font(.system(size: 13.5))
                         .focused($focusedField, equals: .subject)
                         .onSubmit {
-                            focusedField = .body
+                            focusedField = nil
+                            bodyFocusToken += 1
                         }
                 }
                 .padding(.horizontal, 16)
@@ -233,14 +240,13 @@ public struct ComposeMessageView: View {
                 Divider()
             }
 
-            // Full-bleed Apple Mail message body canvas
-            TextEditor(text: $bodyText)
-                .font(.system(size: 14))
-                .scrollContentBackground(.hidden)
-                .focused($focusedField, equals: .body)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Full-bleed Apple Mail message body canvas (places cursor at index 0 above quoted replies!)
+            ComposeBodyEditor(
+                text: $bodyText,
+                placeCursorAtTopOnFirstFocus: initialDraft.isReply || !engine.defaultSignature.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                focusTrigger: bodyFocusToken
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(canvasBackground)
         .overlay {
@@ -258,13 +264,54 @@ public struct ComposeMessageView: View {
             isDropTargeted = targeted
         }
         .navigationTitle(windowTitle)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
             #if os(iOS)
+            // iOS: Cancel at far top-left, Send at far top-right, secondary tools in bottom bar
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { dismiss() }
             }
-            #endif
 
+            ToolbarItem(placement: .confirmationAction) {
+                Button {
+                    Task { await sendNow() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("Send")
+                            .fontWeight(.semibold)
+                        Image(systemName: "arrow.up.circle.fill")
+                    }
+                }
+                .disabled(!canSend)
+            }
+
+            ToolbarItemGroup(placement: .bottomBar) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showCcBcc.toggle()
+                    }
+                } label: {
+                    Label("Cc / Bcc", systemImage: "list.bullet.indent")
+                }
+
+                Button {
+                    showFileImporter = true
+                } label: {
+                    Label("Attach", systemImage: "paperclip")
+                }
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    discardDraft()
+                } label: {
+                    Label("Discard Draft", systemImage: "trash")
+                }
+            }
+            #else
+            // macOS: Send at far left (.navigation), secondary tools & Discard Draft on right
             ToolbarItem(placement: .navigation) {
                 Button {
                     Task { await sendNow() }
@@ -301,6 +348,7 @@ public struct ComposeMessageView: View {
                 }
                 .help("Discard Draft")
             }
+            #endif
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -324,6 +372,9 @@ public struct ComposeMessageView: View {
     }
 
     private func hydrateFromDraft() {
+        guard !didHydrateDraft else { return }
+        didHydrateDraft = true
+
         selectedAccountId = initialDraft.accountId ?? engine.accounts.first?.id ?? ""
         toTokens = initialDraft.toRecipients
         ccTokens = initialDraft.ccRecipients
@@ -341,7 +392,12 @@ public struct ComposeMessageView: View {
         }
 
         DispatchQueue.main.async {
-            focusedField = initialDraft.isReply ? .body : .to
+            if initialDraft.isReply && !initialDraft.toRecipients.isEmpty {
+                focusedField = nil
+                bodyFocusToken += 1
+            } else {
+                focusedField = .to
+            }
         }
     }
 
@@ -586,3 +642,232 @@ private struct RecipientHeaderRow<Trailing: View>: View {
         .padding(.vertical, 7)
     }
 }
+
+// MARK: - Native Body Editor with Top-of-Quote Initial Cursor Placement
+
+#if os(iOS)
+private struct ComposeBodyEditor: UIViewRepresentable {
+    @Binding var text: String
+    let placeCursorAtTopOnFirstFocus: Bool
+    let focusTrigger: Int
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.font = .systemFont(ofSize: 16.5)
+        tv.textColor = .label
+        tv.backgroundColor = .clear
+        tv.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 20, right: 12)
+        tv.alwaysBounceVertical = true
+        tv.keyboardDismissMode = .interactive
+        tv.smartQuotesType = .no
+        tv.delegate = context.coordinator
+        tv.text = text
+        if placeCursorAtTopOnFirstFocus {
+            tv.selectedRange = NSRange(location: 0, length: 0)
+        }
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.parent = self
+
+        if uiView.text != text {
+            uiView.text = text
+            if placeCursorAtTopOnFirstFocus && !context.coordinator.userDidEdit {
+                let top = NSRange(location: 0, length: 0)
+                uiView.selectedRange = top
+                uiView.scrollRangeToVisible(top)
+            }
+        }
+
+        if focusTrigger != context.coordinator.lastFocusTrigger {
+            context.coordinator.lastFocusTrigger = focusTrigger
+            let shouldPlaceTop = placeCursorAtTopOnFirstFocus && !context.coordinator.didPlaceInitialTopCursor
+            context.coordinator.focusEditor(uiView, placeAtTop: shouldPlaceTop)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: ComposeBodyEditor
+        var lastFocusTrigger: Int = 0
+        var didPlaceInitialTopCursor: Bool = false
+        var userDidEdit: Bool = false
+
+        init(parent: ComposeBodyEditor) {
+            self.parent = parent
+        }
+
+        func focusEditor(_ textView: UITextView, placeAtTop: Bool, attempt: Int = 0) {
+            guard textView.window != nil else {
+                if attempt < 6 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self, weak textView] in
+                        guard let self, let textView else { return }
+                        self.focusEditor(textView, placeAtTop: placeAtTop, attempt: attempt + 1)
+                    }
+                }
+                return
+            }
+
+            if placeAtTop {
+                didPlaceInitialTopCursor = true
+                let top = NSRange(location: 0, length: 0)
+                textView.selectedRange = top
+                textView.scrollRangeToVisible(top)
+            }
+
+            _ = textView.becomeFirstResponder()
+
+            if placeAtTop {
+                DispatchQueue.main.async { [weak textView] in
+                    guard let textView else { return }
+                    let top = NSRange(location: 0, length: 0)
+                    textView.selectedRange = top
+                    textView.scrollRangeToVisible(top)
+                }
+            }
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            guard parent.placeCursorAtTopOnFirstFocus, !didPlaceInitialTopCursor else { return }
+            didPlaceInitialTopCursor = true
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView else { return }
+                let top = NSRange(location: 0, length: 0)
+                textView.selectedRange = top
+                textView.scrollRangeToVisible(top)
+            }
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            userDidEdit = true
+            didPlaceInitialTopCursor = true
+            let updated = textView.text ?? ""
+            if parent.text != updated {
+                parent.text = updated
+            }
+        }
+    }
+}
+#elseif os(macOS)
+private struct ComposeBodyEditor: NSViewRepresentable {
+    @Binding var text: String
+    let placeCursorAtTopOnFirstFocus: Bool
+    let focusTrigger: Int
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+
+        if let textView = scrollView.documentView as? NSTextView {
+            textView.font = .systemFont(ofSize: 14.5)
+            textView.textColor = .textColor
+            textView.drawsBackground = false
+            textView.isRichText = false
+            textView.allowsUndo = true
+            textView.isAutomaticQuoteSubstitutionEnabled = false
+            textView.isAutomaticDashSubstitutionEnabled = false
+            textView.textContainerInset = NSSize(width: 12, height: 12)
+            textView.delegate = context.coordinator
+            textView.string = text
+            if placeCursorAtTopOnFirstFocus {
+                textView.setSelectedRange(NSRange(location: 0, length: 0))
+            }
+        }
+
+        return scrollView
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = nsView.documentView as? NSTextView else { return }
+
+        if textView.string != text {
+            textView.string = text
+            if placeCursorAtTopOnFirstFocus && !context.coordinator.userDidEdit {
+                let top = NSRange(location: 0, length: 0)
+                textView.setSelectedRange(top)
+                textView.scrollRangeToVisible(top)
+            }
+        }
+
+        if focusTrigger != context.coordinator.lastFocusTrigger {
+            context.coordinator.lastFocusTrigger = focusTrigger
+            let shouldPlaceTop = placeCursorAtTopOnFirstFocus && !context.coordinator.didPlaceInitialTopCursor
+            context.coordinator.focusEditor(textView, placeAtTop: shouldPlaceTop)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ComposeBodyEditor
+        var lastFocusTrigger: Int = 0
+        var didPlaceInitialTopCursor: Bool = false
+        var userDidEdit: Bool = false
+
+        init(parent: ComposeBodyEditor) {
+            self.parent = parent
+        }
+
+        func focusEditor(_ textView: NSTextView, placeAtTop: Bool, attempt: Int = 0) {
+            guard let window = textView.window else {
+                if attempt < 6 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak textView] in
+                        guard let self, let textView else { return }
+                        self.focusEditor(textView, placeAtTop: placeAtTop, attempt: attempt + 1)
+                    }
+                }
+                return
+            }
+
+            window.makeFirstResponder(textView)
+
+            if placeAtTop {
+                didPlaceInitialTopCursor = true
+                let top = NSRange(location: 0, length: 0)
+                textView.setSelectedRange(top)
+                textView.scrollRangeToVisible(top)
+                DispatchQueue.main.async { [weak textView] in
+                    guard let textView else { return }
+                    let top = NSRange(location: 0, length: 0)
+                    textView.setSelectedRange(top)
+                    textView.scrollRangeToVisible(top)
+                }
+            }
+        }
+
+        func textDidBeginEditing(_ notification: Notification) {
+            guard parent.placeCursorAtTopOnFirstFocus,
+                  !didPlaceInitialTopCursor,
+                  let textView = notification.object as? NSTextView else { return }
+            didPlaceInitialTopCursor = true
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView else { return }
+                let top = NSRange(location: 0, length: 0)
+                textView.setSelectedRange(top)
+                textView.scrollRangeToVisible(top)
+            }
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            userDidEdit = true
+            didPlaceInitialTopCursor = true
+            let updated = textView.string
+            if parent.text != updated {
+                parent.text = updated
+            }
+        }
+    }
+}
+#endif

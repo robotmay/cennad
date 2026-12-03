@@ -201,7 +201,7 @@ struct CennadApp: App {
                 SettingsMenuCommandButton()
                 if engine.isAuthenticated {
                     Divider()
-                    Button("Sign Out of Cennad") {
+                    Button("Sign out of Cennad") {
                         try? engine.logout()
                     }
                 }

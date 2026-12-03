@@ -125,6 +125,52 @@ struct MessageListView: View {
             }
         }
         .searchable(text: $engine.searchQuery, prompt: "Search subject, sender, or body")
+        .overlay {
+            if engine.messageRows.isEmpty {
+                if engine.isSyncing {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .controlSize(.regular)
+                        Text("Downloading Messages…")
+                            .font(.headline)
+                        Text(engine.syncStatusMessage ?? "Syncing and decrypting your mailbox…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView(
+                        engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? "No Messages"
+                            : "No Matching Messages",
+                        systemImage: "tray",
+                        description: Text(
+                            engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? "Messages in this mailbox will appear here."
+                                : "Try a different sender, subject, or keyword."
+                        )
+                    )
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if engine.isSyncing && !engine.messageRows.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(engine.syncStatusMessage ?? "Updating mailbox…")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(.bar)
+            }
+        }
         .onChange(of: engine.searchQuery) { _, _ in
             engine.resetPaginationAndReload()
         }
@@ -616,24 +662,44 @@ private struct MessageRowView: View, Equatable {
     var previewLines: Int = 2
     var showDomainHint: Bool = true
 
+    #if os(iOS)
+    private let senderFontSize: CGFloat = 17
+    private let domainFontSize: CGFloat = 14
+    private let subjectFontSize: CGFloat = 16
+    private let previewFontSize: CGFloat = 15
+    private let timestampFontSize: CGFloat = 14
+    private let badgeIconSize: CGFloat = 13
+    private let unreadDotSize: CGFloat = 9.5
+    private let verticalRowPadding: CGFloat = 8
+    #else
+    private let senderFontSize: CGFloat = 14
+    private let domainFontSize: CGFloat = 12
+    private let subjectFontSize: CGFloat = 13.5
+    private let previewFontSize: CGFloat = 13
+    private let timestampFontSize: CGFloat = 12
+    private let badgeIconSize: CGFloat = 11
+    private let unreadDotSize: CGFloat = 8
+    private let verticalRowPadding: CGFloat = 6
+    #endif
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             // Line 1: Sender (single line) + status badges & pre-formatted timestamp
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if row.isUnread {
                     Circle()
                         .fill(.blue)
-                        .frame(width: 8, height: 8)
+                        .frame(width: unreadDotSize, height: unreadDotSize)
                 }
 
                 Text(row.senderPrimaryLabel)
-                    .font(.system(size: 14, weight: row.isUnread ? .semibold : .medium))
+                    .font(.system(size: senderFontSize, weight: row.isUnread ? .semibold : .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
                 if showDomainHint, let domainHint = row.domainSubtitle {
                     Text(domainHint)
-                        .font(.system(size: 12))
+                        .font(.system(size: domainFontSize))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
@@ -643,9 +709,9 @@ private struct MessageRowView: View, Equatable {
                 if row.threadCount > 1 {
                     HStack(spacing: 2) {
                         Image(systemName: "bubble.left.and.bubble.right")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: badgeIconSize - 1, weight: .semibold))
                         Text("\(row.threadCount)")
-                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .font(.system(size: badgeIconSize, weight: .semibold).monospacedDigit())
                     }
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 5)
@@ -655,44 +721,44 @@ private struct MessageRowView: View, Equatable {
 
                 if row.isFlagged {
                     Image(systemName: "flag.fill")
-                        .font(.system(size: 11))
+                        .font(.system(size: badgeIconSize))
                         .foregroundStyle(.orange)
                 }
 
                 if row.priority == "urgent" {
                     Image(systemName: "bolt.fill")
-                        .font(.system(size: 11))
+                        .font(.system(size: badgeIconSize))
                         .foregroundStyle(.orange)
                 }
 
                 if row.hasAttachments {
                     Image(systemName: "paperclip")
-                        .font(.system(size: 11))
+                        .font(.system(size: badgeIconSize))
                         .foregroundStyle(.secondary)
                 }
 
                 ProvenanceTrustDot(trustLevel: row.trustLevel)
 
                 Text(row.formattedTimestamp)
-                    .font(.system(size: 12))
+                    .font(.system(size: timestampFontSize))
                     .foregroundStyle(.secondary)
             }
 
             // Line 2: Pre-cleaned Subject
             Text(row.cleanSubject)
-                .font(.system(size: 13.5, weight: row.isUnread ? .semibold : .regular))
+                .font(.system(size: subjectFontSize, weight: row.isUnread ? .semibold : .regular))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
             // Line 3: Pre-cleaned Body Excerpt
             if previewLines > 0 && !row.cleanPreview.isEmpty {
                 Text(row.cleanPreview)
-                    .font(.system(size: 13))
+                    .font(.system(size: previewFontSize))
                     .foregroundStyle(.secondary)
                     .lineLimit(previewLines)
             }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, verticalRowPadding)
         .padding(.horizontal, 2)
     }
 }

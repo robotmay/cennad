@@ -57,6 +57,7 @@ public final class SyncEngine {
     public var blockingRules: [BlockingRuleDTO] = []
     public var playbook: TriagePlaybookDTO?
     public var isSyncing: Bool = false
+    public var syncStatusMessage: String? = nil
     public var lastErrorMessage: String?
 
     /// Per-message resolved proxy image Data URIs (`[messageId: [proxyToken: dataURI]]`).
@@ -229,9 +230,14 @@ public final class SyncEngine {
 
     public func performFullSync() async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        if isSyncing { return }
         let client = try makeClient()
         isSyncing = true
-        defer { isSyncing = false }
+        syncStatusMessage = "Connecting to server…"
+        defer {
+            isSyncing = false
+            syncStatusMessage = nil
+        }
 
         // 1. Replay offline mutations FIFO before pulling new state
         await replayOfflineOutbox(client: client, token: token)
@@ -258,7 +264,11 @@ public final class SyncEngine {
         let storeRef = self.store
         var cursor = try store.lastSyncSeq()
         var hasMore = true
+        var syncedHeadersCount = 0
         while hasMore {
+            syncStatusMessage = syncedHeadersCount == 0
+                ? "Downloading message list…"
+                : "Downloading message list (\(syncedHeadersCount) fetched)…"
             let delta = try await client.syncDelta(token: token, sinceSeq: cursor)
             let cats = delta.categories
             let prefs = delta.preferences
@@ -271,26 +281,36 @@ public final class SyncEngine {
                 }
                 try storeRef.upsertMessagesFromWire(wireMsgs, newSyncSeq: nextSeq)
             }.value
+            syncedHeadersCount += wireMsgs.count
             cursor = delta.syncSeq
             hasMore = delta.hasMore && !delta.messages.isEmpty
+        }
+
+        if syncedHeadersCount > 0 {
+            reloadFromLocalStore()
         }
 
         // 4. Hydrate missing non-junk messages in fast 12-message micro-batches off-MainActor so
         // HTML parsing, FTS5 indexing, and SQLite writes never block UI responsiveness!
         var lastUIReload = Date.distantPast
+        var hydratedTotal = 0
         while true {
             let missingIds = try await Task.detached(priority: .utility) {
                 try storeRef.unhydratedNonJunkMessageIds(limit: 12)
             }.value
             if missingIds.isEmpty { break }
+            syncStatusMessage = hydratedTotal == 0
+                ? "Downloading messages…"
+                : "Downloading messages (\(hydratedTotal) ready)…"
             do {
                 let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
                 if hydrated.isEmpty { break }
                 try await Task.detached(priority: .utility) {
                     try storeRef.saveHydratedBodies(hydrated)
                 }.value
+                hydratedTotal += hydrated.count
                 let now = Date()
-                if now.timeIntervalSince(lastUIReload) >= 0.65 {
+                if hydratedTotal <= 12 || now.timeIntervalSince(lastUIReload) >= 0.65 {
                     reloadFromLocalStore()
                     lastUIReload = now
                 }

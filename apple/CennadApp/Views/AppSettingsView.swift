@@ -14,6 +14,11 @@ public struct AppSettingsView: View {
     public var body: some View {
         #if os(macOS)
         TabView {
+            SecuritySettingsPane(engine: engine)
+                .tabItem {
+                    Label("Account", systemImage: "person.crop.circle")
+                }
+
             ReadingSettingsPane(engine: engine)
                 .tabItem {
                     Label("Reading", systemImage: "envelope.open")
@@ -28,16 +33,12 @@ public struct AppSettingsView: View {
                 .tabItem {
                     Label("Composing", systemImage: "square.and.pencil")
                 }
-
-            SecuritySettingsPane(engine: engine)
-                .tabItem {
-                    Label("Security", systemImage: "lock.shield")
-                }
         }
-        .frame(width: 580, height: 500)
+        .frame(width: 580, height: 520)
         #else
         NavigationStack {
             Form {
+                AccountOverviewSection(engine: engine)
                 ReadingSettingsSections(engine: engine)
                 AppearanceSettingsSections(engine: engine)
                 ComposingSettingsSections(engine: engine)
@@ -266,9 +267,62 @@ private struct SecuritySettingsPane: View {
 
     var body: some View {
         Form {
+            AccountOverviewSection(engine: engine)
             SecuritySettingsSections(engine: engine)
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct AccountOverviewSection: View {
+    @Bindable var engine: SyncEngine
+    #if os(iOS)
+    @Environment(\.dismiss) private var dismiss
+    #endif
+
+    var body: some View {
+        Section("Cennad Account") {
+            if let user = engine.currentUser {
+                LabeledContent("Signed in as") {
+                    Text(user.email)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                }
+
+                LabeledContent("Sync Server") {
+                    Text(engine.serverURLString)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                }
+
+                LabeledContent("Connected Mailboxes") {
+                    if engine.accounts.isEmpty {
+                        Text("None")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(engine.accounts.map(\.emailAddress).joined(separator: ", "))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+
+                HStack {
+                    Spacer()
+                    Button("Sign out of Cennad", role: .destructive) {
+                        try? engine.logout()
+                        #if os(iOS)
+                        dismiss()
+                        #endif
+                    }
+                }
+            } else {
+                Text("Not currently signed in to a Cennad account.")
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
