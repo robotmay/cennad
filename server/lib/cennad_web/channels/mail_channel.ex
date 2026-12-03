@@ -8,6 +8,10 @@ defmodule CennadWeb.MailChannel do
   @impl true
   def join("user:" <> requested_user_id, _payload, socket) do
     if requested_user_id == socket.assigns.user_id do
+      if Application.get_env(:cennad, :start_runtime_on_boot, true) do
+        Cennad.Runtime.ensure_all_user_accounts_started(requested_user_id)
+      end
+
       {:ok, %{user_id: requested_user_id}, socket}
     else
       {:error, %{reason: "unauthorized_tenant"}}

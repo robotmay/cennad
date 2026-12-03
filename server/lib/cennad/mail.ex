@@ -228,6 +228,26 @@ defmodule Cennad.Mail do
     |> Repo.all(user_id: user_id)
   end
 
+  @spec known_inbox_uids(Ecto.UUID.t(), Ecto.UUID.t()) :: MapSet.t(non_neg_integer())
+  def known_inbox_uids(user_id, account_id) when is_binary(user_id) and is_binary(account_id) do
+    from(m in Message,
+      where: m.account_id == ^account_id and m.mailbox == "INBOX" and is_nil(m.deleted_at),
+      select: m.uid
+    )
+    |> Repo.all(user_id: user_id)
+    |> MapSet.new()
+  end
+
+  @spec active_account_user_ids() :: [Ecto.UUID.t()]
+  def active_account_user_ids do
+    from(ma in MailAccount,
+      where: ma.status == "active",
+      distinct: true,
+      select: ma.user_id
+    )
+    |> Repo.all(skip_tenant_check: true)
+  end
+
   @spec trust_contact(Ecto.UUID.t(), String.t(), String.t()) ::
           {:ok, TrustedContact.t()} | {:error, Ecto.Changeset.t()}
   def trust_contact(user_id, email, source \\ "sent") when is_binary(email) do

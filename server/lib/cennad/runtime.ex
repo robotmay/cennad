@@ -72,6 +72,7 @@ defmodule Cennad.Runtime do
           password: account.encrypted_credentials["password"],
           initial_uid_validity: account.inbox_uid_validity,
           initial_last_uid: account.inbox_last_uid,
+          initial_backfill_status: account.backfill_status,
           on_new_uids: &Cennad.Ingest.process_new_uids/1
         }
         |> Map.merge(Map.new(extra_opts))
@@ -96,6 +97,19 @@ defmodule Cennad.Runtime do
     end
 
     :ok
+  end
+
+  @spec boot_all_active_accounts() :: :ok
+  def boot_all_active_accounts do
+    for uid <- Mail.active_account_user_ids() do
+      ensure_all_user_accounts_started(uid)
+    end
+
+    :ok
+  rescue
+    err ->
+      Logger.warning("Skipping boot_all_active_accounts: #{Exception.message(err)}")
+      :ok
   end
 
   @spec stop_account(Ecto.UUID.t(), Ecto.UUID.t()) :: :ok

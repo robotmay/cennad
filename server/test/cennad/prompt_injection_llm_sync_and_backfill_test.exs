@@ -691,5 +691,112 @@ defmodule Cennad.PromptInjectionLlmSyncAndBackfillTest do
       assert merged_wm["category:transactional"] == 1_775_000_350.25
       assert merged_wm["all_non_junk"] == 1_775_000_200.5
     end
+
+    test "self-heals pre-v0.1.1 accounts stuck at backfill_status=none when older INBOX mail is missing",
+         %{conn: base_conn} do
+      reg =
+        base_conn
+        |> post("/api/v1/auth/register", %{
+          "email" => "legacy-backfill@cennad.wales",
+          "password" => "strong-password-123",
+          "device_name" => "iPhone"
+        })
+        |> json_response(201)
+
+      user_id = reg["user"]["id"]
+      token = reg["token"]
+
+      on_exit(fn -> Runtime.stop_user(user_id) end)
+
+      inbox_msgs =
+        for uid <- 1..32 do
+          %{
+            uid: uid,
+            flags: [],
+            parts: %{},
+            raw:
+              "From: Sender #{uid} <s#{uid}@example.org>\r\n" <>
+                "To: legacy@cennad.wales\r\n" <>
+                "Subject: Legacy Msg ##{uid}\r\n\r\n" <>
+                "Body #{uid}\r\n"
+          }
+        end
+
+      {:ok, imap} =
+        FakeImapServer.start_link(
+          username: "legacy@cennad.wales",
+          password: "imap-secret-password",
+          messages: %{"INBOX" => inbox_msgs, "Junk" => [], "Sent" => []}
+        )
+
+      imap_port = FakeImapServer.port(imap)
+
+      acc_resp =
+        base_conn
+        |> auth_conn(token)
+        |> post("/api/v1/accounts", %{
+          "label" => "Legacy Mail",
+          "email_address" => "legacy@cennad.wales",
+          "imap_host" => "127.0.0.1",
+          "imap_port" => imap_port,
+          "smtp_host" => "127.0.0.1",
+          "smtp_port" => 2525,
+          "password" => "imap-secret-password"
+        })
+        |> json_response(201)
+
+      acc_id = acc_resp["account"]["id"]
+
+      # Simulate a pre-v0.1.1 account: cursor is already at UID 32, backfill_status is still "none",
+      # and only the newest 25 messages (UIDs 8..32) exist in Postgres while UIDs 1..7 remain unimported.
+      {:ok, _} =
+        Mail.update_mail_account(user_id, acc_id, %{
+          inbox_uid_validity: 424_242,
+          inbox_last_uid: 32,
+          backfill_status: "none",
+          backfill_pending_count: 0
+        })
+
+      for uid <- 8..32 do
+        {:ok, _} =
+          Mail.upsert_message_metadata(user_id, %{
+            account_id: acc_id,
+            mailbox: "INBOX",
+            uid: uid,
+            uid_validity: 424_242,
+            flags: [],
+            triage_status: "triaged",
+            encrypted_envelope: %{
+              "subject" => "Legacy Msg ##{uid}",
+              "from_address" => "s#{uid}@example.org"
+            }
+          })
+      end
+
+      {:ok, ws} = Phoenix.ChannelTest.connect(UserSocket, %{"token" => token})
+      {:ok, _, _chan} = subscribe_and_join(ws, MailChannel, "user:#{user_id}")
+
+      acc_struct = Mail.get_mail_account(user_id, acc_id)
+
+      {:ok, _} =
+        Runtime.ensure_account_started(user_id, acc_struct,
+          transport: Transport.TCP,
+          on_new_uids: fn ev -> Ingest.process_new_uids(ev) end
+        )
+
+      assert_push "imap_idle_connected", %{account_id: ^acc_id}, 2_000
+
+      assert_push "account_status_changed",
+                  %{
+                    account_id: ^acc_id,
+                    backfill_status: "awaiting_confirmation",
+                    backfill_pending_count: 7
+                  },
+                  2_000
+
+      updated = Mail.get_mail_account(user_id, acc_id)
+      assert updated.backfill_status == "awaiting_confirmation"
+      assert updated.backfill_pending_count == 7
+    end
   end
 end

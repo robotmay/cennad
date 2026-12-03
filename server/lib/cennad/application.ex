@@ -21,7 +21,17 @@ defmodule Cennad.Application do
     # See https://hexdocs.pm/elixir/Supervisor.html
     # for other strategies and supported options
     opts = [strategy: :one_for_one, name: Cennad.Supervisor]
-    Supervisor.start_link(children, opts)
+
+    with {:ok, sup_pid} <- Supervisor.start_link(children, opts) do
+      if Application.get_env(:cennad, :start_runtime_on_boot, true) do
+        Task.start(fn ->
+          Process.sleep(250)
+          Cennad.Runtime.boot_all_active_accounts()
+        end)
+      end
+
+      {:ok, sup_pid}
+    end
   end
 
   # Tell Phoenix to update the endpoint configuration

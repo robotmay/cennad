@@ -44,6 +44,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
       on_new_uids: Map.get(config, :on_new_uids),
       last_uid: Map.get(config, :initial_last_uid, 0) || 0,
       uid_validity: Map.get(config, :initial_uid_validity),
+      backfill_status: Map.get(config, :initial_backfill_status, "none") || "none",
       client: nil,
       backoff_ms: @initial_backoff_ms,
       idle_timer_ref: nil
@@ -198,6 +199,18 @@ defmodule Cennad.Runtime.ImapIdleWorker do
   end
 
   defp discover_unseen_uids(%Client{exists: 0} = client, state) do
+    state =
+      if state.backfill_status == "none" do
+        state
+        |> Map.put(:backfill_status, "completed")
+        |> Map.put(:pending_backfill_attrs, %{
+          backfill_status: "completed",
+          backfill_pending_count: 0
+        })
+      else
+        state
+      end
+
     {:ok, client, state}
   end
 
@@ -210,10 +223,11 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
         was_initial_connect? = state.last_uid == 0
 
-        {new_uids, backfill_attrs} =
+        {client, new_uids, backfill_attrs} =
           cond do
             was_initial_connect? and length(sorted_new) > @initial_backfill_limit ->
               {
+                client,
                 Enum.take(sorted_new, -@initial_backfill_limit),
                 %{
                   backfill_status: "awaiting_confirmation",
@@ -223,6 +237,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
             was_initial_connect? ->
               {
+                client,
                 sorted_new,
                 %{
                   backfill_status: "completed",
@@ -230,8 +245,11 @@ defmodule Cennad.Runtime.ImapIdleWorker do
                 }
               }
 
+            state.backfill_status == "none" ->
+              detect_unbackfilled_legacy_inbox(client, state, sorted_new)
+
             true ->
-              {sorted_new, %{}}
+              {client, sorted_new, %{}}
           end
 
         state =
@@ -245,6 +263,13 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
         state =
           if backfill_attrs != %{} do
+            state =
+              if status = backfill_attrs[:backfill_status] do
+                %{state | backfill_status: status}
+              else
+                state
+              end
+
             Map.put(state, :pending_backfill_attrs, backfill_attrs)
           else
             state
@@ -254,6 +279,35 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp detect_unbackfilled_legacy_inbox(client, state, sorted_new) do
+    case Client.uid_search(client, "ALL") do
+      {:ok, client, all_uids} ->
+        known =
+          Cennad.Mail.known_inbox_uids(state.user_id, state.account_id)
+          |> MapSet.union(MapSet.new(sorted_new))
+
+        missing_count = Enum.count(all_uids, &(not MapSet.member?(known, &1)))
+
+        attrs =
+          if missing_count > 0 do
+            %{
+              backfill_status: "awaiting_confirmation",
+              backfill_pending_count: missing_count
+            }
+          else
+            %{
+              backfill_status: "completed",
+              backfill_pending_count: 0
+            }
+          end
+
+        {client, sorted_new, attrs}
+
+      {:error, _reason} ->
+        {client, sorted_new, %{}}
     end
   end
 
