@@ -690,6 +690,7 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
     public var isUnread: Bool
     public var isFlagged: Bool
     public let priority: String
+    public let priorityReason: String?
     public var hasAttachments: Bool
     public let trustLevel: String
     public let categorySlug: String
@@ -710,6 +711,7 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
         isUnread: Bool,
         isFlagged: Bool,
         priority: String,
+        priorityReason: String? = nil,
         hasAttachments: Bool,
         trustLevel: String,
         categorySlug: String,
@@ -735,6 +737,7 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
         self.isUnread = isUnread
         self.isFlagged = isFlagged
         self.priority = priority
+        self.priorityReason = StoredMessage.cleanPriorityReason(priorityReason, priority: priority)
         self.hasAttachments = hasAttachments
         self.trustLevel = trustLevel
         self.categorySlug = categorySlug
@@ -744,6 +747,28 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
 }
 
 extension StoredMessage {
+    /// Produces a clean, human-readable explanation for why a message was marked Urgent/Priority.
+    public var displayPriorityReason: String? {
+        Self.cleanPriorityReason(aiReasoning, priority: priority)
+    }
+
+    public static func cleanPriorityReason(_ raw: String?, priority: String) -> String? {
+        guard priority == "urgent" else { return nil }
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return "Flagged as time-sensitive"
+        }
+
+        // If manually reclassified as "Sorted into X (urgent): <note>", surface the note cleanly
+        if trimmed.hasPrefix("Sorted into ") {
+            if let colonRange = trimmed.range(of: ": ") {
+                let note = String(trimmed[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !note.isEmpty { return note }
+            }
+            return "Marked urgent by you"
+        }
+
+        return trimmed
+    }
 
     public static func parseWireDate(iso: String?, rfc2822: String?) -> Date? {
         if let iso, !iso.isEmpty {

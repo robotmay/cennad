@@ -22,6 +22,7 @@ struct MessageListView: View {
             ForEach(engine.messageRows) { row in
                 MessageRowView(
                     row: row,
+                    matchedContact: engine.localContact(forEmail: row.fromAddress),
                     previewLines: engine.listPreviewLines,
                     showDomainHint: engine.showSenderDomainHint
                 )
@@ -686,6 +687,7 @@ struct ReclassifyMessageSheet: View {
 
 private struct MessageRowView: View, Equatable {
     let row: MessageListRow
+    var matchedContact: LocalContactEntry? = nil
     var previewLines: Int = 2
     var showDomainHint: Bool = true
 
@@ -697,6 +699,7 @@ private struct MessageRowView: View, Equatable {
     private let timestampFontSize: CGFloat = 14
     private let badgeIconSize: CGFloat = 13
     private let unreadDotSize: CGFloat = 9.5
+    private let avatarSize: CGFloat = 34
     private let verticalRowPadding: CGFloat = 8
     #else
     private let senderFontSize: CGFloat = 14
@@ -706,83 +709,117 @@ private struct MessageRowView: View, Equatable {
     private let timestampFontSize: CGFloat = 12
     private let badgeIconSize: CGFloat = 11
     private let unreadDotSize: CGFloat = 8
+    private let avatarSize: CGFloat = 28
     private let verticalRowPadding: CGFloat = 6
     #endif
 
+    private var effectiveSenderName: String {
+        if row.senderPrimaryLabel.lowercased() == row.fromAddress.lowercased(),
+           let contactName = matchedContact?.displayName,
+           !contactName.isEmpty {
+            return contactName
+        }
+        return row.senderPrimaryLabel
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            // Line 1: Sender (single line) + status badges & pre-formatted timestamp
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                if row.isUnread {
-                    Circle()
-                        .fill(.blue)
-                        .frame(width: unreadDotSize, height: unreadDotSize)
-                }
+        HStack(alignment: .top, spacing: 10) {
+            if matchedContact != nil {
+                SenderAvatarCircle(
+                    name: matchedContact?.displayName ?? effectiveSenderName,
+                    email: row.fromAddress,
+                    thumbnailData: matchedContact?.thumbnailImageData,
+                    size: avatarSize
+                )
+                .padding(.top, 2)
+            }
 
-                Text(row.senderPrimaryLabel)
-                    .font(.system(size: senderFontSize, weight: row.isUnread ? .semibold : .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                if showDomainHint, let domainHint = row.domainSubtitle {
-                    Text(domainHint)
-                        .font(.system(size: domainFontSize))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 6)
-
-                if row.threadCount > 1 {
-                    HStack(spacing: 2) {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .font(.system(size: badgeIconSize - 1, weight: .semibold))
-                        Text("\(row.threadCount)")
-                            .font(.system(size: badgeIconSize, weight: .semibold).monospacedDigit())
+            VStack(alignment: .leading, spacing: 5) {
+                // Line 1: Sender (single line) + status badges & pre-formatted timestamp
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if row.isUnread {
+                        Circle()
+                            .fill(.blue)
+                            .frame(width: unreadDotSize, height: unreadDotSize)
                     }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(.quaternary.opacity(0.7), in: Capsule())
-                }
 
-                if row.isFlagged {
-                    Image(systemName: "flag.fill")
-                        .font(.system(size: badgeIconSize))
-                        .foregroundStyle(.orange)
-                }
+                    Text(effectiveSenderName)
+                        .font(.system(size: senderFontSize, weight: row.isUnread ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
 
-                if row.priority == "urgent" {
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: badgeIconSize))
-                        .foregroundStyle(.orange)
-                }
+                    if showDomainHint, let domainHint = row.domainSubtitle, matchedContact == nil {
+                        Text(domainHint)
+                            .font(.system(size: domainFontSize))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
 
-                if row.hasAttachments {
-                    Image(systemName: "paperclip")
-                        .font(.system(size: badgeIconSize))
+                    Spacer(minLength: 6)
+
+                    if row.threadCount > 1 {
+                        HStack(spacing: 2) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: badgeIconSize - 1, weight: .semibold))
+                            Text("\(row.threadCount)")
+                                .font(.system(size: badgeIconSize, weight: .semibold).monospacedDigit())
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(.quaternary.opacity(0.7), in: Capsule())
+                    }
+
+                    if row.isFlagged {
+                        Image(systemName: "flag.fill")
+                            .font(.system(size: badgeIconSize))
+                            .foregroundStyle(.orange)
+                    }
+
+                    if row.priority == "urgent" {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: badgeIconSize))
+                            .foregroundStyle(.orange)
+                    }
+
+                    if row.hasAttachments {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: badgeIconSize))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    ProvenanceTrustDot(trustLevel: row.trustLevel)
+
+                    Text(row.formattedTimestamp)
+                        .font(.system(size: timestampFontSize))
                         .foregroundStyle(.secondary)
                 }
 
-                ProvenanceTrustDot(trustLevel: row.trustLevel)
+                // Line 2: Pre-cleaned Subject
+                Text(row.cleanSubject)
+                    .font(.system(size: subjectFontSize, weight: row.isUnread ? .semibold : .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
 
-                Text(row.formattedTimestamp)
-                    .font(.system(size: timestampFontSize))
-                    .foregroundStyle(.secondary)
-            }
+                // Urgent / Priority Explanation Line (shown whenever message is marked Urgent)
+                if let urgentReason = row.priorityReason {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: badgeIconSize - 1, weight: .semibold))
+                        Text(urgentReason)
+                            .font(.system(size: domainFontSize, weight: .medium))
+                            .lineLimit(2)
+                    }
+                    .foregroundStyle(.orange)
+                }
 
-            // Line 2: Pre-cleaned Subject
-            Text(row.cleanSubject)
-                .font(.system(size: subjectFontSize, weight: row.isUnread ? .semibold : .regular))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-
-            // Line 3: Pre-cleaned Body Excerpt
-            if previewLines > 0 && !row.cleanPreview.isEmpty {
-                Text(row.cleanPreview)
-                    .font(.system(size: previewFontSize))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(previewLines)
+                // Line 3: Pre-cleaned Body Excerpt
+                if previewLines > 0 && !row.cleanPreview.isEmpty {
+                    Text(row.cleanPreview)
+                        .font(.system(size: previewFontSize))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(previewLines)
+                }
             }
         }
         .padding(.vertical, verticalRowPadding)

@@ -175,7 +175,8 @@ defmodule CennadWeb.ApiController do
       playbook: serialize_playbook(playbook),
       preferences: preferences,
       drafts: drafts,
-      contacts: contacts
+      contacts: contacts,
+      contact_hmac_key: Base.encode64(Cennad.Vault.device_contact_hmac_key(user_id))
     })
   end
 
@@ -874,6 +875,23 @@ defmodule CennadWeb.ApiController do
   def list_contacts(conn, _params) do
     contacts = Mail.list_trusted_contact_addresses(conn.assigns.user_id)
     json(conn, %{contacts: contacts})
+  end
+
+  def sync_blind_contacts(conn, %{"digests" => digests}) when is_list(digests) do
+    decoded =
+      digests
+      |> Enum.take(10_000)
+      |> Enum.reduce([], fn item, acc ->
+        with true <- is_binary(item),
+             {:ok, bin} when byte_size(bin) == 32 <- Base.decode64(item) do
+          [bin | acc]
+        else
+          _ -> acc
+        end
+      end)
+
+    {:ok, result} = Mail.replace_device_contact_digests(conn.assigns.user_id, decoded)
+    json(conn, result)
   end
 
   # Serializers & helpers

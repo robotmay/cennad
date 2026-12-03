@@ -54,6 +54,25 @@ defmodule Cennad.Vault do
     :crypto.mac(:hmac, :sha256, derive_key({:blind_index, domain}), normalized)
   end
 
+  @doc """
+  Derives a per-user 256-bit HMAC key so iOS/macOS clients can compute one-way blind digests
+  of Apple Contacts email addresses locally without uploading plaintext contact information.
+  """
+  @spec device_contact_hmac_key(String.t()) :: binary()
+  def device_contact_hmac_key(user_id) when is_binary(user_id) do
+    blind_index("device_contact_hmac_key_v1", user_id)
+  end
+
+  @doc """
+  Computes the per-user 32-byte HMAC-SHA256 digest for a normalized email address, matching
+  `CryptoKit.HMAC<SHA256>` on iOS and macOS.
+  """
+  @spec device_contact_digest(String.t(), String.t()) :: binary()
+  def device_contact_digest(user_id, email) when is_binary(user_id) and is_binary(email) do
+    normalized = email |> String.trim() |> String.downcase()
+    :crypto.mac(:hmac, :sha256, device_contact_hmac_key(user_id), normalized)
+  end
+
   defp derive_key(:encryption) do
     case Application.get_env(:cennad, :vault_key) do
       key when is_binary(key) and byte_size(key) == 32 ->

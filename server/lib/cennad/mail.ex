@@ -9,7 +9,7 @@ defmodule Cennad.Mail do
   alias Cennad.Mail.{Category, ComposeDraft, MailAccount, Message}
   alias Cennad.Privacy.{BlockingRule, TrackerDetection}
   alias Cennad.Repo
-  alias Cennad.Triage.{TriageExample, TriagePlaybook, TrustedContact}
+  alias Cennad.Triage.{DeviceContactDigest, TriageExample, TriagePlaybook, TrustedContact}
   alias Cennad.Vault
 
   @spec list_mail_accounts(Ecto.UUID.t()) :: [MailAccount.t()]
@@ -392,6 +392,111 @@ defmodule Cennad.Mail do
     |> Enum.map(& &1.encrypted_email)
     |> Enum.filter(&(is_binary(&1) and &1 != ""))
     |> Enum.uniq()
+  end
+
+  @doc """
+  Returns true when `email` matches an opaque 32-byte HMAC-SHA256 digest synced from the user's
+  on-device Apple Contacts (`device_contact_digests`).
+  """
+  @spec device_contact?(Ecto.UUID.t(), String.t()) :: boolean()
+  def device_contact?(user_id, email) when is_binary(user_id) and is_binary(email) do
+    trimmed = String.trim(email)
+
+    if trimmed == "" do
+      false
+    else
+      digest = Vault.device_contact_digest(user_id, trimmed)
+
+      from(dcd in DeviceContactDigest, where: dcd.email_digest == ^digest)
+      |> Repo.exists?(user_id: user_id)
+    end
+  end
+
+  @doc """
+  Atomically replaces the user's blind contact digests with a fresh deduplicated set of 32-byte
+  HMAC-SHA256 digests (`<= 10_000`) and rescues any non-suspicious quarantined messages from
+  senders now recognized as personal contacts.
+  """
+  @spec replace_device_contact_digests(Ecto.UUID.t(), [binary()]) ::
+          {:ok, %{stored_count: non_neg_integer(), rescued_count: non_neg_integer()}}
+  def replace_device_contact_digests(user_id, raw_digests)
+      when is_binary(user_id) and is_list(raw_digests) do
+    valid_digests =
+      raw_digests
+      |> Enum.filter(&(is_binary(&1) and byte_size(&1) == 32))
+      |> Enum.uniq()
+      |> Enum.take(10_000)
+
+    now = DateTime.utc_now()
+
+    {:ok, stored} =
+      Repo.with_tenant(user_id, fn ->
+        from(dcd in DeviceContactDigest)
+        |> Repo.delete_all(user_id: user_id)
+
+        valid_digests
+        |> Enum.chunk_every(500)
+        |> Enum.reduce(0, fn chunk, acc ->
+          rows =
+            Enum.map(chunk, fn bin ->
+              %{
+                id: Ecto.UUID.generate(),
+                user_id: user_id,
+                email_digest: bin,
+                inserted_at: now
+              }
+            end)
+
+          {count, _} = Repo.insert_all(DeviceContactDigest, rows, user_id: user_id)
+          acc + count
+        end)
+      end)
+
+    rescued = rescue_quarantined_device_contacts(user_id, MapSet.new(valid_digests))
+    {:ok, %{stored_count: stored, rescued_count: rescued}}
+  end
+
+  defp rescue_quarantined_device_contacts(_user_id, digest_set) when map_size(digest_set) == 0,
+    do: 0
+
+  defp rescue_quarantined_device_contacts(user_id, digest_set) do
+    cats = list_categories(user_id)
+    quarantine_cat = Enum.find(cats, &(&1.slug == "quarantine"))
+    personal_cat = Enum.find(cats, &(&1.slug == "personal"))
+
+    if quarantine_cat && personal_cat do
+      from(m in Message, where: m.category_id == ^quarantine_cat.id and is_nil(m.deleted_at))
+      |> Repo.all(user_id: user_id)
+      |> Enum.reduce(0, fn msg, count ->
+        env = msg.encrypted_envelope || %{}
+        prov = msg.provenance || %{}
+        from_addr = to_string(env["from_address"] || "")
+        trust_level = to_string(prov["trust_level"] || "")
+
+        if from_addr != "" and trust_level != "suspicious" and
+             not Cennad.Triage.automated_sender_address?(from_addr) and
+             MapSet.member?(digest_set, Vault.device_contact_digest(user_id, from_addr)) do
+          seq = Accounts.next_sync_seq!(user_id)
+
+          msg
+          |> Message.changeset(%{
+            category_id: personal_cat.id,
+            spam_score: 0.0,
+            triage_status: "classified",
+            ai_model: "device_contacts",
+            ai_reasoning_encrypted: "Sender matched your Contacts",
+            sync_seq: seq
+          })
+          |> Repo.update(user_id: user_id)
+
+          count + 1
+        else
+          count
+        end
+      end)
+    else
+      0
+    end
   end
 
   defp fetch_attr!(map, key) do

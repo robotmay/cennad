@@ -60,71 +60,134 @@ struct MessageReaderView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if threadMessages.count > 1 {
-                ThreadConversationStripView(
-                    messages: threadMessages,
-                    activeMessageId: displayedMessage.id,
-                    onSelect: { member in
-                        selectedThreadMemberId = member.id
-                        Task {
-                            await engine.ensureMessageHydrated(member.id)
-                            if member.isUnread {
-                                await engine.setRead(member.id, read: true)
-                            }
-                        }
+        Group {
+            #if os(iOS)
+            // Apple Mail-style unified scrolling document on iOS:
+            // Thread selector + Header + Message body + Attachments at bottom all scroll together
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if threadMessages.count > 1 {
+                        ThreadConversationStripView(
+                            messages: threadMessages,
+                            activeMessageId: displayedMessage.id,
+                            onSelect: selectThreadMember
+                        )
+                        Divider()
                     }
-                )
-                Divider()
-            }
 
-            MessageHeaderView(
-                engine: engine,
-                message: displayedMessage,
-                hasHTMLBody: hasHTMLBody,
-                showingPlainText: showingPlainText,
-                hasUnloadedRemoteImages: displayedMessage.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
-                preferPlainText: effectivePlainTextBinding,
-                showDetails: $showProvenanceDetails,
-                unsubscribeStatus: $unsubscribeStatus,
-                onReclassify: { onReclassify(displayedMessage) }
-            )
+                    MessageHeaderView(
+                        engine: engine,
+                        message: displayedMessage,
+                        hasHTMLBody: hasHTMLBody,
+                        showingPlainText: showingPlainText,
+                        hasUnloadedRemoteImages: displayedMessage.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
+                        preferPlainText: effectivePlainTextBinding,
+                        showDetails: $showProvenanceDetails,
+                        unsubscribeStatus: $unsubscribeStatus,
+                        onReclassify: { onReclassify(displayedMessage) }
+                    )
 
-            Divider()
+                    Divider()
 
-            // Body + Non-Blocking Inline Attachments Reader
-            Group {
-                if !displayedMessage.isHydrated {
-                    ProgressView("Fetching message over IMAP…")
-                        .font(.system(size: 14))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if showingPlainText {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
-                            Text(plainBodyDisplayText)
-                                .font(.system(size: CGFloat(engine.readerTextSize)))
-                                .lineSpacing(4)
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-
-                            if !displayedMessage.attachments.isEmpty {
-                                Divider()
-                                InlineAttachmentDeckView(
-                                    engine: engine,
-                                    messageId: displayedMessage.id,
-                                    attachments: displayedMessage.attachments,
-                                    onQuickLook: openQuickLook
-                                )
-                            }
+                    if !displayedMessage.isHydrated {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Loading message…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                         }
-                        .padding(20)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                    } else if showingPlainText {
+                        Text(plainBodyDisplayText)
+                            .font(.system(size: CGFloat(engine.readerTextSize)))
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 16)
+                    } else if let html = displayedMessage.htmlSanitized {
+                        HardenedWebView(
+                            sanitizedHTML: html,
+                            resolvedProxyImages: resolvedImages,
+                            fontSizePx: engine.readerTextSize,
+                            embedsInOuterScrollView: true
+                        )
                     }
-                } else if let html = displayedMessage.htmlSanitized {
-                    htmlReaderWithAttachments(html: html)
+
+                    if displayedMessage.isHydrated && !displayedMessage.attachments.isEmpty {
+                        Divider()
+                            .padding(.horizontal, 18)
+                        InlineAttachmentDeckView(
+                            engine: engine,
+                            messageId: displayedMessage.id,
+                            attachments: displayedMessage.attachments,
+                            onQuickLook: openQuickLook
+                        )
+                        .padding(18)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #else
+            VStack(alignment: .leading, spacing: 0) {
+                if threadMessages.count > 1 {
+                    ThreadConversationStripView(
+                        messages: threadMessages,
+                        activeMessageId: displayedMessage.id,
+                        onSelect: selectThreadMember
+                    )
+                    Divider()
+                }
+
+                MessageHeaderView(
+                    engine: engine,
+                    message: displayedMessage,
+                    hasHTMLBody: hasHTMLBody,
+                    showingPlainText: showingPlainText,
+                    hasUnloadedRemoteImages: displayedMessage.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
+                    preferPlainText: effectivePlainTextBinding,
+                    showDetails: $showProvenanceDetails,
+                    unsubscribeStatus: $unsubscribeStatus,
+                    onReclassify: { onReclassify(displayedMessage) }
+                )
+
+                Divider()
+
+                Group {
+                    if !displayedMessage.isHydrated {
+                        ProgressView("Fetching message over IMAP…")
+                            .font(.system(size: 14))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if showingPlainText {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 20) {
+                                Text(plainBodyDisplayText)
+                                    .font(.system(size: CGFloat(engine.readerTextSize)))
+                                    .lineSpacing(4)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                if !displayedMessage.attachments.isEmpty {
+                                    Divider()
+                                    InlineAttachmentDeckView(
+                                        engine: engine,
+                                        messageId: displayedMessage.id,
+                                        attachments: displayedMessage.attachments,
+                                        onQuickLook: openQuickLook
+                                    )
+                                }
+                            }
+                            .padding(20)
+                        }
+                    } else if let html = displayedMessage.htmlSanitized {
+                        htmlReaderWithAttachmentsMac(html: html)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            #endif
         }
         .quickLookPreview($quickLookURL)
         .onChange(of: message.id) { _, _ in
@@ -255,8 +318,19 @@ struct MessageReaderView: View {
         }
     }
 
+    private func selectThreadMember(_ member: StoredMessage) {
+        selectedThreadMemberId = member.id
+        Task {
+            await engine.ensureMessageHydrated(member.id)
+            if member.isUnread {
+                await engine.setRead(member.id, read: true)
+            }
+        }
+    }
+
+    #if os(macOS)
     @ViewBuilder
-    private func htmlReaderWithAttachments(html: String) -> some View {
+    private func htmlReaderWithAttachmentsMac(html: String) -> some View {
         let webView = HardenedWebView(
             sanitizedHTML: html,
             resolvedProxyImages: resolvedImages,
@@ -267,7 +341,6 @@ struct MessageReaderView: View {
             webView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            #if os(macOS)
             VSplitView {
                 webView
                     .frame(minHeight: 170, maxHeight: .infinity)
@@ -283,25 +356,9 @@ struct MessageReaderView: View {
                 }
                 .frame(minHeight: 220, idealHeight: 340, maxHeight: .infinity)
             }
-            #else
-            VStack(spacing: 0) {
-                webView
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                Divider()
-                ScrollView {
-                    InlineAttachmentDeckView(
-                        engine: engine,
-                        messageId: displayedMessage.id,
-                        attachments: displayedMessage.attachments,
-                        onQuickLook: openQuickLook
-                    )
-                    .padding(16)
-                }
-                .frame(maxHeight: 300)
-            }
-            #endif
         }
     }
+    #endif
 
     private var plainBodyDisplayText: String {
         let full = displayedMessage.readablePlainTextBody
@@ -396,6 +453,22 @@ private struct MessageHeaderView: View {
 
     private var prov: MessageProvenance { message.provenance }
 
+    private var matchedContact: LocalContactEntry? {
+        engine.localContact(forEmail: message.fromAddress)
+    }
+
+    #if os(iOS)
+    private let avatarSize: CGFloat = 40
+    private let senderFontSize: CGFloat = 16.5
+    private let subjectFontSize: CGFloat = 20
+    private let horizontalPadding: CGFloat = 18
+    #else
+    private let avatarSize: CGFloat = 36
+    private let senderFontSize: CGFloat = 15
+    private let subjectFontSize: CGFloat = 19
+    private let horizontalPadding: CGFloat = 20
+    #endif
+
     private static let detailDateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateStyle = .medium
@@ -404,64 +477,39 @@ private struct MessageHeaderView: View {
     }()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Tier 1: Sender Monogram + Identity (From / To) on left, Date & Unsubscribe on right
+        VStack(alignment: .leading, spacing: 11) {
+            // Tier 1: Contact Photo / Monogram + Clean Sender & Recipient Lines + Timestamp
             HStack(alignment: .top, spacing: 12) {
-                SenderAvatarCircle(name: message.fromName, email: message.fromAddress)
+                SenderAvatarCircle(
+                    name: matchedContact?.displayName ?? message.fromName,
+                    email: message.fromAddress,
+                    thumbnailData: matchedContact?.thumbnailImageData,
+                    size: avatarSize
+                )
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(primarySenderLabel)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: senderFontSize, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                            .layoutPriority(1)
                             .textSelection(.enabled)
 
-                        if let secondaryEmail = secondarySenderAddress {
-                            Text(secondaryEmail)
-                                .font(.system(size: 13.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .textSelection(.enabled)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        if let unsub = message.unsubscribeInfo, unsub.oneClick == true {
-                            if let status = unsubscribeStatus {
-                                Text(status)
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize()
-                            } else {
-                                Button("Unsubscribe") {
-                                    Task {
-                                        do {
-                                            try await engine.triggerOneClickUnsubscribe(messageId: message.id)
-                                            unsubscribeStatus = "Unsubscribed"
-                                        } catch {
-                                            unsubscribeStatus = "Unsubscribe failed"
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
-                                .fixedSize()
-                                .help("Send RFC 8058 One-Click List-Unsubscribe request via server")
-
-                                Text("·")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
+                        Spacer(minLength: 6)
 
                         Text(Self.detailDateFormatter.string(from: message.receivedAt))
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
                             .fixedSize()
+                    }
+
+                    if let secondaryEmail = secondarySenderAddress {
+                        Text(secondaryEmail)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
                     }
 
                     if !recipientSummaryLine.isEmpty {
@@ -477,77 +525,154 @@ private struct MessageHeaderView: View {
 
             // Tier 2: Full-Width Subject Headline
             Text(message.cleanSubject)
-                .font(.system(size: 19, weight: .semibold))
+                .font(.system(size: subjectFontSize, weight: .semibold))
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 1)
 
-            // Tier 3: Unified Security Pills (left) + HTML/Plain Text Toggle (right)
-            HStack(spacing: 8) {
+            // Tier 3: Quiet Typographic Provenance & Privacy Line (zero pill bubbles, zero squashing)
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         showDetails.toggle()
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        ProvenanceTrustDot(trustLevel: prov.trustLevel)
-                        Text(compactTrustSummary)
-                            .font(.system(size: 12.5, weight: .medium))
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Image(systemName: trustIconName)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(trustColor)
+
+                        Text(quietMetadataLine)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(prov.trustLevel == "suspicious" ? .red : .secondary)
+                            .multilineTextAlignment(.leading)
+
                         Image(systemName: showDetails ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.tertiary)
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(trustColor.opacity(0.13), in: Capsule())
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Inspect SPF, DKIM, DMARC, Return-Path, relay hops, and category details")
 
-                if message.trackerCount > 0 {
-                    HStack(spacing: 4) {
-                        Image(systemName: "shield.lefthalf.filled")
-                            .font(.system(size: 11))
-                        Text("\(message.trackerCount) \(message.trackerCount == 1 ? "tracker" : "trackers") stripped")
-                            .font(.system(size: 12.5, weight: .medium))
-                    }
-                    .foregroundStyle(.teal)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Color.teal.opacity(0.11), in: Capsule())
-                }
-
-                if hasUnloadedRemoteImages {
-                    Button {
-                        Task { await engine.loadRemoteImages(for: message.id) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "photo")
-                                .font(.system(size: 11))
-                            Text("Load \(message.remoteImageCount) \(message.remoteImageCount == 1 ? "Image" : "Images")")
-                                .font(.system(size: 12.5, weight: .medium))
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(.quaternary.opacity(0.55), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Fetch blocked remote images anonymously through Cennad's blind proxy")
-                }
-
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
 
                 if hasHTMLBody {
-                    Picker("Format", selection: $preferPlainText) {
-                        Text("HTML").tag(false)
-                        Text("Plain Text").tag(true)
+                    Button {
+                        preferPlainText.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: showingPlainText ? "richtext.page" : "doc.plaintext")
+                                .font(.system(size: 11.5))
+                            Text(showingPlainText ? "HTML" : "Plain")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .help("Toggle HTML or Plain Text (saved as default for \(message.fromAddress))")
+                    .buttonStyle(.plain)
+                    .help(showingPlainText ? "Switch to HTML view for \(message.fromAddress)" : "Switch to Plain Text view for \(message.fromAddress)")
                 }
+            }
+
+            // Tier 4 (Conditional): Urgent / Priority Explanation Callout
+            if let urgentReason = message.displayPriorityReason {
+                HStack(alignment: .top, spacing: 9) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 2)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Marked Urgent")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.orange)
+                        Text(urgentReason)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Button("Not Urgent") {
+                        Task {
+                            await engine.markVerdict(
+                                messageId: message.id,
+                                verdict: "keep",
+                                categorySlug: message.categorySlug,
+                                priority: "normal"
+                            )
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(Color.orange.opacity(0.22), lineWidth: 1)
+                }
+            }
+
+            // Tier 5 (Conditional): Slim Apple Mail-Style Action Bar for Blocked Remote Images / Unsubscribe
+            if hasUnloadedRemoteImages || message.unsubscribeInfo?.oneClick == true {
+                HStack(spacing: 12) {
+                    if hasUnloadedRemoteImages {
+                        HStack(spacing: 6) {
+                            Image(systemName: "photo")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                            Text("\(message.remoteImageCount) remote \(message.remoteImageCount == 1 ? "image" : "images") blocked")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Button("Load Images") {
+                            Task { await engine.loadRemoteImages(for: message.id) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .fixedSize()
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let unsub = message.unsubscribeInfo, unsub.oneClick == true {
+                        if let status = unsubscribeStatus {
+                            Text(status)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        } else {
+                            Button("Unsubscribe") {
+                                Task {
+                                    do {
+                                        try await engine.triggerOneClickUnsubscribe(messageId: message.id)
+                                        unsubscribeStatus = "Unsubscribed"
+                                    } catch {
+                                        unsubscribeStatus = "Unsubscribe failed"
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
+                            .help("Send RFC 8058 One-Click List-Unsubscribe request via server")
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 7))
             }
 
             // Conditional Warning Banner (only shown when genuine spoofing / mismatch signals exist)
@@ -581,37 +706,60 @@ private struct MessageHeaderView: View {
                 )
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 15)
+        .padding(.horizontal, horizontalPadding)
+        .padding(.vertical, 14)
     }
 
     private var primarySenderLabel: String {
         if let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return name
         }
+        if let contactName = matchedContact?.displayName, !contactName.isEmpty {
+            return contactName
+        }
         return message.fromAddress
     }
 
     private var secondarySenderAddress: String? {
-        guard let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !name.isEmpty,
-              name.lowercased() != message.fromAddress.lowercased() else {
+        let primary = primarySenderLabel
+        guard primary.lowercased() != message.fromAddress.lowercased() else {
+            if let org = matchedContact?.organizationName, !org.isEmpty {
+                return org
+            }
             return nil
+        }
+        if let org = matchedContact?.organizationName, !org.isEmpty {
+            return "\(message.fromAddress) · \(org)"
         }
         return message.fromAddress
     }
 
-    private var compactTrustSummary: String {
-        let base: String
+    private var quietMetadataLine: String {
+        var parts: [String] = []
         switch prov.trustLevel {
-        case "verified": base = "Verified"
-        case "suspicious": base = "Suspicious Origin"
-        default: base = "Unaligned"
+        case "verified": parts.append("Verified")
+        case "suspicious": parts.append("Suspicious origin")
+        default: parts.append("Unaligned sender")
         }
+
         if let esp = prov.sendingEsp, !esp.isEmpty {
-            return "\(base) · via \(esp)"
+            parts.append("via \(esp)")
         }
-        return base
+        if matchedContact != nil {
+            parts.append("In Contacts")
+        }
+        if message.trackerCount > 0 {
+            parts.append("\(message.trackerCount) \(message.trackerCount == 1 ? "tracker" : "trackers") blocked")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var trustIconName: String {
+        switch prov.trustLevel {
+        case "verified": return "checkmark.shield.fill"
+        case "suspicious": return "exclamationmark.shield.fill"
+        default: return "shield.lefthalf.filled"
+        }
     }
 
     private var recipientSummaryLine: String {
@@ -644,9 +792,11 @@ private struct MessageHeaderView: View {
     }
 }
 
-private struct SenderAvatarCircle: View {
+struct SenderAvatarCircle: View {
     let name: String?
     let email: String
+    var thumbnailData: Data? = nil
+    var size: CGFloat = 36
 
     private static let palette: [Color] = [.blue, .indigo, .teal, .cyan, .purple, .mint, .orange]
 
@@ -670,12 +820,32 @@ private struct SenderAvatarCircle: View {
     }
 
     var body: some View {
-        Text(initials)
-            .font(.system(size: 14, weight: .semibold, design: .rounded))
-            .foregroundStyle(tint)
-            .frame(width: 36, height: 36)
-            .background(tint.opacity(0.15), in: Circle())
-            .padding(.top, 1)
+        Group {
+            if let thumbnailData, let platformImage = makeAvatarImage(from: thumbnailData) {
+                platformImage
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+            } else {
+                Text(initials)
+                    .font(.system(size: round(size * 0.39), weight: .semibold, design: .rounded))
+                    .foregroundStyle(tint)
+                    .frame(width: size, height: size)
+                    .background(tint.opacity(0.15), in: Circle())
+            }
+        }
+        .padding(.top, 1)
+    }
+
+    private func makeAvatarImage(from data: Data) -> Image? {
+        #if os(iOS)
+        guard let uiImg = UIImage(data: data) else { return nil }
+        return Image(uiImage: uiImg)
+        #elseif os(macOS)
+        guard let nsImg = NSImage(data: data) else { return nil }
+        return Image(nsImage: nsImg)
+        #endif
     }
 }
 
@@ -983,11 +1153,35 @@ private struct InlineAttachmentCard: View {
                 }
 
         case .pdf(let pdfDoc):
+            #if os(iOS)
+            if let firstPage = pdfDoc.page(at: 0) {
+                let thumb = firstPage.thumbnail(of: CGSize(width: 720, height: 960), for: .mediaBox)
+                Image(uiImage: thumb)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 420)
+                    .padding(12)
+                    .onTapGesture {
+                        onQuickLook(attachment, item.rawData)
+                    }
+            }
+            #else
             InlinePDFPreviewView(attachmentKey: cacheKey, document: pdfDoc)
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: 380, idealHeight: 460)
+            #endif
 
         case .text(let snippet):
+            #if os(iOS)
+            Text(snippet)
+                .font(.system(size: 13.5, design: .monospaced))
+                .lineLimit(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .onTapGesture {
+                    onQuickLook(attachment, item.rawData)
+                }
+            #else
             ScrollView {
                 Text(snippet)
                     .font(.system(size: 13.5, design: .monospaced))
@@ -996,6 +1190,7 @@ private struct InlineAttachmentCard: View {
                     .padding(14)
             }
             .frame(maxHeight: 300)
+            #endif
 
         case .binary:
             HStack(spacing: 10) {
@@ -1099,33 +1294,6 @@ private struct InlinePDFPreviewView: NSViewRepresentable {
     }
 
     func updateNSView(_ pdfView: PDFView, context: Context) {
-        guard context.coordinator.loadedKey != attachmentKey else { return }
-        context.coordinator.loadedKey = attachmentKey
-        pdfView.document = document
-    }
-}
-#elseif os(iOS)
-private struct InlinePDFPreviewView: UIViewRepresentable {
-    let attachmentKey: String
-    let document: PDFDocument
-
-    final class Coordinator {
-        var loadedKey: String = ""
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> PDFView {
-        let pdfView = PDFView()
-        pdfView.autoScales = true
-        pdfView.displayMode = .singlePageContinuous
-        pdfView.displaysPageBreaks = true
-        pdfView.document = document
-        context.coordinator.loadedKey = attachmentKey
-        return pdfView
-    }
-
-    func updateUIView(_ pdfView: PDFView, context: Context) {
         guard context.coordinator.loadedKey != attachmentKey else { return }
         context.coordinator.loadedKey = attachmentKey
         pdfView.document = document

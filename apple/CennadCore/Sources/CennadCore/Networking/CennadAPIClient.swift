@@ -31,6 +31,18 @@ public struct BootstrapResponse: Codable, Sendable {
     public let preferences: SyncedPreferencesDTO?
     public let drafts: [ServerDraftDTO]?
     public let contacts: [String]?
+    public let contactHmacKey: String?
+
+    enum CodingKeys: String, CodingKey {
+        case user
+        case categories
+        case accounts
+        case playbook
+        case preferences
+        case drafts
+        case contacts
+        case contactHmacKey = "contact_hmac_key"
+    }
 }
 
 public struct SyncDeltaResponse: Codable, Sendable {
@@ -207,6 +219,28 @@ public final class CennadAPIClient: Sendable {
             method: "DELETE",
             path: "/api/v1/drafts/\(draftId.uuidString.lowercased())",
             token: token
+        )
+    }
+
+    public struct BlindContactsSyncResponse: Codable, Sendable {
+        public let storedCount: Int
+        public let rescuedCount: Int
+
+        enum CodingKeys: String, CodingKey {
+            case storedCount = "stored_count"
+            case rescuedCount = "rescued_count"
+        }
+    }
+
+    public func syncBlindContactDigests(token: String, digests: [String]) async throws -> BlindContactsSyncResponse {
+        struct Body: Encodable {
+            let digests: [String]
+        }
+        return try await requestJSON(
+            method: "POST",
+            path: "/api/v1/contacts/blind_sync",
+            token: token,
+            body: Body(digests: digests)
         )
     }
 

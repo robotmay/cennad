@@ -25,6 +25,8 @@
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
+    <key>NSContactsUsageDescription</key>
+    <string>Cennad uses your Contacts on this device to show sender photos and names, autocomplete recipients, and privately recognize known senders using one-way digests — your contact details and photos are never uploaded.</string>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UISupportedInterfaceOrientations</key>

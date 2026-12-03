@@ -59,6 +59,9 @@ public final class SyncEngine {
     public var isSyncing: Bool = false
     public var syncStatusMessage: String? = nil
     public var lastErrorMessage: String?
+    public var contactsAuthorizationState: ContactsAuthorizationState = .notDetermined
+    public var localContactsLoadedCount: Int = 0
+    public var contactsRevision: Int = 0
 
     /// Per-message resolved proxy image Data URIs (`[messageId: [proxyToken: dataURI]]`).
     public var loadedRemoteImages: [String: [String: String]] = [:]
@@ -71,6 +74,12 @@ public final class SyncEngine {
     /// never trigger global `@Observable` UI re-renders or block `@MainActor`).
     @ObservationIgnored
     private let attachmentCache = AttachmentMemoryCache()
+    @ObservationIgnored
+    public let contactsBridge = LocalContactsBridge()
+    @ObservationIgnored
+    private var contactHmacKeyBase64: String?
+    @ObservationIgnored
+    private var lastUploadedContactsFingerprint: String?
 
     public let store: MailStore
     public let credentials: any CredentialStore
@@ -104,7 +113,17 @@ public final class SyncEngine {
         if self.authToken != nil {
             self.currentUser = try? store.loadCachedUser()
         }
+        self.contactsAuthorizationState = contactsBridge.authorizationState
         reloadFromLocalStore()
+
+        self.contactsBridge.onContactsUpdated = { [weak self] in
+            self?.handleLocalContactsUpdated()
+        }
+        if contactsBridge.authorizationState.isGranted {
+            Task { @MainActor [weak self] in
+                await self?.contactsBridge.reloadIfAuthorized()
+            }
+        }
     }
 
     public func restoreSessionIfAvailable() async {
@@ -224,6 +243,8 @@ public final class SyncEngine {
         playbook = nil
         blockingRules = []
         privacyStats = PrivacyStatsResponse()
+        contactHmacKeyBase64 = nil
+        lastUploadedContactsFingerprint = nil
     }
 
     // MARK: - Sync, Outbox Replay & Selective Non-Junk Hydration
@@ -255,10 +276,20 @@ public final class SyncEngine {
         if let serverContacts = boot.contacts {
             try? store.saveKnownContacts(serverContacts)
         }
+        if let hmacKey = boot.contactHmacKey, !hmacKey.isEmpty {
+            contactHmacKeyBase64 = hmacKey
+        }
         if let prefs = boot.preferences {
             await reconcilePreferencesOnSync(prefs, client: client, token: token)
         }
         reloadFromLocalStore()
+
+        if contactsBridge.authorizationState.isGranted {
+            if contactsBridge.uniqueContactCount == 0 {
+                await contactsBridge.reloadIfAuthorized()
+            }
+            await syncBlindContactsIfNeeded(client: client, token: token)
+        }
 
         // 3. Page delta sync from last local cursor (writing off-MainActor so large delta batches never stall UI)
         let storeRef = self.store
@@ -964,7 +995,74 @@ public final class SyncEngine {
     }
 
     public func suggestContacts(for query: String, limit: Int = 6) -> [ContactSuggestion] {
-        (try? store.suggestContacts(query: query, limit: limit)) ?? []
+        var combined: [ContactSuggestion] = []
+        var seen = Set<String>()
+
+        for local in contactsBridge.suggest(matching: query, limit: limit) {
+            if seen.insert(local.address).inserted {
+                combined.append(local)
+            }
+        }
+
+        let dbMatches = (try? store.suggestContacts(query: query, limit: limit)) ?? []
+        for item in dbMatches where combined.count < limit {
+            if seen.insert(item.address).inserted {
+                combined.append(item)
+            }
+        }
+
+        return Array(combined.prefix(limit))
+    }
+
+    public func localContact(forEmail email: String) -> LocalContactEntry? {
+        _ = contactsRevision
+        return contactsBridge.lookup(email: email)
+    }
+
+    @discardableResult
+    public func requestContactsAccess() async -> Bool {
+        let granted = await contactsBridge.requestAccessAndReload()
+        contactsAuthorizationState = contactsBridge.authorizationState
+        localContactsLoadedCount = contactsBridge.uniqueContactCount
+        contactsRevision &+= 1
+        if granted, let token = currentToken, let client = try? makeClient() {
+            await syncBlindContactsIfNeeded(client: client, token: token)
+        }
+        return granted
+    }
+
+    private func handleLocalContactsUpdated() {
+        contactsAuthorizationState = contactsBridge.authorizationState
+        localContactsLoadedCount = contactsBridge.uniqueContactCount
+        contactsRevision &+= 1
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        Task {
+            await syncBlindContactsIfNeeded(client: client, token: token)
+        }
+    }
+
+    private func syncBlindContactsIfNeeded(client: CennadAPIClient, token: String) async {
+        guard contactsBridge.authorizationState.isGranted,
+              let hmacKey = contactHmacKeyBase64, !hmacKey.isEmpty else { return }
+
+        let emails = Array(contactsBridge.contactsByEmail.keys)
+        let computed = await Task.detached(priority: .utility) {
+            LocalContactsBridge.computeBlindDigests(emails: emails, hmacKeyBase64: hmacKey)
+        }.value
+
+        guard let computed, computed.fingerprint != lastUploadedContactsFingerprint else { return }
+
+        if let resp = try? await client.syncBlindContactDigests(token: token, digests: computed.digests) {
+            lastUploadedContactsFingerprint = computed.fingerprint
+            if resp.rescuedCount > 0 {
+                // Pull updated metadata immediately if quarantined contacts were rescued
+                if let cursor = try? store.lastSyncSeq(),
+                   let delta = try? await client.syncDelta(token: token, sinceSeq: cursor) {
+                    try? store.upsertMessagesFromWire(delta.messages, newSyncSeq: delta.syncSeq)
+                    reloadFromLocalStore()
+                }
+            }
+        }
     }
 
     public func messagesInThread(for message: StoredMessage) -> [StoredMessage] {

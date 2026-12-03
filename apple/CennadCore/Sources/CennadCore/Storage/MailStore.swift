@@ -693,7 +693,7 @@ public final class MailStore: Sendable {
 
     private static let rowProjectionColumns = """
         id, accountId, mailbox, threadKey, cleanSubject, fromName, fromAddress, fromDomain,
-        cleanPreview, isUnreadFlag, isFlaggedFlag, priority, hasAttachments,
+        cleanPreview, isUnreadFlag, isFlaggedFlag, priority, aiReasoning, hasAttachments,
         trustLevelString, categorySlug, receivedAt
         """
 
@@ -832,7 +832,7 @@ public final class MailStore: Sendable {
         let fetchLimit = safeLimit + 1
         let projectedCols = """
             m.id, m.accountId, m.mailbox, m.threadKey, m.cleanSubject, m.fromName, m.fromAddress, m.fromDomain,
-            m.cleanPreview, m.isUnreadFlag, m.isFlaggedFlag, m.priority, m.hasAttachments,
+            m.cleanPreview, m.isUnreadFlag, m.isFlaggedFlag, m.priority, m.aiReasoning, m.hasAttachments,
             m.trustLevelString, m.categorySlug, m.receivedAt
             """
 
@@ -1151,6 +1151,7 @@ public final class MailStore: Sendable {
                     isUnread: row["isUnreadFlag"],
                     isFlagged: row["isFlaggedFlag"],
                     priority: row["priority"],
+                    priorityReason: row["aiReasoning"],
                     hasAttachments: row["hasAttachments"],
                     trustLevel: row["trustLevelString"],
                     categorySlug: row["categorySlug"],

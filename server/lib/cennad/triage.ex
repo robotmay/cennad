@@ -47,11 +47,16 @@ defmodule Cennad.Triage do
          }}
 
       _ ->
-        # Layer 1B: Trusted Contact Graph (strictly for human 1:1 correspondents — never for
-        # automated/noreply senders, ESP-relayed transactional mail, or List-Unsubscribe broadcasts)
-        if from_addr != "" and provenance.trust_level != "suspicious" and
+        in_trusted_graph? = from_addr != "" and Mail.trusted_contact?(user_id, from_addr)
+        in_device_contacts? = from_addr != "" and Mail.device_contact?(user_id, from_addr)
+        known_contact? = in_trusted_graph? or in_device_contacts?
+
+        # Layer 1B: Trusted Contact Graph & Blind Apple Contacts Digests (strictly for human 1:1
+        # correspondents — never for automated/noreply senders, ESP broadcasts, or List-Unsubscribe;
+        # delegates messages with time-sensitive/urgent cues to Layer 3 so urgency + reason are captured!)
+        if known_contact? and provenance.trust_level != "suspicious" and
              not automated_or_transactional_message?(env, provenance) and
-             Mail.trusted_contact?(user_id, from_addr) do
+             not potential_urgent_message?(env, mime) do
           personal_cat = find_category(categories, "personal")
 
           {:ok,
@@ -62,12 +67,24 @@ defmodule Cennad.Triage do
              notify_policy: (personal_cat && personal_cat.notify_policy) || "push",
              priority: "normal",
              spam_score: 0.0,
-             ai_model: "trusted_graph",
-             reasoning: "Known correspondent in your Trusted Contact Graph"
+             ai_model: if(in_device_contacts?, do: "device_contacts", else: "trusted_graph"),
+             reasoning:
+               if(in_device_contacts?,
+                 do: "Sender matched your Contacts",
+                 else: "Known correspondent in your Trusted Contact Graph"
+               )
            }}
         else
           # Layers 2 & 3: Few-shot vector lookup + LLM classification
-          classify_with_ai(user_id, categories, mime, provenance, privacy_scan, ai_overrides)
+          classify_with_ai(
+            user_id,
+            categories,
+            mime,
+            provenance,
+            privacy_scan,
+            ai_overrides,
+            known_contact?
+          )
         end
     end
   end
@@ -349,7 +366,15 @@ defmodule Cennad.Triage do
 
   # Internal AI pipeline
 
-  defp classify_with_ai(user_id, categories, mime, provenance, privacy_scan, ai_overrides) do
+  defp classify_with_ai(
+         user_id,
+         categories,
+         mime,
+         provenance,
+         privacy_scan,
+         ai_overrides,
+         known_contact?
+       ) do
     {provider, config} = Provider.resolve(ai_overrides)
     env = mime.envelope
     body_excerpt = mime.text_plain || env.preview || ""
@@ -361,6 +386,7 @@ defmodule Cennad.Triage do
 
     signals = %{
       from_domain: env.from_domain,
+      sender_in_user_contacts: known_contact?,
       return_path_aligned: provenance.return_path_aligned,
       reply_to_mismatch: provenance.reply_to_mismatch,
       trust_level: provenance.trust_level,
@@ -397,9 +423,17 @@ defmodule Cennad.Triage do
     }
 
     with {:ok, ai_res} <- provider.classify_email(bundle, config) do
+      effective_slug =
+        if known_contact? and provenance.trust_level != "suspicious" and
+             ai_res.category_slug == "quarantine" do
+          "personal"
+        else
+          ai_res.category_slug
+        end
+
       matched_cat =
-        find_category(categories, ai_res.category_slug) ||
-          if(ai_res.spam_score >= 0.75,
+        find_category(categories, effective_slug) ||
+          if(ai_res.spam_score >= 0.75 and not known_contact?,
             do: find_category(categories, "quarantine"),
             else: find_category(categories, "personal")
           ) || hd(categories)
@@ -601,5 +635,16 @@ defmodule Cennad.Triage do
         ~r/\b(receipt|invoice|order\s*#|order\s+confirmation|payment|payout|refund|dispatched|shipped|statement|transfer\s+sent)\b/i,
         subject
       )
+  end
+
+  defp potential_urgent_message?(env, mime) do
+    subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
+    preview = to_string(mime[:text_plain] || Map.get(env, :preview) || "")
+    combined = subject <> " " <> String.slice(preview, 0, 500)
+
+    Regex.match?(
+      ~r/\b(urgent|asap|immediately|emergency|action\s+required|time[- ]sensitive|overdue|declined|failed|locked|suspended|security\s+alert|verification\s+code|2fa|otp|deadline|today)\b/i,
+      combined
+    )
   end
 end

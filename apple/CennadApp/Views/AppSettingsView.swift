@@ -309,6 +309,24 @@ private struct AccountOverviewSection: View {
                     }
                 }
 
+                LabeledContent("Apple Contacts") {
+                    switch engine.contactsAuthorizationState {
+                    case .authorized, .limited:
+                        Text("Active locally (\(engine.localContactsLoadedCount) with email · blind digests only)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    case .notDetermined:
+                        Button("Enable Contacts…") {
+                            Task { await engine.requestContactsAccess() }
+                        }
+                        .controlSize(.small)
+                    case .denied, .restricted:
+                        Text("Disabled in System Settings")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 HStack {
                     Spacer()
                     Button("Sign out of Cennad", role: .destructive) {

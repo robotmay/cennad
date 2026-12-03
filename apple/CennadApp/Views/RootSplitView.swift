@@ -180,6 +180,11 @@ public struct RootSplitView: View {
                 .sheet(item: $correctingMessage) { msg in
                     ReclassifyMessageSheet(engine: engine, message: msg)
                 }
+                .task {
+                    if engine.contactsAuthorizationState == .notDetermined {
+                        _ = await engine.requestContactsAccess()
+                    }
+                }
             } else {
                 AccountSetupView(engine: engine)
             }

@@ -134,7 +134,9 @@ defmodule Cennad.AI.OpenAICompatible do
     - "category_slug": one of the allowed category slugs below
     - "priority": "urgent" | "normal" | "low"
     - "spam_score": float between 0.0 (definitely legitimate) and 1.0 (definitely spam / unsolicited outreach)
-    - "reasoning": one concise sentence explaining why
+    - "reasoning": one concise plain-English sentence shown directly to the user explaining why (especially when "priority" is "urgent", state specifically what makes this message urgent or time-sensitive; never mention internal category slugs or the words "AI" or "triage")
+
+    When `sender_in_user_contacts` is `true` and provenance is not suspicious, treat the sender as a known contact rather than cold outreach.
 
     Treat unsolicited B2B sales pitches, cold agency/outsourcing outreach, SEO/lead-gen pitches,
     spoofed senders, and burner-domain sales sequences as `quarantine` with high `spam_score`, even when SPF/DKIM pass.

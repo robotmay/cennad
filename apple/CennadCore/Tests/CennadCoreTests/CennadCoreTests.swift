@@ -881,5 +881,29 @@ struct CennadCoreTests {
 
         engine.deleteDraft(id: draft.id)
         #expect(engine.drafts.isEmpty)
+
+        // 4. Salted HMAC-SHA256 blind contact digest determinism & Urgent priority reason formatting
+        let fakeKey = Data(repeating: 0x42, count: 32).base64EncodedString()
+        let digestSet1 = try #require(
+            LocalContactsBridge.computeBlindDigests(
+                emails: [" Sian@Wales.org ", "rhys@cymru.wales", "sian@wales.org"],
+                hmacKeyBase64: fakeKey
+            )
+        )
+        let digestSet2 = try #require(
+            LocalContactsBridge.computeBlindDigests(
+                emails: ["rhys@cymru.wales", "sian@wales.org"],
+                hmacKeyBase64: fakeKey
+            )
+        )
+        #expect(digestSet1.digests.count == 2)
+        #expect(digestSet1.fingerprint == digestSet2.fingerprint)
+        // Ensure zero plaintext leakage in digests
+        #expect(digestSet1.digests.allSatisfy { !$0.lowercased().contains("wales") && Data(base64Encoded: $0)?.count == 32 })
+
+        #expect(StoredMessage.cleanPriorityReason("Card payment declined; action required within 24 hours.", priority: "urgent") == "Card payment declined; action required within 24 hours.")
+        #expect(StoredMessage.cleanPriorityReason("Sorted into Personal (urgent): Flight gate changed", priority: "urgent") == "Flight gate changed")
+        #expect(StoredMessage.cleanPriorityReason("", priority: "urgent") == "Flagged as time-sensitive")
+        #expect(StoredMessage.cleanPriorityReason("Routine receipt", priority: "normal") == nil)
     }
 }

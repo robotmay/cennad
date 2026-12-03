@@ -97,16 +97,18 @@ public enum HardenedHTMLBuilder {
           <meta http-equiv="Content-Security-Policy" content="\(strictCSP)">
           <style>
             :root { color-scheme: light dark; }
+            * { box-sizing: border-box; }
             html, body {
               margin: 0;
-              padding: 16px 20px;
+              padding: 16px 18px;
               font-family: -apple-system, BlinkMacSystemFont, sans-serif;
               font-size: \(clampedFontPx)px;
               line-height: 1.55;
               word-wrap: break-word;
               overflow-wrap: anywhere;
             }
-            img { max-width: 100%; height: auto; border-radius: 6px; }
+            img, table { max-width: 100%; height: auto; }
+            img { border-radius: 6px; }
             img[data-cennad-remote-url]:not([src]) {
               display: inline-block;
               min-height: 28px;

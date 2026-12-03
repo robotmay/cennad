@@ -64,6 +64,7 @@ defmodule CennadWeb.Router do
     post "/drafts", ApiController, :upsert_draft
     delete "/drafts/:id", ApiController, :delete_draft
     get "/contacts", ApiController, :list_contacts
+    post "/contacts/blind_sync", ApiController, :sync_blind_contacts
 
     get "/privacy/stats", ApiController, :privacy_stats
     get "/privacy/rules", ApiController, :list_rules

@@ -242,5 +242,30 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
     after
       Application.put_env(:cennad, :trust_proxy_headers, false)
     end
+
+    # 6. Blind Apple Contacts HMAC-SHA256 digest sync & cross-tenant isolation
+    boot_resp = mac_conn |> get("/api/v1/bootstrap") |> json_response(200)
+    hmac_key_b64 = boot_resp["contact_hmac_key"]
+    assert is_binary(hmac_key_b64)
+    {:ok, hmac_key_bytes} = Base.decode64(hmac_key_b64)
+    assert byte_size(hmac_key_bytes) == 32
+
+    # Client computes HMAC-SHA256 locally without sending plaintext email
+    contact_digest_b64 =
+      :crypto.mac(:hmac, :sha256, hmac_key_bytes, "friend@cymru.wales")
+      |> Base.encode64()
+
+    sync_res =
+      mac_conn
+      |> post("/api/v1/contacts/blind_sync", %{"digests" => [contact_digest_b64, "not-a-valid-32b"]})
+      |> json_response(200)
+
+    assert sync_res["stored_count"] == 1
+    assert Mail.device_contact?(alice.id, "  Friend@Cymru.Wales ")
+    refute Mail.device_contact?(alice.id, "stranger@cymru.wales")
+
+    # Another tenant cannot match Alice's blind contact digest
+    {:ok, bob} = Accounts.register_user(%{email: "bob-contacts@cennad.wales", password: "bob-password-123"})
+    refute Mail.device_contact?(bob.id, "friend@cymru.wales")
   end
 end
