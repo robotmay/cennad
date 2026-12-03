@@ -432,7 +432,7 @@ defmodule Cennad.Ingest do
           allow_move_to_junk?
         )
       end,
-      max_concurrency: 6,
+      max_concurrency: 3,
       timeout: 60_000,
       on_timeout: :kill_task
     )
@@ -548,7 +548,8 @@ defmodule Cennad.Ingest do
                   parsed = MIME.parse(raw_hdr <> "\r\n\r\n")
 
                   for entry <- (parsed.envelope.to || []) ++ (parsed.envelope.cc || []),
-                      is_binary(entry.address) and entry.address != "" do
+                      is_binary(entry.address) and entry.address != "" and
+                        not Triage.automated_sender_address?(entry.address) do
                     _ = Mail.trust_contact(user_id, entry.address, "sent")
                   end
                 end

@@ -784,5 +784,28 @@ struct CennadCoreTests {
         #expect(unquotedReply.bodyText.isEmpty)
         let quotedReply = ComposeDraft.reply(to: sample, includeQuote: true)
         #expect(quotedReply.bodyText.contains("> Original body text here"))
+
+        // Paginated list loading: >80 messages loads 80 rows initially, expands on demand, and resets on filter switch
+        var bulkWire: [MessageWireDTO] = []
+        var bulkHydrated: [HydratedBodyDTO] = []
+        for i in 1...110 {
+            let mid = "m-page-\(i)"
+            bulkWire.append(sampleWireMessage(id: mid, uid: Int64(100 + i), subject: "Item \(i)", syncSeq: Int64(i)))
+            bulkHydrated.append(HydratedBodyDTO(messageId: mid, textPlain: "Body \(i)"))
+        }
+        try store.upsertMessagesFromWire(bulkWire, newSyncSeq: 110)
+        try store.saveHydratedBodies(bulkHydrated)
+
+        engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+        #expect(engine.messageRows.count == SyncEngine.pageSize)
+        #expect(engine.hasMoreMessages == true)
+
+        engine.loadMoreMessages()
+        #expect(engine.messageRows.count == 110)
+        #expect(engine.hasMoreMessages == false)
+
+        engine.selectMailboxFilter(categorySlug: "personal", priorityOnly: false)
+        #expect(engine.currentListLimit == SyncEngine.pageSize)
+        #expect(engine.messageRows.count == SyncEngine.pageSize)
     }
 }

@@ -208,6 +208,17 @@ defmodule Cennad.Mail do
     |> Repo.exists?(user_id: user_id)
   end
 
+  @spec untrust_contact(Ecto.UUID.t(), String.t()) :: non_neg_integer()
+  def untrust_contact(user_id, email) when is_binary(email) do
+    hash = Vault.blind_index("trusted_contact", email)
+
+    {deleted, _} =
+      from(tc in TrustedContact, where: tc.email_hash == ^hash)
+      |> Repo.delete_all(user_id: user_id)
+
+    deleted
+  end
+
   @spec record_triage_example(Ecto.UUID.t(), map()) ::
           {:ok, TriageExample.t()} | {:error, Ecto.Changeset.t()}
   def record_triage_example(user_id, attrs) when is_map(attrs) do

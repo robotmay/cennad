@@ -47,8 +47,10 @@ defmodule Cennad.Triage do
          }}
 
       _ ->
-        # Layer 1B: Trusted Contact Graph (only when sender did not fail auth / spoof)
+        # Layer 1B: Trusted Contact Graph (strictly for human 1:1 correspondents — never for
+        # automated/noreply senders, ESP-relayed transactional mail, or List-Unsubscribe broadcasts)
         if from_addr != "" and provenance.trust_level != "suspicious" and
+             not automated_or_transactional_message?(env, provenance) and
              Mail.trusted_contact?(user_id, from_addr) do
           personal_cat = find_category(categories, "personal")
 
@@ -117,11 +119,19 @@ defmodule Cennad.Triage do
         :ok
     end
 
-    if verdict == "keep" do
-      from_addr = message.encrypted_envelope["from_address"]
+    from_addr = message.encrypted_envelope["from_address"]
 
-      if is_binary(from_addr) and from_addr != "",
-        do: Mail.trust_contact(user_id, from_addr, "manual")
+    cond do
+      verdict == "keep" and target_cat.slug == "personal" and
+        is_binary(from_addr) and from_addr != "" and not automated_sender_address?(from_addr) ->
+        Mail.trust_contact(user_id, from_addr, "manual")
+
+      is_binary(from_addr) and from_addr != "" and
+          (verdict == "junk" or target_cat.slug != "personal") ->
+        Mail.untrust_contact(user_id, from_addr)
+
+      true ->
+        :ok
     end
 
     correction_reasoning =
@@ -270,7 +280,7 @@ defmodule Cennad.Triage do
       sent_envelopes
       |> Enum.flat_map(fn env -> (env[:to] || []) ++ (env[:cc] || []) end)
       |> Enum.map(& &1.address)
-      |> Enum.reject(&(&1 == ""))
+      |> Enum.reject(&(&1 == "" or automated_sender_address?(&1)))
       |> Enum.uniq()
       |> Enum.reduce(0, fn addr, acc ->
         case Mail.trust_contact(user_id, addr, "sent") do
@@ -537,5 +547,59 @@ defmodule Cennad.Triage do
 
   defp envelope_sample_summary(env, tag) do
     "source=#{tag} domain=#{env[:from_domain]} subject=#{env[:subject]} preview=#{String.slice(env[:preview] || "", 0, 200)}"
+  end
+
+  @automated_local_parts ~w(
+    noreply no-reply no_reply donotreply do-not-reply do_not_reply
+    invoicing invoices invoice receipts receipt billing payments payment
+    payouts payout orders order shipping tracking notifications notification
+    notify alerts alert automated auto mailer-daemon postmaster bounce bounces
+    newsletter newsletters digest updates system
+  )
+
+  @automated_subdomain_prefixes ~w(
+    messaging. mail. email. notify. notifications. alerts. transactional.
+    bounce. bounces. em. e. mg. post.
+  )
+
+  @doc """
+  Returns true when `address` looks like an automated / bulk / role notification sender
+  (e.g., `noreply@`, `invoicing@messaging.squareup.com`) rather than a human 1:1 correspondent.
+  """
+  @spec automated_sender_address?(String.t() | nil) :: boolean()
+  def automated_sender_address?(address) when is_binary(address) do
+    normalized = address |> String.trim() |> String.downcase()
+
+    case String.split(normalized, "@", parts: 2) do
+      [local, domain] when local != "" and domain != "" ->
+        base_local = local |> String.split("+", parts: 2) |> hd()
+
+        base_local in @automated_local_parts or
+          String.contains?(base_local, ["noreply", "no-reply", "donotreply", "mailer-daemon"]) or
+          Enum.any?(@automated_subdomain_prefixes, &String.starts_with?(domain, &1))
+
+      _ ->
+        false
+    end
+  end
+
+  def automated_sender_address?(_), do: false
+
+  defp automated_or_transactional_message?(env, provenance) do
+    from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""
+    subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
+    sending_esp = Map.get(provenance, :sending_esp) || Map.get(provenance, "sending_esp")
+
+    has_list_unsub? =
+      get_in(provenance, [:unsubscribe, :has_list_unsubscribe]) == true or
+        get_in(provenance, ["unsubscribe", "has_list_unsubscribe"]) == true
+
+    automated_sender_address?(from_addr) or
+      not is_nil(sending_esp) or
+      has_list_unsub? or
+      Regex.match?(
+        ~r/\b(receipt|invoice|order\s*#|order\s+confirmation|payment|payout|refund|dispatched|shipped|statement|transfer\s+sent)\b/i,
+        subject
+      )
   end
 end

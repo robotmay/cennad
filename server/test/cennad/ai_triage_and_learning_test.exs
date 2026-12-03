@@ -203,5 +203,24 @@ defmodule Cennad.AiTriageAndLearningTest do
 
     assert {:ok, %{category_slug: "transactional", priority: "urgent", ai_model: "glm-5.3-flash"}} =
              Triage.evaluate_message(user.id, mime_hz, prov_hz, priv_hz, test_ai_config())
+
+    # 6. Automated/transactional senders (e.g. Square messaging.squareup.com) NEVER get forced
+    # into Personal via trusted_graph even if present in Sent or reclassified to Transactional!
+    assert Triage.automated_sender_address?("invoicing@messaging.squareup.com") == true
+    assert Triage.automated_sender_address?("noreply@example.com") == true
+    assert Triage.automated_sender_address?("ceri@wales.dev") == false
+
+    {:ok, _} = Mail.trust_contact(user.id, "invoicing@messaging.squareup.com", "sent")
+
+    square_raw =
+      "Authentication-Results: mx; spf=pass; dkim=pass header.d=messaging.squareup.com; dmarc=pass\r\n" <>
+        "From: Square <invoicing@messaging.squareup.com>\r\nSubject: You received a payment of £42.00\r\n\r\nSquare receipt."
+
+    mime_sq = MIME.parse(square_raw)
+    prov_sq = Provenance.analyze(mime_sq)
+    priv_sq = TrackerInspector.inspect_and_sanitize(mime_sq.html_raw, user_id: user.id)
+
+    assert {:ok, %{category_slug: "transactional", ai_model: "glm-5.3-flash"}} =
+             Triage.evaluate_message(user.id, mime_sq, prov_sq, priv_sq, test_ai_config())
   end
 end

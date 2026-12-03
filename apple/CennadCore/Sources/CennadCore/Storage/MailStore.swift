@@ -669,53 +669,82 @@ public final class MailStore: Sendable {
         NULL AS htmlSanitized, remoteImageCount, blockedBeaconCount, unwrappedLinkCount, attachmentsJSON
         """
 
-    /// Fast scalar-only list query for `MessageListView` (skips reading `htmlSanitized`, `textPlain`,
-    /// `envelopeJSON`, `provenanceJSON`, and `attachmentsJSON` blobs completely).
-    public func listMessageRows(categorySlug: String? = nil, priorityOnly: Bool = false) throws -> [MessageListRow] {
-        try dbWriter.read { db in
+    /// Fast paginated scalar-only list query for `MessageListView` (skips reading `htmlSanitized`,
+    /// `textPlain`, `envelopeJSON`, `provenanceJSON`, and `attachmentsJSON` blobs completely).
+    public func listMessageRowsPage(
+        categorySlug: String? = nil,
+        priorityOnly: Bool = false,
+        limit: Int = 80
+    ) throws -> (rows: [MessageListRow], hasMore: Bool) {
+        let safeLimit = max(1, limit)
+        let fetchLimit = safeLimit + 1
+
+        return try dbWriter.read { db in
             let sql: String
-            var args: StatementArguments = []
+            var args: StatementArguments
 
             if priorityOnly {
                 sql = """
                     SELECT \(Self.rowProjectionColumns) FROM messages
                     WHERE isHydrated = 1 AND priority = 'urgent' AND categorySlug != 'quarantine'
                     ORDER BY receivedAt DESC, syncSeq DESC
+                    LIMIT ?
                     """
+                args = [fetchLimit]
             } else if let slug = categorySlug {
                 if slug == "quarantine" {
                     sql = """
                         SELECT \(Self.rowProjectionColumns) FROM messages
                         WHERE categorySlug = ?
                         ORDER BY receivedAt DESC, syncSeq DESC
+                        LIMIT ?
                         """
                 } else {
                     sql = """
                         SELECT \(Self.rowProjectionColumns) FROM messages
                         WHERE isHydrated = 1 AND categorySlug = ?
                         ORDER BY receivedAt DESC, syncSeq DESC
+                        LIMIT ?
                         """
                 }
-                args = [slug]
+                args = [slug, fetchLimit]
             } else {
                 sql = """
                     SELECT \(Self.rowProjectionColumns) FROM messages
                     WHERE isHydrated = 1 AND categorySlug != 'quarantine'
                     ORDER BY receivedAt DESC, syncSeq DESC
+                    LIMIT ?
                     """
+                args = [fetchLimit]
             }
 
-            let rows = try Row.fetchAll(db, sql: sql, arguments: args)
-            return Self.mapMessageListRows(rows)
+            let rawRows = try Row.fetchAll(db, sql: sql, arguments: args)
+            let hasMore = rawRows.count > safeLimit
+            let slice = hasMore ? Array(rawRows.prefix(safeLimit)) : rawRows
+            return (Self.mapMessageListRows(slice), hasMore)
         }
     }
 
-    public func searchMessageRows(query rawQuery: String, categorySlug: String? = nil) throws -> [MessageListRow] {
+    public func listMessageRows(
+        categorySlug: String? = nil,
+        priorityOnly: Bool = false,
+        limit: Int = 80
+    ) throws -> [MessageListRow] {
+        try listMessageRowsPage(categorySlug: categorySlug, priorityOnly: priorityOnly, limit: limit).rows
+    }
+
+    public func searchMessageRowsPage(
+        query rawQuery: String,
+        categorySlug: String? = nil,
+        limit: Int = 80
+    ) throws -> (rows: [MessageListRow], hasMore: Bool) {
         let ftsQuery = Self.buildSafeFTSQuery(rawQuery)
         guard !ftsQuery.isEmpty else {
-            return try listMessageRows(categorySlug: categorySlug)
+            return try listMessageRowsPage(categorySlug: categorySlug, limit: limit)
         }
 
+        let safeLimit = max(1, limit)
+        let fetchLimit = safeLimit + 1
         let projectedCols = """
             m.id, m.accountId, m.cleanSubject, m.fromName, m.fromAddress, m.fromDomain,
             m.cleanPreview, m.isUnreadFlag, m.isFlaggedFlag, m.priority, m.hasAttachments,
@@ -723,66 +752,89 @@ public final class MailStore: Sendable {
             """
 
         return try dbWriter.read { db in
-            let rows: [Row]
+            let rawRows: [Row]
             if let slug = categorySlug {
-                rows = try Row.fetchAll(
+                rawRows = try Row.fetchAll(
                     db,
                     sql: """
                         SELECT \(projectedCols) FROM messages m
                         JOIN messages_fts fts ON fts.message_id = m.id
                         WHERE messages_fts MATCH ? AND m.categorySlug = ?
                         ORDER BY bm25(messages_fts), m.receivedAt DESC
+                        LIMIT ?
                         """,
-                    arguments: [ftsQuery, slug]
+                    arguments: [ftsQuery, slug, fetchLimit]
                 )
             } else {
-                rows = try Row.fetchAll(
+                rawRows = try Row.fetchAll(
                     db,
                     sql: """
                         SELECT \(projectedCols) FROM messages m
                         JOIN messages_fts fts ON fts.message_id = m.id
                         WHERE messages_fts MATCH ?
                         ORDER BY bm25(messages_fts), m.receivedAt DESC
+                        LIMIT ?
                         """,
-                    arguments: [ftsQuery]
+                    arguments: [ftsQuery, fetchLimit]
                 )
             }
-            return Self.mapMessageListRows(rows)
+            let hasMore = rawRows.count > safeLimit
+            let slice = hasMore ? Array(rawRows.prefix(safeLimit)) : rawRows
+            return (Self.mapMessageListRows(slice), hasMore)
         }
     }
 
-    public func listMessages(categorySlug: String? = nil, priorityOnly: Bool = false) throws -> [StoredMessage] {
-        try dbWriter.read { db in
+    public func searchMessageRows(
+        query rawQuery: String,
+        categorySlug: String? = nil,
+        limit: Int = 80
+    ) throws -> [MessageListRow] {
+        try searchMessageRowsPage(query: rawQuery, categorySlug: categorySlug, limit: limit).rows
+    }
+
+    public func listMessages(
+        categorySlug: String? = nil,
+        priorityOnly: Bool = false,
+        limit: Int = 100
+    ) throws -> [StoredMessage] {
+        let safeLimit = max(1, limit)
+        return try dbWriter.read { db in
             let sql: String
-            var args: StatementArguments = []
+            var args: StatementArguments
 
             if priorityOnly {
                 sql = """
                     SELECT \(Self.messageWithoutHTMLColumns) FROM messages
                     WHERE isHydrated = 1 AND priority = 'urgent' AND categorySlug != 'quarantine'
                     ORDER BY receivedAt DESC, syncSeq DESC
+                    LIMIT ?
                     """
+                args = [safeLimit]
             } else if let slug = categorySlug {
                 if slug == "quarantine" {
                     sql = """
                         SELECT \(Self.messageWithoutHTMLColumns) FROM messages
                         WHERE categorySlug = ?
                         ORDER BY receivedAt DESC, syncSeq DESC
+                        LIMIT ?
                         """
                 } else {
                     sql = """
                         SELECT \(Self.messageWithoutHTMLColumns) FROM messages
                         WHERE isHydrated = 1 AND categorySlug = ?
                         ORDER BY receivedAt DESC, syncSeq DESC
+                        LIMIT ?
                         """
                 }
-                args = [slug]
+                args = [slug, safeLimit]
             } else {
                 sql = """
                     SELECT \(Self.messageWithoutHTMLColumns) FROM messages
                     WHERE isHydrated = 1 AND categorySlug != 'quarantine'
                     ORDER BY receivedAt DESC, syncSeq DESC
+                    LIMIT ?
                     """
+                args = [safeLimit]
             }
 
             return try StoredMessage.fetchAll(db, sql: sql, arguments: args)
@@ -790,12 +842,17 @@ public final class MailStore: Sendable {
     }
 
     /// Full-text search across subject, sender name/address, preview, and hydrated body via SQLite FTS5.
-    public func searchMessages(query rawQuery: String, categorySlug: String? = nil) throws -> [StoredMessage] {
+    public func searchMessages(
+        query rawQuery: String,
+        categorySlug: String? = nil,
+        limit: Int = 100
+    ) throws -> [StoredMessage] {
         let ftsQuery = Self.buildSafeFTSQuery(rawQuery)
         guard !ftsQuery.isEmpty else {
-            return try listMessages(categorySlug: categorySlug)
+            return try listMessages(categorySlug: categorySlug, limit: limit)
         }
 
+        let safeLimit = max(1, limit)
         return try dbWriter.read { db in
             if let slug = categorySlug {
                 return try StoredMessage.fetchAll(
@@ -805,8 +862,9 @@ public final class MailStore: Sendable {
                         JOIN messages_fts fts ON fts.message_id = m.id
                         WHERE messages_fts MATCH ? AND m.categorySlug = ?
                         ORDER BY bm25(messages_fts), m.receivedAt DESC
+                        LIMIT ?
                         """,
-                    arguments: [ftsQuery, slug]
+                    arguments: [ftsQuery, slug, safeLimit]
                 )
             } else {
                 return try StoredMessage.fetchAll(
@@ -816,8 +874,9 @@ public final class MailStore: Sendable {
                         JOIN messages_fts fts ON fts.message_id = m.id
                         WHERE messages_fts MATCH ?
                         ORDER BY bm25(messages_fts), m.receivedAt DESC
+                        LIMIT ?
                         """,
-                    arguments: [ftsQuery]
+                    arguments: [ftsQuery, safeLimit]
                 )
             }
         }
@@ -950,33 +1009,44 @@ public final class MailStore: Sendable {
         )
     }
 
+    private static let formatterLock = NSLock()
+    private static let sharedTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        f.dateStyle = .none
+        return f
+    }()
+    private static let sharedSameYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("d MMM")
+        return f
+    }()
+    private static let sharedFullDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .short
+        f.timeStyle = .none
+        return f
+    }()
+
     private static func mapMessageListRows(_ rows: [Row]) -> [MessageListRow] {
         let cal = Calendar.current
         let now = Date()
 
-        let timeFormatter = DateFormatter()
-        timeFormatter.timeStyle = .short
-        timeFormatter.dateStyle = .none
-
-        let sameYearDateFormatter = DateFormatter()
-        sameYearDateFormatter.setLocalizedDateFormatFromTemplate("d MMM")
-
-        let fullDateFormatter = DateFormatter()
-        fullDateFormatter.dateStyle = .short
-        fullDateFormatter.timeStyle = .none
-
         var out: [MessageListRow] = []
         out.reserveCapacity(rows.count)
+
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
 
         for row in rows {
             let receivedAt: Date = row["receivedAt"]
             let formattedTimestamp: String
             if cal.isDateInToday(receivedAt) {
-                formattedTimestamp = timeFormatter.string(from: receivedAt)
+                formattedTimestamp = sharedTimeFormatter.string(from: receivedAt)
             } else if cal.isDate(receivedAt, equalTo: now, toGranularity: .year) {
-                formattedTimestamp = sameYearDateFormatter.string(from: receivedAt)
+                formattedTimestamp = sharedSameYearFormatter.string(from: receivedAt)
             } else {
-                formattedTimestamp = fullDateFormatter.string(from: receivedAt)
+                formattedTimestamp = sharedFullDateFormatter.string(from: receivedAt)
             }
 
             out.append(

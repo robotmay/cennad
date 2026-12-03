@@ -27,6 +27,9 @@ struct MessageListView: View {
                 )
                 .equatable()
                 .tag(row.id)
+                .onAppear {
+                    engine.loadMoreMessagesIfNearEnd(appearingRowId: row.id)
+                }
                 .contextMenu {
                     messageContextMenu(for: row)
                 }
@@ -70,10 +73,29 @@ struct MessageListView: View {
                     .tint(.blue)
                 }
             }
+
+            if engine.hasMoreMessages {
+                Button {
+                    engine.loadMoreMessages()
+                } label: {
+                    HStack(spacing: 8) {
+                        Spacer()
+                        Text("Load More Messages")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.vertical, 8)
+                }
+                .buttonStyle(.plain)
+                .onAppear {
+                    engine.loadMoreMessages()
+                }
+            }
         }
         .searchable(text: $engine.searchQuery, prompt: "Search subject, sender, or body")
         .onChange(of: engine.searchQuery) { _, _ in
-            engine.reloadFromLocalStore()
+            engine.resetPaginationAndReload()
         }
         .onChange(of: engine.selectedMessageId) { _, newId in
             markReadTask?.cancel()

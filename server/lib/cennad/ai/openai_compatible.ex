@@ -208,13 +208,16 @@ defmodule Cennad.AI.OpenAICompatible do
           []
         end
 
+      has_test_plug? = Keyword.get(extra_req_opts, :plug) != nil
+
       req_opts =
         [
           url: base_url <> path,
           json: payload,
           headers: headers,
           receive_timeout: 25_000,
-          retry: false
+          retry: if(has_test_plug?, do: false, else: :transient),
+          max_retries: if(has_test_plug?, do: 0, else: 3)
         ] ++ extra_req_opts
 
       case Req.post(req_opts) do

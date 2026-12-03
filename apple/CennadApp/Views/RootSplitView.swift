@@ -130,17 +130,11 @@ public struct RootSplitView: View {
                 .onChange(of: destination) { _, newDest in
                     switch newDest {
                     case .priority:
-                        engine.showPriorityOnly = true
-                        engine.selectedCategorySlug = nil
-                        engine.reloadFromLocalStore()
+                        engine.selectMailboxFilter(categorySlug: nil, priorityOnly: true)
                     case .allInbox:
-                        engine.showPriorityOnly = false
-                        engine.selectedCategorySlug = nil
-                        engine.reloadFromLocalStore()
+                        engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
                     case .category(let slug):
-                        engine.showPriorityOnly = false
-                        engine.selectedCategorySlug = slug
-                        engine.reloadFromLocalStore()
+                        engine.selectMailboxFilter(categorySlug: slug, priorityOnly: false)
                     case .privacyDashboard:
                         Task { await engine.refreshPrivacyDashboard() }
                     case .triageStudio, .none:

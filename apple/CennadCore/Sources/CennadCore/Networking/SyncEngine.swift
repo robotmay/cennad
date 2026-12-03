@@ -8,10 +8,14 @@ public final class SyncEngine {
     public var currentUser: CennadUser?
     public var isRestoringSession: Bool = false
     public var serverURLString: String
+    public static let pageSize: Int = 80
+
     public var accounts: [MailAccountRecord] = []
     public var categories: [CategoryRecord] = []
     public var messages: [StoredMessage] = []
     public var messageRows: [MessageListRow] = []
+    public var currentListLimit: Int = 80
+    public var hasMoreMessages: Bool = false
     public var categoryCounts: [String: Int] = [:]
     public var totalNonJunkCount: Int = 0
     public var totalUrgentCount: Int = 0
@@ -159,6 +163,8 @@ public final class SyncEngine {
         categories = []
         messages = []
         messageRows = []
+        currentListLimit = Self.pageSize
+        hasMoreMessages = false
         categoryCounts = [:]
         totalNonJunkCount = 0
         totalUrgentCount = 0
@@ -199,32 +205,43 @@ public final class SyncEngine {
         }
         reloadFromLocalStore()
 
-        // 3. Page delta sync from last local cursor
+        // 3. Page delta sync from last local cursor (writing off-MainActor so large delta batches never stall UI)
+        let storeRef = self.store
         var cursor = try store.lastSyncSeq()
         var hasMore = true
         while hasMore {
             let delta = try await client.syncDelta(token: token, sinceSeq: cursor)
-            try store.saveCategories(delta.categories)
-            if let prefs = delta.preferences, prefs.version > 0 {
-                try store.applySyncedPreferences(prefs)
-            }
-            try store.upsertMessagesFromWire(delta.messages, newSyncSeq: delta.syncSeq)
+            let cats = delta.categories
+            let prefs = delta.preferences
+            let wireMsgs = delta.messages
+            let nextSeq = delta.syncSeq
+            try await Task.detached(priority: .utility) {
+                try storeRef.saveCategories(cats)
+                if let prefs, prefs.version > 0 {
+                    try storeRef.applySyncedPreferences(prefs)
+                }
+                try storeRef.upsertMessagesFromWire(wireMsgs, newSyncSeq: nextSeq)
+            }.value
             cursor = delta.syncSeq
             hasMore = delta.hasMore && !delta.messages.isEmpty
         }
 
-        // 4. Hydrate missing non-junk messages in fast 12-message micro-batches so large attachments
-        // never hit HTTP/IMAP timeouts, throttling UI refreshes so scrolling stays silky-smooth!
+        // 4. Hydrate missing non-junk messages in fast 12-message micro-batches off-MainActor so
+        // HTML parsing, FTS5 indexing, and SQLite writes never block UI responsiveness!
         var lastUIReload = Date.distantPast
         while true {
-            let missingIds = try store.unhydratedNonJunkMessageIds(limit: 12)
+            let missingIds = try await Task.detached(priority: .utility) {
+                try storeRef.unhydratedNonJunkMessageIds(limit: 12)
+            }.value
             if missingIds.isEmpty { break }
             do {
                 let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
                 if hydrated.isEmpty { break }
-                try store.saveHydratedBodies(hydrated)
+                try await Task.detached(priority: .utility) {
+                    try storeRef.saveHydratedBodies(hydrated)
+                }.value
                 let now = Date()
-                if now.timeIntervalSince(lastUIReload) >= 0.55 {
+                if now.timeIntervalSince(lastUIReload) >= 0.65 {
                     reloadFromLocalStore()
                     lastUIReload = now
                 }
@@ -746,6 +763,32 @@ public final class SyncEngine {
         }
     }
 
+    public func selectMailboxFilter(categorySlug: String?, priorityOnly: Bool) {
+        currentListLimit = Self.pageSize
+        showPriorityOnly = priorityOnly
+        selectedCategorySlug = categorySlug
+        reloadFromLocalStore()
+    }
+
+    public func resetPaginationAndReload() {
+        currentListLimit = Self.pageSize
+        reloadFromLocalStore()
+    }
+
+    public func loadMoreMessages() {
+        guard hasMoreMessages else { return }
+        currentListLimit += Self.pageSize
+        reloadMessageWindowOnly()
+    }
+
+    public func loadMoreMessagesIfNearEnd(appearingRowId: String) {
+        guard hasMoreMessages else { return }
+        let thresholdIndex = max(0, messageRows.count - 15)
+        if let idx = messageRows.firstIndex(where: { $0.id == appearingRowId }), idx >= thresholdIndex {
+            loadMoreMessages()
+        }
+    }
+
     public func reloadFromLocalStore() {
         accounts = (try? store.listAccounts()) ?? []
         categories = (try? store.listCategories()) ?? []
@@ -762,13 +805,30 @@ public final class SyncEngine {
             unreadUrgentCount = unreadCounts.urgent
         }
 
+        reloadMessageWindowOnly()
+    }
+
+    private func reloadMessageWindowOnly() {
+        let limit = max(Self.pageSize, currentListLimit)
         let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSearch.isEmpty {
-            messageRows = (try? store.searchMessageRows(query: trimmedSearch, categorySlug: selectedCategorySlug)) ?? []
-            messages = (try? store.searchMessages(query: trimmedSearch, categorySlug: selectedCategorySlug)) ?? []
+            if let page = try? store.searchMessageRowsPage(query: trimmedSearch, categorySlug: selectedCategorySlug, limit: limit) {
+                messageRows = page.rows
+                hasMoreMessages = page.hasMore
+            } else {
+                messageRows = []
+                hasMoreMessages = false
+            }
+            messages = (try? store.searchMessages(query: trimmedSearch, categorySlug: selectedCategorySlug, limit: min(limit, Self.pageSize))) ?? []
         } else {
-            messageRows = (try? store.listMessageRows(categorySlug: selectedCategorySlug, priorityOnly: showPriorityOnly)) ?? []
-            messages = (try? store.listMessages(categorySlug: selectedCategorySlug, priorityOnly: showPriorityOnly)) ?? []
+            if let page = try? store.listMessageRowsPage(categorySlug: selectedCategorySlug, priorityOnly: showPriorityOnly, limit: limit) {
+                messageRows = page.rows
+                hasMoreMessages = page.hasMore
+            } else {
+                messageRows = []
+                hasMoreMessages = false
+            }
+            messages = (try? store.listMessages(categorySlug: selectedCategorySlug, priorityOnly: showPriorityOnly, limit: min(limit, Self.pageSize))) ?? []
         }
     }
 
