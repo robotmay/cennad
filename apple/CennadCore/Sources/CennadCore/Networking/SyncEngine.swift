@@ -76,6 +76,13 @@ public final class SyncEngine {
     public var isSearchingServer: Bool = false
     public var isLoadingOlderFromServer: Bool = false
     public var hasOlderMessagesOnServer: Bool = false
+    public var localStorageStats = MailStore.LocalStorageStats(
+        databaseBytes: 0,
+        cachedBodyCount: 0,
+        attachmentBytes: 0,
+        cachedAttachmentCount: 0,
+        totalMessageCount: 0
+    )
     public var syncStatusMessage: String? = nil
     public var lastErrorMessage: String?
     public var contactsAuthorizationState: ContactsAuthorizationState = .notDetermined
@@ -147,6 +154,50 @@ public final class SyncEngine {
             let clean = max(0, newValue)
             try? store.setLocalSetting(String(clean), forKey: "sync_window_limit")
         }
+    }
+
+    public static var defaultAttachmentCacheMode: String {
+        #if os(iOS)
+        return "on_demand"
+        #else
+        return "recent"
+        #endif
+    }
+
+    public var attachmentCacheMode: String {
+        get {
+            let v = store.localSetting(forKey: "attachment_cache_mode") ?? Self.defaultAttachmentCacheMode
+            return ["on_demand", "recent", "all"].contains(v) ? v : Self.defaultAttachmentCacheMode
+        }
+        set {
+            let clean = ["on_demand", "recent", "all"].contains(newValue) ? newValue : Self.defaultAttachmentCacheMode
+            try? store.setLocalSetting(clean, forKey: "attachment_cache_mode")
+        }
+    }
+
+    private var attachmentCacheMaxBytes: Int64 {
+        switch attachmentCacheMode {
+        case "all": return 0 // Unlimited on disk for full local archive
+        case "recent": return 1_073_741_824 // 1 GB bounded LRU cache
+        default: return 268_435_456 // 256 MB on-demand LRU cache
+        }
+    }
+
+    public func refreshLocalStorageStats() {
+        if let stats = try? store.localStorageStats() {
+            localStorageStats = stats
+        }
+    }
+
+    public func clearLocalContentCache() async {
+        let cache = attachmentCache
+        await cache.clear()
+        let storeRef = self.store
+        try? await Task.detached(priority: .utility) {
+            try storeRef.clearLocalContentCache()
+        }.value
+        refreshLocalStorageStats()
+        reloadFromLocalStore()
     }
 
     /// Maximum recent non-junk bodies auto-hydrated in the background (`0` = hydrate all synced).
@@ -479,6 +530,12 @@ public final class SyncEngine {
             }.value
         }
 
+        // 6. Pre-cache attachments if device mode is "recent" or "all"
+        if attachmentCacheMode != "on_demand" {
+            await prefetchAttachmentsIfConfigured(client: client, token: token)
+        }
+        refreshLocalStorageStats()
+
         // Seed initial "last viewed" baseline after a brand-new sign-in finishes downloading initial history
         if let state = try? store.bucketWatermarksState(), !state.seeded {
             let latest = (try? store.bucketLatestTimestamps()) ?? [:]
@@ -632,7 +689,11 @@ public final class SyncEngine {
         try await client.oneClickUnsubscribe(token: token, messageId: messageId)
     }
 
-    public func downloadAttachment(messageId: String, partId: String) async throws -> Data {
+    public func downloadAttachment(
+        messageId: String,
+        partId: String,
+        filename: String = "attachment.bin"
+    ) async throws -> Data {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         let client = try makeClient()
         let cache = attachmentCache
@@ -640,10 +701,27 @@ public final class SyncEngine {
         if let cached = await cache.get(key) {
             return cached
         }
+        let storeRef = self.store
+        if let diskData = await Task.detached(priority: .utility, operation: {
+            storeRef.loadCachedAttachment(messageId: messageId, partId: partId)
+        }).value {
+            await cache.set(key, data: diskData)
+            return diskData
+        }
+        let maxBytes = attachmentCacheMaxBytes
         let data = try await Task.detached(priority: .utility) {
-            try await client.downloadAttachment(token: token, messageId: messageId, partId: partId)
+            let fetched = try await client.downloadAttachment(token: token, messageId: messageId, partId: partId)
+            try? storeRef.saveCachedAttachment(
+                messageId: messageId,
+                partId: partId,
+                filename: filename,
+                data: fetched,
+                maxTotalBytes: maxBytes
+            )
+            return fetched
         }.value
         await cache.set(key, data: data)
+        refreshLocalStorageStats()
         return data
     }
 
@@ -653,7 +731,48 @@ public final class SyncEngine {
 
     /// Non-isolated helper returning cached attachment bytes immediately if already downloaded.
     public func cachedAttachmentBytes(messageId: String, partId: String) async -> Data? {
-        await attachmentCache.get(Self.attachmentCacheKey(messageId: messageId, partId: partId))
+        let key = Self.attachmentCacheKey(messageId: messageId, partId: partId)
+        if let mem = await attachmentCache.get(key) {
+            return mem
+        }
+        let storeRef = self.store
+        return await Task.detached(priority: .utility) {
+            storeRef.loadCachedAttachment(messageId: messageId, partId: partId)
+        }.value
+    }
+
+    private func prefetchAttachmentsIfConfigured(client: CennadAPIClient, token: String) async {
+        let mode = attachmentCacheMode
+        guard mode == "recent" || mode == "all" else { return }
+        let storeRef = self.store
+        let maxFileBytes = mode == "all" ? 26_214_400 : 15_728_640
+        let newestWindow: Int? = mode == "recent" ? 100 : nil
+        let maxTotal = attachmentCacheMaxBytes
+
+        guard let targets = try? await Task.detached(priority: .utility, operation: {
+            try storeRef.uncachedAttachmentTargets(
+                limit: 12,
+                maxFileBytes: maxFileBytes,
+                withinNewestMessages: newestWindow
+            )
+        }).value, !targets.isEmpty else { return }
+
+        for target in targets {
+            guard !Task.isCancelled, isAuthenticated else { return }
+            let cacheKey = Self.attachmentCacheKey(messageId: target.messageId, partId: target.partId)
+            if let data = try? await client.downloadAttachment(token: token, messageId: target.messageId, partId: target.partId) {
+                try? await Task.detached(priority: .utility) {
+                    try storeRef.saveCachedAttachment(
+                        messageId: target.messageId,
+                        partId: target.partId,
+                        filename: target.filename,
+                        data: data,
+                        maxTotalBytes: maxTotal
+                    )
+                }.value
+                await attachmentCache.set(cacheKey, data: data)
+            }
+        }
     }
 
     public func prefersPlainText(forSender rawAddress: String) -> Bool {

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import GRDB
 
@@ -10,15 +11,50 @@ import GRDB
 ///   or logged-out message bodies do not linger in free SQLite pages.
 public final class MailStore: Sendable {
     public let dbWriter: any DatabaseWriter
+    private let dbFilePath: String?
+    private let isInMemory: Bool
+    public let attachmentCacheDirectory: URL
+
+    public struct LocalStorageStats: Equatable, Sendable {
+        public let databaseBytes: Int64
+        public let cachedBodyCount: Int
+        public let attachmentBytes: Int64
+        public let cachedAttachmentCount: Int
+        public let totalMessageCount: Int
+
+        public init(
+            databaseBytes: Int64,
+            cachedBodyCount: Int,
+            attachmentBytes: Int64,
+            cachedAttachmentCount: Int,
+            totalMessageCount: Int
+        ) {
+            self.databaseBytes = databaseBytes
+            self.cachedBodyCount = cachedBodyCount
+            self.attachmentBytes = attachmentBytes
+            self.cachedAttachmentCount = cachedAttachmentCount
+            self.totalMessageCount = totalMessageCount
+        }
+    }
+
+    public struct UncachedAttachmentTarget: Equatable, Sendable {
+        public let messageId: String
+        public let partId: String
+        public let filename: String
+        public let sizeBytes: Int
+    }
 
     public init(path: String? = nil) throws {
+        self.dbFilePath = path
         if let path {
+            self.isInMemory = false
             var config = Configuration()
             config.prepareDatabase { db in
                 try db.execute(sql: "PRAGMA foreign_keys = ON")
             }
             let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            self.attachmentCacheDirectory = dir.appendingPathComponent("Attachments", isDirectory: true)
             self.dbWriter = try DatabasePool(path: path, configuration: config)
             #if os(iOS)
             try? FileManager.default.setAttributes(
@@ -30,10 +66,19 @@ public final class MailStore: Sendable {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
             #endif
         } else {
+            self.isInMemory = true
+            self.attachmentCacheDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("CennadAttachments-\(UUID().uuidString)", isDirectory: true)
             self.dbWriter = try DatabaseQueue()
         }
 
         try migrator.migrate(dbWriter)
+    }
+
+    deinit {
+        if isInMemory {
+            try? FileManager.default.removeItem(at: attachmentCacheDirectory)
+        }
     }
 
     private var migrator: DatabaseMigrator {
@@ -194,6 +239,52 @@ public final class MailStore: Sendable {
             }
         }
 
+        migrator.registerMigration("v8_compressed_bodies_and_attachment_cache") { db in
+            try db.create(table: "message_bodies") { t in
+                t.primaryKey("messageId", .text)
+                t.column("textPlainCompressed", .blob)
+                t.column("htmlSanitizedCompressed", .blob)
+                t.column("updatedAt", .datetime).notNull()
+            }
+
+            let legacyRows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, textPlain, htmlSanitized FROM messages WHERE textPlain IS NOT NULL OR htmlSanitized IS NOT NULL"
+            )
+            let now = Date()
+            for row in legacyRows {
+                let mid: String = row["id"]
+                let tp: String? = row["textPlain"]
+                let hs: String? = row["htmlSanitized"]
+                try db.execute(
+                    sql: """
+                        INSERT INTO message_bodies (messageId, textPlainCompressed, htmlSanitizedCompressed, updatedAt)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(messageId) DO UPDATE SET
+                            textPlainCompressed = excluded.textPlainCompressed,
+                            htmlSanitizedCompressed = excluded.htmlSanitizedCompressed,
+                            updatedAt = excluded.updatedAt
+                        """,
+                    arguments: [mid, Self.compressBodyText(tp), Self.compressBodyText(hs), now]
+                )
+            }
+            try db.execute(
+                sql: "UPDATE messages SET textPlain = NULL, htmlSanitized = NULL WHERE textPlain IS NOT NULL OR htmlSanitized IS NOT NULL"
+            )
+
+            try db.create(table: "cached_attachments") { t in
+                t.primaryKey("cacheKey", .text)
+                t.column("messageId", .text).notNull()
+                t.column("partId", .text).notNull()
+                t.column("filename", .text).notNull()
+                t.column("fileNameOnDisk", .text).notNull()
+                t.column("sizeBytes", .integer).notNull()
+                t.column("lastAccessedAt", .datetime).notNull()
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_cached_attachments_msg ON cached_attachments(messageId)")
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_cached_attachments_lru ON cached_attachments(lastAccessedAt ASC)")
+        }
+
         return migrator
     }
 
@@ -253,12 +344,15 @@ public final class MailStore: Sendable {
             try db.execute(sql: "DELETE FROM compose_drafts_local")
             try db.execute(sql: "DELETE FROM known_contacts")
             try db.execute(sql: "DELETE FROM messages_fts")
+            try db.execute(sql: "DELETE FROM cached_attachments")
+            try db.execute(sql: "DELETE FROM message_bodies")
             try db.execute(sql: "DELETE FROM messages")
             try db.execute(sql: "DELETE FROM categories")
             try db.execute(sql: "DELETE FROM mail_accounts")
             try db.execute(sql: "DELETE FROM kv_meta")
         }
         try dbWriter.vacuum()
+        try? FileManager.default.removeItem(at: attachmentCacheDirectory)
         Self.purgeQuickLookTempFiles()
     }
 
@@ -594,13 +688,21 @@ public final class MailStore: Sendable {
     }
 
     public func deleteAccountAndMessages(accountId: String) throws {
+        var diskFilesToRemove: [String] = []
         try dbWriter.write { db in
             let ids = try String.fetchAll(db, sql: "SELECT id FROM messages WHERE accountId = ?", arguments: [accountId])
             for mid in ids {
                 try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [mid])
+                try db.execute(sql: "DELETE FROM message_bodies WHERE messageId = ?", arguments: [mid])
+                let files = try String.fetchAll(db, sql: "SELECT fileNameOnDisk FROM cached_attachments WHERE messageId = ?", arguments: [mid])
+                diskFilesToRemove.append(contentsOf: files)
+                try db.execute(sql: "DELETE FROM cached_attachments WHERE messageId = ?", arguments: [mid])
             }
             try db.execute(sql: "DELETE FROM messages WHERE accountId = ?", arguments: [accountId])
             _ = try MailAccountRecord.deleteOne(db, key: accountId)
+        }
+        for fileName in diskFilesToRemove {
+            try? FileManager.default.removeItem(at: attachmentCacheDirectory.appendingPathComponent(fileName))
         }
     }
 
@@ -688,15 +790,22 @@ public final class MailStore: Sendable {
     // MARK: - Messages & Hydration
 
     public func upsertMessagesFromWire(_ wireItems: [MessageWireDTO], newSyncSeq: Int64? = nil) throws {
+        var diskFilesToRemove: [String] = []
         try dbWriter.write { db in
             for dto in wireItems {
                 if dto.deletedAt != nil {
                     try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [dto.id])
+                    try db.execute(sql: "DELETE FROM message_bodies WHERE messageId = ?", arguments: [dto.id])
+                    let files = try String.fetchAll(db, sql: "SELECT fileNameOnDisk FROM cached_attachments WHERE messageId = ?", arguments: [dto.id])
+                    diskFilesToRemove.append(contentsOf: files)
+                    try db.execute(sql: "DELETE FROM cached_attachments WHERE messageId = ?", arguments: [dto.id])
                     _ = try StoredMessage.deleteOne(db, key: dto.id)
                     continue
                 }
                 let existing = try StoredMessage.fetchOne(db, key: dto.id)
-                let merged = try StoredMessage.fromWire(dto, existingBody: existing)
+                var merged = try StoredMessage.fromWire(dto, existingBody: existing)
+                merged.textPlain = nil
+                merged.htmlSanitized = nil
                 try merged.save(db)
                 try Self.syncRowCacheColumns(db: db, message: merged)
                 if dto.previousMailbox != nil || dto.mailbox != "Trash" {
@@ -719,24 +828,29 @@ public final class MailStore: Sendable {
                 }
             }
         }
+        for fileName in diskFilesToRemove {
+            try? FileManager.default.removeItem(at: attachmentCacheDirectory.appendingPathComponent(fileName))
+        }
     }
 
     public func saveHydratedBodies(_ hydratedItems: [HydratedBodyDTO]) throws {
         let encoder = JSONEncoder()
+        let now = Date()
 
         try dbWriter.write { db in
             for item in hydratedItems {
                 guard var existing = try StoredMessage.fetchOne(db, key: item.messageId) else { continue }
                 existing.isHydrated = true
-                existing.textPlain = item.textPlain
-                existing.htmlSanitized = item.htmlSanitized
+                existing.textPlain = nil
+                existing.htmlSanitized = nil
                 existing.remoteImageCount = item.remoteImageCount
                 existing.blockedBeaconCount = item.blockedBeaconCount
                 existing.unwrappedLinkCount = item.unwrappedLinkCount
                 existing.attachmentsJSON = String(data: try encoder.encode(item.attachments), encoding: .utf8)
                 try existing.save(db)
+                try Self.saveCompressedBody(db: db, messageId: item.messageId, textPlain: item.textPlain, htmlSanitized: item.htmlSanitized, updatedAt: now)
                 try Self.syncRowCacheColumns(db: db, message: existing)
-                try Self.reindexFTS(db: db, message: existing)
+                try Self.reindexFTS(db: db, message: existing, overrideTextPlain: item.textPlain)
             }
         }
     }
@@ -809,6 +923,7 @@ public final class MailStore: Sendable {
     /// Evicts cold hydrated bodies and cold read/unflagged metadata beyond device window caps
     /// so bounded devices (e.g. iPhone) never balloon on 100k+ accounts.
     public func pruneColdCache(maxMetadataRows: Int, maxHydratedBodies: Int) throws {
+        var diskFilesToRemove: [String] = []
         try dbWriter.write { db in
             if maxHydratedBodies > 0 {
                 let keepBodyIds = try String.fetchAll(
@@ -839,11 +954,12 @@ public final class MailStore: Sendable {
                                 """,
                             arguments: [msg.id]
                         )
+                        try db.execute(sql: "DELETE FROM message_bodies WHERE messageId = ?", arguments: [msg.id])
                         var cleared = msg
                         cleared.isHydrated = false
                         cleared.textPlain = nil
                         cleared.htmlSanitized = nil
-                        try Self.reindexFTS(db: db, message: cleared)
+                        try Self.reindexFTS(db: db, message: cleared, overrideTextPlain: "")
                     }
                 }
             }
@@ -866,10 +982,17 @@ public final class MailStore: Sendable {
                     )
                     for id in evictable where !keepSet.contains(id) {
                         try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [id])
+                        try db.execute(sql: "DELETE FROM message_bodies WHERE messageId = ?", arguments: [id])
+                        let files = try String.fetchAll(db, sql: "SELECT fileNameOnDisk FROM cached_attachments WHERE messageId = ?", arguments: [id])
+                        diskFilesToRemove.append(contentsOf: files)
+                        try db.execute(sql: "DELETE FROM cached_attachments WHERE messageId = ?", arguments: [id])
                         try db.execute(sql: "DELETE FROM messages WHERE id = ?", arguments: [id])
                     }
                 }
             }
+        }
+        for fileName in diskFilesToRemove {
+            try? FileManager.default.removeItem(at: attachmentCacheDirectory.appendingPathComponent(fileName))
         }
     }
 
@@ -909,7 +1032,9 @@ public final class MailStore: Sendable {
 
     public func getMessage(id: String) throws -> StoredMessage? {
         try dbWriter.read { db in
-            try StoredMessage.fetchOne(db, key: id)
+            guard var msg = try StoredMessage.fetchOne(db, key: id) else { return nil }
+            try Self.attachDecompressedBody(db: db, message: &msg)
+            return msg
         }
     }
 
@@ -917,10 +1042,16 @@ public final class MailStore: Sendable {
     /// in a single SQLite write transaction so UI observers never see a half-hydrated row.
     public func upsertLiveMessage(_ dto: MessageWireDTO, hydrated: HydratedBodyDTO?) throws {
         let encoder = JSONEncoder()
+        let now = Date()
+        var diskFilesToRemove: [String] = []
 
         try dbWriter.write { db in
             if dto.deletedAt != nil {
                 try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [dto.id])
+                try db.execute(sql: "DELETE FROM message_bodies WHERE messageId = ?", arguments: [dto.id])
+                let files = try String.fetchAll(db, sql: "SELECT fileNameOnDisk FROM cached_attachments WHERE messageId = ?", arguments: [dto.id])
+                diskFilesToRemove.append(contentsOf: files)
+                try db.execute(sql: "DELETE FROM cached_attachments WHERE messageId = ?", arguments: [dto.id])
                 _ = try StoredMessage.deleteOne(db, key: dto.id)
                 return
             }
@@ -929,12 +1060,16 @@ public final class MailStore: Sendable {
 
             if let item = hydrated {
                 merged.isHydrated = true
-                merged.textPlain = item.textPlain
-                merged.htmlSanitized = item.htmlSanitized
+                merged.textPlain = nil
+                merged.htmlSanitized = nil
                 merged.remoteImageCount = item.remoteImageCount
                 merged.blockedBeaconCount = item.blockedBeaconCount
                 merged.unwrappedLinkCount = item.unwrappedLinkCount
                 merged.attachmentsJSON = String(data: try encoder.encode(item.attachments), encoding: .utf8)
+                try Self.saveCompressedBody(db: db, messageId: dto.id, textPlain: item.textPlain, htmlSanitized: item.htmlSanitized, updatedAt: now)
+            } else {
+                merged.textPlain = nil
+                merged.htmlSanitized = nil
             }
 
             try merged.save(db)
@@ -945,7 +1080,7 @@ public final class MailStore: Sendable {
                     arguments: [dto.previousMailbox, dto.id]
                 )
             }
-            try Self.reindexFTS(db: db, message: merged)
+            try Self.reindexFTS(db: db, message: merged, overrideTextPlain: hydrated?.textPlain)
             try Self.upsertKnownContact(db: db, address: dto.envelope.fromAddress, name: dto.envelope.fromName)
 
             let prev = Int64(try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'last_sync_seq'") ?? "0") ?? 0
@@ -955,6 +1090,9 @@ public final class MailStore: Sendable {
                     arguments: [String(dto.syncSeq)]
                 )
             }
+        }
+        for fileName in diskFilesToRemove {
+            try? FileManager.default.removeItem(at: attachmentCacheDirectory.appendingPathComponent(fileName))
         }
     }
 
@@ -1191,7 +1329,11 @@ public final class MailStore: Sendable {
                 args = [safeLimit]
             }
 
-            return try StoredMessage.fetchAll(db, sql: sql, arguments: args)
+            var list = try StoredMessage.fetchAll(db, sql: sql, arguments: args)
+            for idx in list.indices where list[idx].isHydrated {
+                try Self.attachDecompressedBody(db: db, message: &list[idx])
+            }
+            return list
         }
     }
 
@@ -1459,16 +1601,224 @@ public final class MailStore: Sendable {
         let key = (message.threadKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return [message] }
         return try dbWriter.read { db in
-            let list = try StoredMessage.fetchAll(
+            var list = try StoredMessage.fetchAll(
                 db,
                 sql: """
-                    SELECT * FROM messages
+                    SELECT \(Self.messageWithoutHTMLColumns) FROM messages
                     WHERE threadKey = ?
                     ORDER BY receivedAt ASC, syncSeq ASC
                     """,
                 arguments: [key]
             )
+            for idx in list.indices where list[idx].isHydrated {
+                try Self.attachDecompressedBody(db: db, message: &list[idx])
+            }
             return list.isEmpty ? [message] : list
+        }
+    }
+
+    // MARK: - Disk-Backed Attachment Cache & Local Storage Management
+
+    public func saveCachedAttachment(
+        messageId: String,
+        partId: String,
+        filename: String,
+        data: Data,
+        maxTotalBytes: Int64
+    ) throws {
+        let key = "\(messageId):\(partId)"
+        let hash = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        let diskName = "\(hash).bin"
+        try ensureAttachmentCacheDirectory()
+        let fileURL = attachmentCacheDirectory.appendingPathComponent(diskName)
+        #if os(iOS)
+        try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+        #else
+        try data.write(to: fileURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        #endif
+
+        var evictedFiles: [String] = []
+        let now = Date()
+        try dbWriter.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO cached_attachments (cacheKey, messageId, partId, filename, fileNameOnDisk, sizeBytes, lastAccessedAt)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cacheKey) DO UPDATE SET
+                        filename = excluded.filename,
+                        fileNameOnDisk = excluded.fileNameOnDisk,
+                        sizeBytes = excluded.sizeBytes,
+                        lastAccessedAt = excluded.lastAccessedAt
+                    """,
+                arguments: [key, messageId, partId, filename, diskName, Int64(data.count), now]
+            )
+
+            if maxTotalBytes > 0 {
+                var total = try Int64.fetchOne(db, sql: "SELECT COALESCE(SUM(sizeBytes), 0) FROM cached_attachments") ?? 0
+                if total > maxTotalBytes {
+                    let lruRows = try Row.fetchAll(
+                        db,
+                        sql: "SELECT cacheKey, fileNameOnDisk, sizeBytes FROM cached_attachments WHERE cacheKey != ? ORDER BY lastAccessedAt ASC",
+                        arguments: [key]
+                    )
+                    for row in lruRows where total > maxTotalBytes {
+                        let ck: String = row["cacheKey"]
+                        let fn: String = row["fileNameOnDisk"]
+                        let sz: Int64 = row["sizeBytes"]
+                        try db.execute(sql: "DELETE FROM cached_attachments WHERE cacheKey = ?", arguments: [ck])
+                        evictedFiles.append(fn)
+                        total -= sz
+                    }
+                }
+            }
+        }
+        for fn in evictedFiles {
+            try? FileManager.default.removeItem(at: attachmentCacheDirectory.appendingPathComponent(fn))
+        }
+    }
+
+    public func loadCachedAttachment(messageId: String, partId: String) -> Data? {
+        let key = "\(messageId):\(partId)"
+        guard let diskName = try? dbWriter.read({ db in
+            try String.fetchOne(db, sql: "SELECT fileNameOnDisk FROM cached_attachments WHERE cacheKey = ?", arguments: [key])
+        }) else {
+            return nil
+        }
+        let fileURL = attachmentCacheDirectory.appendingPathComponent(diskName)
+        guard let data = try? Data(contentsOf: fileURL) else {
+            try? dbWriter.write { db in
+                try db.execute(sql: "DELETE FROM cached_attachments WHERE cacheKey = ?", arguments: [key])
+            }
+            return nil
+        }
+        try? dbWriter.write { db in
+            try db.execute(sql: "UPDATE cached_attachments SET lastAccessedAt = ? WHERE cacheKey = ?", arguments: [Date(), key])
+        }
+        return data
+    }
+
+    public func uncachedAttachmentTargets(
+        limit: Int = 12,
+        maxFileBytes: Int = 15_728_640,
+        withinNewestMessages: Int? = nil
+    ) throws -> [UncachedAttachmentTarget] {
+        let safeLimit = max(1, limit)
+        let decoder = JSONDecoder()
+        return try dbWriter.read { db in
+            let cachedKeys = Set(try String.fetchAll(db, sql: "SELECT cacheKey FROM cached_attachments"))
+            let rows: [Row]
+            if let newest = withinNewestMessages, newest > 0 {
+                rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id, attachmentsJSON FROM messages
+                        WHERE hasAttachments = 1
+                          AND isHydrated = 1
+                          AND categorySlug != 'quarantine'
+                          AND mailbox != 'Junk'
+                          AND attachmentsJSON IS NOT NULL
+                        ORDER BY receivedAt DESC, syncSeq DESC
+                        LIMIT ?
+                        """,
+                    arguments: [newest]
+                )
+            } else {
+                rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id, attachmentsJSON FROM messages
+                        WHERE hasAttachments = 1
+                          AND isHydrated = 1
+                          AND categorySlug != 'quarantine'
+                          AND mailbox != 'Junk'
+                          AND attachmentsJSON IS NOT NULL
+                        ORDER BY receivedAt DESC, syncSeq DESC
+                        LIMIT 200
+                        """
+                )
+            }
+
+            var targets: [UncachedAttachmentTarget] = []
+            for row in rows {
+                let mid: String = row["id"]
+                guard let rawJSON: String = row["attachmentsJSON"],
+                      let jsonData = rawJSON.data(using: .utf8),
+                      let items = try? decoder.decode([AttachmentItem].self, from: jsonData) else { continue }
+                for item in items {
+                    let ck = "\(mid):\(item.partId)"
+                    if !cachedKeys.contains(ck) && item.sizeBytes <= maxFileBytes {
+                        targets.append(
+                            UncachedAttachmentTarget(
+                                messageId: mid,
+                                partId: item.partId,
+                                filename: item.filename,
+                                sizeBytes: item.sizeBytes
+                            )
+                        )
+                        if targets.count >= safeLimit {
+                            return targets
+                        }
+                    }
+                }
+            }
+            return targets
+        }
+    }
+
+    public func localStorageStats() throws -> LocalStorageStats {
+        let counts = try dbWriter.read { db -> (bodies: Int, attBytes: Int64, attCount: Int, totalMsgs: Int) in
+            let bodies = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM message_bodies") ?? 0
+            let attBytes = try Int64.fetchOne(db, sql: "SELECT COALESCE(SUM(sizeBytes), 0) FROM cached_attachments") ?? 0
+            let attCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM cached_attachments") ?? 0
+            let totalMsgs = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM messages") ?? 0
+            return (bodies, attBytes, attCount, totalMsgs)
+        }
+        var dbBytes: Int64 = 0
+        if let path = dbFilePath {
+            for suffix in ["", "-wal", "-shm"] {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: path + suffix),
+                   let sz = attrs[.size] as? NSNumber {
+                    dbBytes += sz.int64Value
+                }
+            }
+        }
+        return LocalStorageStats(
+            databaseBytes: dbBytes,
+            cachedBodyCount: counts.bodies,
+            attachmentBytes: counts.attBytes,
+            cachedAttachmentCount: counts.attCount,
+            totalMessageCount: counts.totalMsgs
+        )
+    }
+
+    public func clearLocalContentCache() throws {
+        try dbWriter.write { db in
+            try db.execute(sql: "DELETE FROM message_bodies")
+            try db.execute(sql: "DELETE FROM cached_attachments")
+            let msgs = try StoredMessage.fetchAll(db, sql: "SELECT \(Self.messageWithoutHTMLColumns) FROM messages WHERE isHydrated = 1")
+            try db.execute(sql: "UPDATE messages SET isHydrated = 0, textPlain = NULL, htmlSanitized = NULL, attachmentsJSON = NULL WHERE isHydrated = 1")
+            for var m in msgs {
+                m.isHydrated = false
+                m.textPlain = nil
+                m.htmlSanitized = nil
+                try Self.reindexFTS(db: db, message: m, overrideTextPlain: "")
+            }
+        }
+        try dbWriter.vacuum()
+        try? FileManager.default.removeItem(at: attachmentCacheDirectory)
+        Self.purgeQuickLookTempFiles()
+    }
+
+    private func ensureAttachmentCacheDirectory() throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: attachmentCacheDirectory.path) {
+            try fm.createDirectory(at: attachmentCacheDirectory, withIntermediateDirectories: true)
+            #if os(macOS)
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: attachmentCacheDirectory.path)
+            #elseif os(iOS)
+            try? fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: attachmentCacheDirectory.path)
+            #endif
         }
     }
 
@@ -1964,10 +2314,80 @@ public final class MailStore: Sendable {
         }
     }
 
-    private static func reindexFTS(db: Database, message: StoredMessage) throws {
+    private static func compressBodyText(_ text: String?) -> Data? {
+        guard let text, !text.isEmpty, let raw = text.data(using: .utf8) else { return nil }
+        if raw.count >= 64, let compressed = try? (raw as NSData).compressed(using: .lzfse) as Data, compressed.count < raw.count {
+            return Data([0x01]) + compressed
+        }
+        return Data([0x00]) + raw
+    }
+
+    private static func decompressBodyText(_ data: Data?) -> String? {
+        guard let data, !data.isEmpty else { return nil }
+        let tag = data[data.startIndex]
+        let payload = data.dropFirst()
+        if tag == 0x01, let decompressed = try? (Data(payload) as NSData).decompressed(using: .lzfse) as Data {
+            return String(data: decompressed, encoding: .utf8)
+        }
+        if tag == 0x00 {
+            return String(data: Data(payload), encoding: .utf8)
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func saveCompressedBody(
+        db: Database,
+        messageId: String,
+        textPlain: String?,
+        htmlSanitized: String?,
+        updatedAt: Date
+    ) throws {
+        try db.execute(
+            sql: """
+                INSERT INTO message_bodies (messageId, textPlainCompressed, htmlSanitizedCompressed, updatedAt)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(messageId) DO UPDATE SET
+                    textPlainCompressed = excluded.textPlainCompressed,
+                    htmlSanitizedCompressed = excluded.htmlSanitizedCompressed,
+                    updatedAt = excluded.updatedAt
+                """,
+            arguments: [messageId, compressBodyText(textPlain), compressBodyText(htmlSanitized), updatedAt]
+        )
+    }
+
+    private static func attachDecompressedBody(db: Database, message: inout StoredMessage) throws {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: "SELECT textPlainCompressed, htmlSanitizedCompressed FROM message_bodies WHERE messageId = ?",
+            arguments: [message.id]
+        ) else {
+            return
+        }
+        let tpBlob: Data? = row["textPlainCompressed"]
+        let hsBlob: Data? = row["htmlSanitizedCompressed"]
+        if let tp = decompressBodyText(tpBlob) {
+            message.textPlain = tp
+        }
+        if let hs = decompressBodyText(hsBlob) {
+            message.htmlSanitized = hs
+        }
+    }
+
+    private static func reindexFTS(db: Database, message: StoredMessage, overrideTextPlain: String? = nil) throws {
         try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [message.id])
         let senderField = [message.fromName, message.fromAddress].compactMap { $0 }.joined(separator: " ")
-        let bodyField = message.readablePlainTextBody
+        let bodyField: String
+        if let overrideTextPlain {
+            bodyField = overrideTextPlain
+        } else if let plain = message.textPlain, !plain.isEmpty {
+            bodyField = plain
+        } else if message.isHydrated,
+                  let tpBlob = try Data.fetchOne(db, sql: "SELECT textPlainCompressed FROM message_bodies WHERE messageId = ?", arguments: [message.id]),
+                  let decompressed = decompressBodyText(tpBlob) {
+            bodyField = decompressed
+        } else {
+            bodyField = message.readablePlainTextBody
+        }
         try db.execute(
             sql: "INSERT INTO messages_fts (message_id, subject, sender, body) VALUES (?, ?, ?, ?)",
             arguments: [message.id, message.subject, senderField, bodyField]

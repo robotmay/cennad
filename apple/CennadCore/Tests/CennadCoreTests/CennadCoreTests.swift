@@ -1390,4 +1390,58 @@ struct CennadCoreTests {
         let newest = try store.getMessage(id: "m-cap-10")
         #expect(newest != nil)
     }
+
+    @Test("Split LZFSE message_bodies compression, FTS5 preservation, and disk attachment LRU cache")
+    func splitCompressedBodiesAndDiskAttachmentCache() throws {
+        let store = try MailStore()
+        try store.bindToUser("user-m2")
+
+        let repeatedBody = String(repeating: "Confidential Welsh project contract terms and milestones. ", count: 20)
+        let dto = sampleWireMessage(id: "m-comp-1", uid: 1, subject: "Contract PDF", syncSeq: 1)
+        try store.upsertMessagesFromWire([dto], newSyncSeq: 1)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(
+                messageId: "m-comp-1",
+                textPlain: repeatedBody,
+                htmlSanitized: "<p>\(repeatedBody)</p>"
+            )
+        ])
+
+        // 1. Hot `messages` table leaves textPlain/htmlSanitized NULL while `message_bodies` holds compressed blobs
+        let rawRowCheck = try store.dbWriter.read { db in
+            try String.fetchOne(db, sql: "SELECT textPlain FROM messages WHERE id = 'm-comp-1'")
+        }
+        #expect(rawRowCheck == nil)
+
+        let loaded = try #require(try store.getMessage(id: "m-comp-1"))
+        #expect(loaded.textPlain == repeatedBody)
+        #expect(loaded.htmlSanitized == "<p>\(repeatedBody)</p>")
+
+        // 2. Metadata update preserves compressed body + FTS5 body search
+        let updatedDto = sampleWireMessage(id: "m-comp-1", uid: 1, subject: "Contract PDF", flags: ["\\Seen"], syncSeq: 2)
+        try store.upsertMessagesFromWire([updatedDto], newSyncSeq: 2)
+        let ftsHits = try store.searchMessages(query: "milestones")
+        #expect(ftsHits.map(\.id) == ["m-comp-1"])
+
+        // 3. Disk attachment cache + LRU eviction + stats + clearLocalContentCache
+        let bytesA = Data(repeating: 0x41, count: 600)
+        let bytesB = Data(repeating: 0x42, count: 600)
+        try store.saveCachedAttachment(messageId: "m-comp-1", partId: "2", filename: "a.bin", data: bytesA, maxTotalBytes: 800)
+        try store.saveCachedAttachment(messageId: "m-comp-1", partId: "3", filename: "b.bin", data: bytesB, maxTotalBytes: 800)
+
+        #expect(store.loadCachedAttachment(messageId: "m-comp-1", partId: "2") == nil) // Evicted by LRU!
+        #expect(store.loadCachedAttachment(messageId: "m-comp-1", partId: "3") == bytesB)
+
+        let stats = try store.localStorageStats()
+        #expect(stats.cachedBodyCount == 1)
+        #expect(stats.cachedAttachmentCount == 1)
+        #expect(stats.attachmentBytes == 600)
+
+        try store.clearLocalContentCache()
+        let statsAfterClear = try store.localStorageStats()
+        #expect(statsAfterClear.cachedBodyCount == 0)
+        #expect(statsAfterClear.cachedAttachmentCount == 0)
+        #expect(statsAfterClear.totalMessageCount == 1) // Metadata preserved!
+        #expect(store.loadCachedAttachment(messageId: "m-comp-1", partId: "3") == nil)
+    }
 }

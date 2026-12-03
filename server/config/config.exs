@@ -13,7 +13,7 @@ config :cennad,
 
 config :cennad, Oban,
   engine: Oban.Engines.Basic,
-  queues: [triage_retry: 10, maintenance: 5],
+  queues: [triage_retry: 10, maintenance: 5, backfill: 2],
   repo: Cennad.Repo
 
 config :cennad, :ai,

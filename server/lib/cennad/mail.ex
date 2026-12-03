@@ -321,6 +321,15 @@ defmodule Cennad.Mail do
     |> Repo.all(skip_tenant_check: true)
   end
 
+  @spec interrupted_backfill_accounts() :: [{Ecto.UUID.t(), Ecto.UUID.t()}]
+  def interrupted_backfill_accounts do
+    from(ma in MailAccount,
+      where: ma.status == "active" and ma.backfill_status == "running",
+      select: {ma.user_id, ma.id}
+    )
+    |> Repo.all(skip_tenant_check: true)
+  end
+
   @spec trust_contact(Ecto.UUID.t(), String.t(), String.t()) ::
           {:ok, TrustedContact.t()} | {:error, Ecto.Changeset.t()}
   def trust_contact(user_id, email, source \\ "sent") when is_binary(email) do

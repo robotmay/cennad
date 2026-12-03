@@ -372,6 +372,31 @@ private struct AccountOverviewSection: View {
                 #endif
             }
 
+            Picker("Download Attachments (This Device)", selection: $engine.attachmentCacheMode) {
+                Text("On Demand").tag("on_demand")
+                Text("Recent Messages").tag("recent")
+                Text("All Messages").tag("all")
+            }
+
+            LabeledContent("Local Storage") {
+                HStack(spacing: 8) {
+                    let totalBytes = engine.localStorageStats.databaseBytes + engine.localStorageStats.attachmentBytes
+                    Text(
+                        "\(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)) · \(engine.localStorageStats.cachedBodyCount) bodies · \(engine.localStorageStats.cachedAttachmentCount) files"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                    Button("Clear Cache") {
+                        Task { await engine.clearLocalContentCache() }
+                    }
+                    .controlSize(.small)
+                }
+            }
+            .task {
+                engine.refreshLocalStorageStats()
+            }
+
             ForEach(engine.accounts.filter { $0.status == "active" }) { acc in
                 LabeledContent(acc.label) {
                     if acc.backfillStatus == "running" {

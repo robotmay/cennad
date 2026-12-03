@@ -109,16 +109,42 @@ defmodule Cennad.Ingest do
             account.backfill_pending_count || 0
           )
 
-        {:ok, _pid} =
-          Runtime.async_in_user_tree(user_id, fn ->
-            run_dedicated_full_backfill(user_id, updated)
-          end)
+        oban_manual? = Keyword.get(Application.get_env(:cennad, Oban, []), :testing) == :manual
+
+        enqueued? =
+          if not oban_manual? do
+            try do
+              match?({:ok, _}, Cennad.Workers.BackfillWorker.enqueue_safe(user_id, account_id))
+            rescue
+              _ -> false
+            catch
+              :exit, _ -> false
+            end
+          else
+            false
+          end
+
+        if not enqueued? do
+          {:ok, _pid} =
+            Runtime.async_in_user_tree(user_id, fn ->
+              run_dedicated_full_backfill(user_id, updated)
+            end)
+        end
 
         {:ok, %{queued: true, account: updated}}
 
       nil ->
         {:error, :account_not_found}
     end
+  end
+
+  @doc """
+  Synchronous entrypoint for `Cennad.Workers.BackfillWorker` to execute a resumable
+  historical backfill and return `:ok` or `:error`.
+  """
+  @spec run_full_backfill_sync(Ecto.UUID.t(), Mail.MailAccount.t()) :: :ok | :error
+  def run_full_backfill_sync(user_id, %Mail.MailAccount{} = account) when is_binary(user_id) do
+    run_dedicated_full_backfill(user_id, account)
   end
 
   @doc """

@@ -1194,6 +1194,18 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
           |> json_response(200)
 
         assert hd(hydrated["hydrated"])["text_plain"] =~ "rare-obsidian-voucher"
+
+        # Verify BackfillWorker runs synchronously and resumes interrupted "running" accounts
+        {:ok, _} = Mail.set_account_backfill_state(user_id, acc_id, "running", 1)
+        assert {user_id, acc_id} in Mail.interrupted_backfill_accounts()
+
+        assert :ok =
+                 Cennad.Workers.BackfillWorker.perform(%Oban.Job{
+                   args: %{"user_id" => user_id, "account_id" => acc_id}
+                 })
+
+        assert Mail.get_mail_account(user_id, acc_id).backfill_status == "completed"
+        refute {user_id, acc_id} in Mail.interrupted_backfill_accounts()
       after
         if prev_tr,
           do: Application.put_env(:cennad, :imap_transport, prev_tr),

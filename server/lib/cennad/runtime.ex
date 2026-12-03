@@ -105,6 +105,12 @@ defmodule Cennad.Runtime do
       ensure_all_user_accounts_started(uid)
     end
 
+    if Keyword.get(Application.get_env(:cennad, Oban, []), :testing) != :manual do
+      for {uid, acc_id} <- Mail.interrupted_backfill_accounts() do
+        _ = Cennad.Workers.BackfillWorker.enqueue_safe(uid, acc_id)
+      end
+    end
+
     :ok
   rescue
     err ->
