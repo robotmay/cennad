@@ -568,11 +568,17 @@ public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, Fetchab
         let rawPlain = (textPlain ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedPlain: String = {
             guard !rawPlain.isEmpty else { return "" }
-            if rawPlain.range(of: #"<\s*(?i:!doctype|html|head|body|style|table|div|p|br|span)\b"#, options: .regularExpression) != nil {
+            if rawPlain.contains("<") &&
+                rawPlain.range(of: #"<\s*(?i:!doctype|html|head|body|style|table|div|p|br|span)\b"#, options: .regularExpression) != nil {
                 return HardenedHTMLBuilder.extractPlainText(fromHTML: rawPlain)
             }
             return rawPlain
         }()
+
+        // Fast-path substantive plain-text bodies without running regexes over large HTML bodies!
+        if normalizedPlain.count >= 120 {
+            return normalizedPlain
+        }
 
         let htmlFallback: String = {
             guard let html = htmlSanitized, !html.isEmpty else { return "" }
@@ -580,7 +586,7 @@ public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, Fetchab
         }()
 
         if !normalizedPlain.isEmpty {
-            if normalizedPlain.count < 120 && htmlFallback.count > normalizedPlain.count * 3 {
+            if htmlFallback.count > normalizedPlain.count * 3 {
                 return htmlFallback
             }
             return normalizedPlain
@@ -597,15 +603,13 @@ public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, Fetchab
     }
 
     public var cleanListPreview: String {
-        let base: String
-        if isHydrated {
-            base = readablePlainTextBody
-                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            base = HardenedHTMLBuilder.cleanInlineText(preview)
-        }
-        return String(base.prefix(240))
+        HardenedHTMLBuilder.computeListPreview(
+            textPlain: textPlain,
+            htmlSanitized: htmlSanitized,
+            fallbackPreview: preview,
+            isHydrated: isHydrated,
+            maxChars: 240
+        )
     }
 
     public static func fromWire(_ dto: MessageWireDTO, existingBody: StoredMessage? = nil) throws -> StoredMessage {
@@ -657,6 +661,71 @@ public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, Fetchab
             attachmentsJSON: existingBody?.attachmentsJSON
         )
     }
+}
+
+/// Ultra-lightweight, pre-formatted row projection for `MessageListView` so scrolling through
+/// thousands of emails performs zero HTML regexes, zero JSON decodes, and zero `DateFormatter`
+/// allocations on `@MainActor`.
+public struct MessageListRow: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let accountId: String
+    public let cleanSubject: String
+    public let senderPrimaryLabel: String
+    public let domainSubtitle: String?
+    public let fromAddress: String
+    public let fromDomain: String
+    public let cleanPreview: String
+    public let isUnread: Bool
+    public let isFlagged: Bool
+    public let priority: String
+    public let hasAttachments: Bool
+    public let trustLevel: String
+    public let categorySlug: String
+    public let receivedAt: Date
+    public let formattedTimestamp: String
+
+    public init(
+        id: String,
+        accountId: String,
+        cleanSubject: String,
+        fromName: String?,
+        fromAddress: String,
+        fromDomain: String,
+        cleanPreview: String,
+        isUnread: Bool,
+        isFlagged: Bool,
+        priority: String,
+        hasAttachments: Bool,
+        trustLevel: String,
+        categorySlug: String,
+        receivedAt: Date,
+        formattedTimestamp: String
+    ) {
+        self.id = id
+        self.accountId = accountId
+        self.cleanSubject = cleanSubject.isEmpty ? "(No Subject)" : cleanSubject
+        let trimmedName = fromName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.senderPrimaryLabel = trimmedName.isEmpty ? fromAddress : trimmedName
+        if !trimmedName.isEmpty && !fromDomain.isEmpty && !trimmedName.lowercased().contains(fromDomain.lowercased()) {
+            self.domainSubtitle = "@\(fromDomain)"
+        } else {
+            self.domainSubtitle = nil
+        }
+        self.fromAddress = fromAddress
+        self.fromDomain = fromDomain
+        self.cleanPreview = cleanPreview
+        self.isUnread = isUnread
+        self.isFlagged = isFlagged
+        self.priority = priority
+        self.hasAttachments = hasAttachments
+        self.trustLevel = trustLevel
+        self.categorySlug = categorySlug
+        self.receivedAt = receivedAt
+        self.formattedTimestamp = formattedTimestamp
+    }
+}
+
+extension StoredMessage {
 
     public static func parseWireDate(iso: String?, rfc2822: String?) -> Date? {
         if let iso, !iso.isEmpty {

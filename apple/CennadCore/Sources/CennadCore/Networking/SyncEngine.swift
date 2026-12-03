@@ -11,9 +11,13 @@ public final class SyncEngine {
     public var accounts: [MailAccountRecord] = []
     public var categories: [CategoryRecord] = []
     public var messages: [StoredMessage] = []
+    public var messageRows: [MessageListRow] = []
     public var categoryCounts: [String: Int] = [:]
     public var totalNonJunkCount: Int = 0
     public var totalUrgentCount: Int = 0
+    public var unreadCategoryCounts: [String: Int] = [:]
+    public var unreadNonJunkCount: Int = 0
+    public var unreadUrgentCount: Int = 0
     public var selectedCategorySlug: String? = nil
     public var showPriorityOnly: Bool = false
     public var searchQuery: String = ""
@@ -47,7 +51,7 @@ public final class SyncEngine {
 
     public var selectedMessage: StoredMessage? {
         guard let id = selectedMessageId else { return nil }
-        return messages.first(where: { $0.id == id }) ?? (try? store.getMessage(id: id))
+        return (try? store.getMessage(id: id)) ?? messages.first(where: { $0.id == id })
     }
 
     private var currentToken: String? {
@@ -154,9 +158,13 @@ public final class SyncEngine {
         accounts = []
         categories = []
         messages = []
+        messageRows = []
         categoryCounts = [:]
         totalNonJunkCount = 0
         totalUrgentCount = 0
+        unreadCategoryCounts = [:]
+        unreadNonJunkCount = 0
+        unreadUrgentCount = 0
         selectedMessageId = nil
         loadedRemoteImages = [:]
         let cache = attachmentCache
@@ -206,7 +214,8 @@ public final class SyncEngine {
         }
 
         // 4. Hydrate missing non-junk messages in fast 12-message micro-batches so large attachments
-        // never hit HTTP/IMAP timeouts, updating the UI progressively after each completed batch!
+        // never hit HTTP/IMAP timeouts, throttling UI refreshes so scrolling stays silky-smooth!
+        var lastUIReload = Date.distantPast
         while true {
             let missingIds = try store.unhydratedNonJunkMessageIds(limit: 12)
             if missingIds.isEmpty { break }
@@ -214,7 +223,11 @@ public final class SyncEngine {
                 let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
                 if hydrated.isEmpty { break }
                 try store.saveHydratedBodies(hydrated)
-                reloadFromLocalStore()
+                let now = Date()
+                if now.timeIntervalSince(lastUIReload) >= 0.55 {
+                    reloadFromLocalStore()
+                    lastUIReload = now
+                }
             } catch {
                 lastErrorMessage = error.localizedDescription
                 break
@@ -505,6 +518,11 @@ public final class SyncEngine {
         set { setGeneralPreference(newValue ? "true" : "false", forKey: "show_sender_domain_hint") }
     }
 
+    public var showUnreadCounts: Bool {
+        get { (generalPreference(forKey: "show_unread_counts") ?? "true") != "false" }
+        set { setGeneralPreference(newValue ? "true" : "false", forKey: "show_unread_counts") }
+    }
+
     public var attachmentAutoLoadLimitMB: Int {
         get {
             if let raw = generalPreference(forKey: "attachment_autoload_limit_mb"),
@@ -738,11 +756,18 @@ public final class SyncEngine {
             totalNonJunkCount = counts.nonJunk
             totalUrgentCount = counts.urgent
         }
+        if let unreadCounts = try? store.unreadSidebarCounts() {
+            unreadCategoryCounts = unreadCounts.byCategory
+            unreadNonJunkCount = unreadCounts.nonJunk
+            unreadUrgentCount = unreadCounts.urgent
+        }
 
         let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSearch.isEmpty {
+            messageRows = (try? store.searchMessageRows(query: trimmedSearch, categorySlug: selectedCategorySlug)) ?? []
             messages = (try? store.searchMessages(query: trimmedSearch, categorySlug: selectedCategorySlug)) ?? []
         } else {
+            messageRows = (try? store.listMessageRows(categorySlug: selectedCategorySlug, priorityOnly: showPriorityOnly)) ?? []
             messages = (try? store.listMessages(categorySlug: selectedCategorySlug, priorityOnly: showPriorityOnly)) ?? []
         }
     }

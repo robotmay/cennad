@@ -19,55 +19,56 @@ struct MessageListView: View {
 
     var body: some View {
         List(selection: $engine.selectedMessageId) {
-            ForEach(engine.messages) { msg in
+            ForEach(engine.messageRows) { row in
                 MessageRowView(
-                    message: msg,
+                    row: row,
                     previewLines: engine.listPreviewLines,
                     showDomainHint: engine.showSenderDomainHint
                 )
-                    .tag(msg.id)
-                    .contextMenu {
-                        messageContextMenu(for: msg)
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        if msg.categorySlug != "quarantine" {
-                            Button(role: .destructive) {
-                                Task {
-                                    await engine.markVerdict(
-                                        messageId: msg.id,
-                                        verdict: "junk",
-                                        categorySlug: "quarantine"
-                                    )
-                                }
-                            } label: {
-                                Label("Junk", systemImage: "shield.slash")
+                .equatable()
+                .tag(row.id)
+                .contextMenu {
+                    messageContextMenu(for: row)
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    if row.categorySlug != "quarantine" {
+                        Button(role: .destructive) {
+                            Task {
+                                await engine.markVerdict(
+                                    messageId: row.id,
+                                    verdict: "junk",
+                                    categorySlug: "quarantine"
+                                )
                             }
-                        } else {
-                            Button {
-                                Task {
-                                    await engine.markVerdict(
-                                        messageId: msg.id,
-                                        verdict: "keep",
-                                        categorySlug: "personal"
-                                    )
-                                }
-                            } label: {
-                                Label("Not Junk", systemImage: "checkmark.shield")
-                            }
-                            .tint(.green)
-                        }
-                    }
-                    .swipeActions(edge: .leading) {
-                        Button {
-                            Task { await engine.setRead(msg.id, read: msg.isUnread) }
                         } label: {
-                            Label(
-                                msg.isUnread ? "Read" : "Unread",
-                                systemImage: msg.isUnread ? "envelope.open" : "envelope.badge"
-                            )
+                            Label("Junk", systemImage: "shield.slash")
                         }
-                        .tint(.blue)
+                    } else {
+                        Button {
+                            Task {
+                                await engine.markVerdict(
+                                    messageId: row.id,
+                                    verdict: "keep",
+                                    categorySlug: "personal"
+                                )
+                            }
+                        } label: {
+                            Label("Not Junk", systemImage: "checkmark.shield")
+                        }
+                        .tint(.green)
                     }
+                }
+                .swipeActions(edge: .leading) {
+                    Button {
+                        Task { await engine.setRead(row.id, read: row.isUnread) }
+                    } label: {
+                        Label(
+                            row.isUnread ? "Read" : "Unread",
+                            systemImage: row.isUnread ? "envelope.open" : "envelope.badge"
+                        )
+                    }
+                    .tint(.blue)
+                }
             }
         }
         .searchable(text: $engine.searchQuery, prompt: "Search subject, sender, or body")
@@ -94,12 +95,13 @@ struct MessageListView: View {
     }
 
     @ViewBuilder
-    private func messageContextMenu(for msg: StoredMessage) -> some View {
+    private func messageContextMenu(for row: MessageListRow) -> some View {
         Button {
             Task {
-                await engine.ensureMessageHydrated(msg.id)
-                let hydrated = (try? engine.store.getMessage(id: msg.id)) ?? msg
-                onCompose(.reply(to: hydrated, includeQuote: engine.quoteOriginalOnReply))
+                await engine.ensureMessageHydrated(row.id)
+                if let hydrated = try? engine.store.getMessage(id: row.id) {
+                    onCompose(.reply(to: hydrated, includeQuote: engine.quoteOriginalOnReply))
+                }
             }
         } label: {
             Label("Reply", systemImage: "arrowshape.turn.up.left")
@@ -107,9 +109,10 @@ struct MessageListView: View {
 
         Button {
             Task {
-                await engine.ensureMessageHydrated(msg.id)
-                let hydrated = (try? engine.store.getMessage(id: msg.id)) ?? msg
-                onCompose(.replyAll(to: hydrated, myAddresses: myAccountAddresses, includeQuote: engine.quoteOriginalOnReply))
+                await engine.ensureMessageHydrated(row.id)
+                if let hydrated = try? engine.store.getMessage(id: row.id) {
+                    onCompose(.replyAll(to: hydrated, myAddresses: myAccountAddresses, includeQuote: engine.quoteOriginalOnReply))
+                }
             }
         } label: {
             Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
@@ -117,9 +120,10 @@ struct MessageListView: View {
 
         Button {
             Task {
-                await engine.ensureMessageHydrated(msg.id)
-                let hydrated = (try? engine.store.getMessage(id: msg.id)) ?? msg
-                onCompose(.forward(of: hydrated))
+                await engine.ensureMessageHydrated(row.id)
+                if let hydrated = try? engine.store.getMessage(id: row.id) {
+                    onCompose(.forward(of: hydrated))
+                }
             }
         } label: {
             Label("Forward", systemImage: "arrowshape.turn.up.right")
@@ -128,27 +132,32 @@ struct MessageListView: View {
         Divider()
 
         Button {
-            Task { await engine.setRead(msg.id, read: msg.isUnread) }
+            Task { await engine.setRead(row.id, read: row.isUnread) }
         } label: {
             Label(
-                msg.isUnread ? "Mark as Read" : "Mark as Unread",
-                systemImage: msg.isUnread ? "envelope.open" : "envelope.badge"
+                row.isUnread ? "Mark as Read" : "Mark as Unread",
+                systemImage: row.isUnread ? "envelope.open" : "envelope.badge"
             )
         }
 
         Button {
-            Task { await engine.toggleFlagged(msg.id) }
+            Task { await engine.toggleFlagged(row.id) }
         } label: {
             Label(
-                msg.isFlagged ? "Remove Flag" : "Flag",
-                systemImage: msg.isFlagged ? "flag.slash" : "flag"
+                row.isFlagged ? "Remove Flag" : "Flag",
+                systemImage: row.isFlagged ? "flag.slash" : "flag"
             )
         }
 
         Divider()
 
         Button {
-            onReclassify(msg)
+            Task {
+                await engine.ensureMessageHydrated(row.id)
+                if let full = try? engine.store.getMessage(id: row.id) {
+                    onReclassify(full)
+                }
+            }
         } label: {
             Label("Reclassify Message…", systemImage: "arrow.triangle.branch")
         }
@@ -159,13 +168,13 @@ struct MessageListView: View {
                     Task {
                         let verdict = cat.moveToJunk ? "junk" : "keep"
                         await engine.markVerdict(
-                            messageId: msg.id,
+                            messageId: row.id,
                             verdict: verdict,
                             categorySlug: cat.slug
                         )
                     }
                 } label: {
-                    if cat.slug == msg.categorySlug {
+                    if cat.slug == row.categorySlug {
                         Label("\(cat.name) (Current)", systemImage: "checkmark")
                     } else {
                         Label(cat.name, systemImage: cat.icon)
@@ -178,11 +187,11 @@ struct MessageListView: View {
 
         Divider()
 
-        if msg.categorySlug != "quarantine" {
+        if row.categorySlug != "quarantine" {
             Button(role: .destructive) {
                 Task {
                     await engine.markVerdict(
-                        messageId: msg.id,
+                        messageId: row.id,
                         verdict: "junk",
                         categorySlug: "quarantine"
                     )
@@ -194,7 +203,7 @@ struct MessageListView: View {
             Button {
                 Task {
                     await engine.markVerdict(
-                        messageId: msg.id,
+                        messageId: row.id,
                         verdict: "keep",
                         categorySlug: "personal"
                     )
@@ -204,21 +213,21 @@ struct MessageListView: View {
             }
         }
 
-        if !msg.fromDomain.isEmpty {
+        if !row.fromDomain.isEmpty {
             Button(role: .destructive) {
                 Task {
-                    try? await engine.addBlockingRule(ruleType: "domain", pattern: msg.fromDomain)
-                    await engine.markVerdict(messageId: msg.id, verdict: "junk", categorySlug: "quarantine")
+                    try? await engine.addBlockingRule(ruleType: "domain", pattern: row.fromDomain)
+                    await engine.markVerdict(messageId: row.id, verdict: "junk", categorySlug: "quarantine")
                 }
             } label: {
-                Label("Block @\(msg.fromDomain)", systemImage: "hand.raised")
+                Label("Block @\(row.fromDomain)", systemImage: "hand.raised")
             }
         }
 
         Divider()
 
         Button {
-            copyToClipboard(msg.fromAddress)
+            copyToClipboard(row.fromAddress)
         } label: {
             Label("Copy Sender Address", systemImage: "doc.on.doc")
         }
@@ -496,49 +505,29 @@ struct ReclassifyMessageSheet: View {
     }
 }
 
-// MARK: - Message List Row
+// MARK: - Zero-Allocation Equatable Message List Row
 
-private struct MessageRowView: View {
-    let message: StoredMessage
+private struct MessageRowView: View, Equatable {
+    let row: MessageListRow
     var previewLines: Int = 2
     var showDomainHint: Bool = true
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.timeStyle = .short
-        f.dateStyle = .none
-        return f
-    }()
-
-    private static let sameYearDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("d MMM")
-        return f
-    }()
-
-    private static let fullDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .short
-        f.timeStyle = .none
-        return f
-    }()
-
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            // Line 1: Sender (single line) + status badges & timestamp
+            // Line 1: Sender (single line) + status badges & pre-formatted timestamp
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                if message.isUnread {
+                if row.isUnread {
                     Circle()
                         .fill(.blue)
                         .frame(width: 8, height: 8)
                 }
 
-                Text(senderPrimaryLabel)
-                    .font(.system(size: 14, weight: message.isUnread ? .semibold : .medium))
+                Text(row.senderPrimaryLabel)
+                    .font(.system(size: 14, weight: row.isUnread ? .semibold : .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
-                if let domainHint = senderDomainSubtitle {
+                if showDomainHint, let domainHint = row.domainSubtitle {
                     Text(domainHint)
                         .font(.system(size: 12))
                         .foregroundStyle(.tertiary)
@@ -547,40 +536,40 @@ private struct MessageRowView: View {
 
                 Spacer(minLength: 6)
 
-                if message.isFlagged {
+                if row.isFlagged {
                     Image(systemName: "flag.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(.orange)
                 }
 
-                if message.priority == "urgent" {
+                if row.priority == "urgent" {
                     Image(systemName: "bolt.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(.orange)
                 }
 
-                if message.hasAttachments {
+                if row.hasAttachments {
                     Image(systemName: "paperclip")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
 
-                ProvenanceTrustDot(trustLevel: message.provenance.trustLevel)
+                ProvenanceTrustDot(trustLevel: row.trustLevel)
 
-                Text(formattedTimestamp)
+                Text(row.formattedTimestamp)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
 
-            // Line 2: Subject (prominent)
-            Text(displaySubject)
-                .font(.system(size: 13.5, weight: message.isUnread ? .semibold : .regular))
+            // Line 2: Pre-cleaned Subject
+            Text(row.cleanSubject)
+                .font(.system(size: 13.5, weight: row.isUnread ? .semibold : .regular))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
-            // Line 3: Blurb / Body excerpt
-            if previewLines > 0 && !displayBlurb.isEmpty {
-                Text(displayBlurb)
+            // Line 3: Pre-cleaned Body Excerpt
+            if previewLines > 0 && !row.cleanPreview.isEmpty {
+                Text(row.cleanPreview)
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                     .lineLimit(previewLines)
@@ -588,43 +577,6 @@ private struct MessageRowView: View {
         }
         .padding(.vertical, 6)
         .padding(.horizontal, 2)
-    }
-
-    private var senderPrimaryLabel: String {
-        if let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-            return name
-        }
-        return message.fromAddress
-    }
-
-    private var senderDomainSubtitle: String? {
-        guard showDomainHint,
-              let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !name.isEmpty,
-              !message.fromDomain.isEmpty,
-              !name.lowercased().contains(message.fromDomain.lowercased()) else {
-            return nil
-        }
-        return "@\(message.fromDomain)"
-    }
-
-    private var displaySubject: String {
-        message.cleanSubject
-    }
-
-    private var displayBlurb: String {
-        message.cleanListPreview
-    }
-
-    private var formattedTimestamp: String {
-        let cal = Calendar.current
-        if cal.isDateInToday(message.receivedAt) {
-            return Self.timeFormatter.string(from: message.receivedAt)
-        }
-        if cal.isDate(message.receivedAt, equalTo: Date(), toGranularity: .year) {
-            return Self.sameYearDateFormatter.string(from: message.receivedAt)
-        }
-        return Self.fullDateFormatter.string(from: message.receivedAt)
     }
 }
 

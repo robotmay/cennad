@@ -148,6 +148,14 @@ private struct AppearanceSettingsSections: View {
 
     var body: some View {
         Section {
+            Toggle("Show Unread Message Counts", isOn: $engine.showUnreadCounts)
+        } header: {
+            Text("Badges & Counts")
+        } footer: {
+            Text("When turned off, unread message count badges are hidden across the sidebar and app icon.")
+        }
+
+        Section {
             Picker("List Preview Lines", selection: $engine.listPreviewLines) {
                 Text("None").tag(0)
                 Text("1 Line").tag(1)

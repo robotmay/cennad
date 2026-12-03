@@ -16,18 +16,18 @@ struct SidebarView: View {
         List(selection: $selection) {
             Section("Inbox") {
                 Label("All Non-Junk", systemImage: "tray.full")
-                    .badge(engine.totalNonJunkCount)
+                    .unreadCountBadge(engine.showUnreadCounts ? engine.unreadNonJunkCount : 0)
                     .tag(SidebarDestination.allInbox)
 
                 Label("Urgent & Priority", systemImage: "bolt.fill")
-                    .badge(engine.totalUrgentCount)
+                    .unreadCountBadge(engine.showUnreadCounts ? engine.unreadUrgentCount : 0)
                     .tag(SidebarDestination.priority)
             }
 
             Section("Categories") {
                 ForEach(engine.categories) { category in
                     Label(category.name, systemImage: category.icon)
-                        .badge(engine.categoryCounts[category.slug] ?? 0)
+                        .unreadCountBadge(engine.showUnreadCounts ? (engine.unreadCategoryCounts[category.slug] ?? 0) : 0)
                         .tag(SidebarDestination.category(category.slug))
                 }
 
@@ -133,5 +133,16 @@ struct SidebarView: View {
             AppSettingsView(engine: engine)
         }
         #endif
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func unreadCountBadge(_ count: Int) -> some View {
+        if count > 0 {
+            self.badge(count)
+        } else {
+            self
+        }
     }
 }

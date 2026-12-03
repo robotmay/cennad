@@ -136,6 +136,28 @@ public final class MailStore: Sendable {
             }
         }
 
+        migrator.registerMigration("v4_list_row_cache") { db in
+            try db.alter(table: "messages") { t in
+                t.add(column: "cleanSubject", .text).notNull().defaults(to: "")
+                t.add(column: "cleanPreview", .text).notNull().defaults(to: "")
+                t.add(column: "isUnreadFlag", .boolean).notNull().defaults(to: true)
+                t.add(column: "isFlaggedFlag", .boolean).notNull().defaults(to: false)
+                t.add(column: "trustLevelString", .text).notNull().defaults(to: "unverified")
+            }
+
+            try db.execute(
+                sql: "CREATE INDEX IF NOT EXISTS idx_messages_list_feed ON messages(isHydrated, categorySlug, receivedAt DESC, syncSeq DESC)"
+            )
+            try db.execute(
+                sql: "CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages(isUnreadFlag, isHydrated, categorySlug)"
+            )
+
+            let existing = try StoredMessage.fetchAll(db)
+            for msg in existing {
+                try Self.syncRowCacheColumns(db: db, message: msg)
+            }
+        }
+
         return migrator
     }
 
@@ -484,6 +506,40 @@ public final class MailStore: Sendable {
         }
     }
 
+    public func unreadSidebarCounts() throws -> (byCategory: [String: Int], nonJunk: Int, urgent: Int) {
+        try dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT categorySlug, COUNT(*) AS cnt
+                    FROM messages
+                    WHERE isUnreadFlag = 1
+                      AND (isHydrated = 1 OR categorySlug = 'quarantine')
+                    GROUP BY categorySlug
+                    """
+            )
+            var map: [String: Int] = [:]
+            var nonJunk = 0
+            for row in rows {
+                let slug: String = row["categorySlug"]
+                let cnt: Int = row["cnt"]
+                map[slug] = cnt
+                if slug != "quarantine" { nonJunk += cnt }
+            }
+            let urgent = try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT COUNT(*) FROM messages
+                    WHERE isUnreadFlag = 1
+                      AND isHydrated = 1
+                      AND priority = 'urgent'
+                      AND categorySlug != 'quarantine'
+                    """
+            ) ?? 0
+            return (map, nonJunk, urgent)
+        }
+    }
+
     public func saveCategories(_ categories: [CategoryRecord]) throws {
         try dbWriter.write { db in
             try CategoryRecord.deleteAll(db)
@@ -507,6 +563,7 @@ public final class MailStore: Sendable {
                 let existing = try StoredMessage.fetchOne(db, key: dto.id)
                 let merged = try StoredMessage.fromWire(dto, existingBody: existing)
                 try merged.save(db)
+                try Self.syncRowCacheColumns(db: db, message: merged)
                 try Self.reindexFTS(db: db, message: merged)
             }
 
@@ -536,6 +593,7 @@ public final class MailStore: Sendable {
                 existing.unwrappedLinkCount = item.unwrappedLinkCount
                 existing.attachmentsJSON = String(data: try encoder.encode(item.attachments), encoding: .utf8)
                 try existing.save(db)
+                try Self.syncRowCacheColumns(db: db, message: existing)
                 try Self.reindexFTS(db: db, message: existing)
             }
         }
@@ -584,6 +642,7 @@ public final class MailStore: Sendable {
             }
 
             try merged.save(db)
+            try Self.syncRowCacheColumns(db: db, message: merged)
             try Self.reindexFTS(db: db, message: merged)
 
             let prev = Int64(try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'last_sync_seq'") ?? "0") ?? 0
@@ -596,29 +655,137 @@ public final class MailStore: Sendable {
         }
     }
 
-    public func listMessages(categorySlug: String? = nil, priorityOnly: Bool = false) throws -> [StoredMessage] {
+    private static let rowProjectionColumns = """
+        id, accountId, cleanSubject, fromName, fromAddress, fromDomain,
+        cleanPreview, isUnreadFlag, isFlaggedFlag, priority, hasAttachments,
+        trustLevelString, categorySlug, receivedAt
+        """
+
+    private static let messageWithoutHTMLColumns = """
+        id, accountId, mailbox, uid, uidValidity, threadKey, subject, fromName, fromAddress,
+        fromDomain, preview, flagsJSON, envelopeJSON, provenanceJSON, unsubscribeJSON,
+        categoryId, categorySlug, priority, spamScore, triageStatus, aiModel, aiReasoning,
+        trackerCount, hasAttachments, syncSeq, receivedAt, isHydrated, textPlain,
+        NULL AS htmlSanitized, remoteImageCount, blockedBeaconCount, unwrappedLinkCount, attachmentsJSON
+        """
+
+    /// Fast scalar-only list query for `MessageListView` (skips reading `htmlSanitized`, `textPlain`,
+    /// `envelopeJSON`, `provenanceJSON`, and `attachmentsJSON` blobs completely).
+    public func listMessageRows(categorySlug: String? = nil, priorityOnly: Bool = false) throws -> [MessageListRow] {
         try dbWriter.read { db in
-            var request = StoredMessage.all()
+            let sql: String
+            var args: StatementArguments = []
 
             if priorityOnly {
-                request = request.filter(
-                    Column("isHydrated") == true &&
-                    Column("priority") == "urgent" &&
-                    Column("categorySlug") != "quarantine"
-                )
+                sql = """
+                    SELECT \(Self.rowProjectionColumns) FROM messages
+                    WHERE isHydrated = 1 AND priority = 'urgent' AND categorySlug != 'quarantine'
+                    ORDER BY receivedAt DESC, syncSeq DESC
+                    """
             } else if let slug = categorySlug {
                 if slug == "quarantine" {
-                    request = request.filter(Column("categorySlug") == slug)
+                    sql = """
+                        SELECT \(Self.rowProjectionColumns) FROM messages
+                        WHERE categorySlug = ?
+                        ORDER BY receivedAt DESC, syncSeq DESC
+                        """
                 } else {
-                    request = request.filter(Column("isHydrated") == true && Column("categorySlug") == slug)
+                    sql = """
+                        SELECT \(Self.rowProjectionColumns) FROM messages
+                        WHERE isHydrated = 1 AND categorySlug = ?
+                        ORDER BY receivedAt DESC, syncSeq DESC
+                        """
                 }
+                args = [slug]
             } else {
-                request = request.filter(Column("isHydrated") == true && Column("categorySlug") != "quarantine")
+                sql = """
+                    SELECT \(Self.rowProjectionColumns) FROM messages
+                    WHERE isHydrated = 1 AND categorySlug != 'quarantine'
+                    ORDER BY receivedAt DESC, syncSeq DESC
+                    """
             }
 
-            return try request
-                .order(Column("receivedAt").desc, Column("syncSeq").desc)
-                .fetchAll(db)
+            let rows = try Row.fetchAll(db, sql: sql, arguments: args)
+            return Self.mapMessageListRows(rows)
+        }
+    }
+
+    public func searchMessageRows(query rawQuery: String, categorySlug: String? = nil) throws -> [MessageListRow] {
+        let ftsQuery = Self.buildSafeFTSQuery(rawQuery)
+        guard !ftsQuery.isEmpty else {
+            return try listMessageRows(categorySlug: categorySlug)
+        }
+
+        let projectedCols = """
+            m.id, m.accountId, m.cleanSubject, m.fromName, m.fromAddress, m.fromDomain,
+            m.cleanPreview, m.isUnreadFlag, m.isFlaggedFlag, m.priority, m.hasAttachments,
+            m.trustLevelString, m.categorySlug, m.receivedAt
+            """
+
+        return try dbWriter.read { db in
+            let rows: [Row]
+            if let slug = categorySlug {
+                rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT \(projectedCols) FROM messages m
+                        JOIN messages_fts fts ON fts.message_id = m.id
+                        WHERE messages_fts MATCH ? AND m.categorySlug = ?
+                        ORDER BY bm25(messages_fts), m.receivedAt DESC
+                        """,
+                    arguments: [ftsQuery, slug]
+                )
+            } else {
+                rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT \(projectedCols) FROM messages m
+                        JOIN messages_fts fts ON fts.message_id = m.id
+                        WHERE messages_fts MATCH ?
+                        ORDER BY bm25(messages_fts), m.receivedAt DESC
+                        """,
+                    arguments: [ftsQuery]
+                )
+            }
+            return Self.mapMessageListRows(rows)
+        }
+    }
+
+    public func listMessages(categorySlug: String? = nil, priorityOnly: Bool = false) throws -> [StoredMessage] {
+        try dbWriter.read { db in
+            let sql: String
+            var args: StatementArguments = []
+
+            if priorityOnly {
+                sql = """
+                    SELECT \(Self.messageWithoutHTMLColumns) FROM messages
+                    WHERE isHydrated = 1 AND priority = 'urgent' AND categorySlug != 'quarantine'
+                    ORDER BY receivedAt DESC, syncSeq DESC
+                    """
+            } else if let slug = categorySlug {
+                if slug == "quarantine" {
+                    sql = """
+                        SELECT \(Self.messageWithoutHTMLColumns) FROM messages
+                        WHERE categorySlug = ?
+                        ORDER BY receivedAt DESC, syncSeq DESC
+                        """
+                } else {
+                    sql = """
+                        SELECT \(Self.messageWithoutHTMLColumns) FROM messages
+                        WHERE isHydrated = 1 AND categorySlug = ?
+                        ORDER BY receivedAt DESC, syncSeq DESC
+                        """
+                }
+                args = [slug]
+            } else {
+                sql = """
+                    SELECT \(Self.messageWithoutHTMLColumns) FROM messages
+                    WHERE isHydrated = 1 AND categorySlug != 'quarantine'
+                    ORDER BY receivedAt DESC, syncSeq DESC
+                    """
+            }
+
+            return try StoredMessage.fetchAll(db, sql: sql, arguments: args)
         }
     }
 
@@ -676,6 +843,7 @@ public final class MailStore: Sendable {
                 }
                 msg.flagsJSON = String(data: try encoder.encode(current), encoding: .utf8) ?? "[]"
                 try msg.save(db)
+                try Self.syncRowCacheColumns(db: db, message: msg)
             }
 
             if queueOffline {
@@ -723,6 +891,7 @@ public final class MailStore: Sendable {
                     if msg.mailbox == "Junk" { msg.mailbox = "INBOX" }
                 }
                 try msg.save(db)
+                try Self.syncRowCacheColumns(db: db, message: msg)
             }
 
             if queueOffline {
@@ -762,7 +931,76 @@ public final class MailStore: Sendable {
         }
     }
 
-    // MARK: - Internal FTS5 Helpers
+    // MARK: - Internal Row Cache & FTS5 Helpers
+
+    private static func syncRowCacheColumns(db: Database, message: StoredMessage) throws {
+        let cleanSubj = message.cleanSubject
+        let cleanPrev = message.cleanListPreview
+        let unread = message.isUnread
+        let flagged = message.isFlagged
+        let trust = message.provenance.trustLevel
+
+        try db.execute(
+            sql: """
+                UPDATE messages
+                SET cleanSubject = ?, cleanPreview = ?, isUnreadFlag = ?, isFlaggedFlag = ?, trustLevelString = ?
+                WHERE id = ?
+                """,
+            arguments: [cleanSubj, cleanPrev, unread, flagged, trust, message.id]
+        )
+    }
+
+    private static func mapMessageListRows(_ rows: [Row]) -> [MessageListRow] {
+        let cal = Calendar.current
+        let now = Date()
+
+        let timeFormatter = DateFormatter()
+        timeFormatter.timeStyle = .short
+        timeFormatter.dateStyle = .none
+
+        let sameYearDateFormatter = DateFormatter()
+        sameYearDateFormatter.setLocalizedDateFormatFromTemplate("d MMM")
+
+        let fullDateFormatter = DateFormatter()
+        fullDateFormatter.dateStyle = .short
+        fullDateFormatter.timeStyle = .none
+
+        var out: [MessageListRow] = []
+        out.reserveCapacity(rows.count)
+
+        for row in rows {
+            let receivedAt: Date = row["receivedAt"]
+            let formattedTimestamp: String
+            if cal.isDateInToday(receivedAt) {
+                formattedTimestamp = timeFormatter.string(from: receivedAt)
+            } else if cal.isDate(receivedAt, equalTo: now, toGranularity: .year) {
+                formattedTimestamp = sameYearDateFormatter.string(from: receivedAt)
+            } else {
+                formattedTimestamp = fullDateFormatter.string(from: receivedAt)
+            }
+
+            out.append(
+                MessageListRow(
+                    id: row["id"],
+                    accountId: row["accountId"],
+                    cleanSubject: row["cleanSubject"],
+                    fromName: row["fromName"],
+                    fromAddress: row["fromAddress"],
+                    fromDomain: row["fromDomain"],
+                    cleanPreview: row["cleanPreview"],
+                    isUnread: row["isUnreadFlag"],
+                    isFlagged: row["isFlaggedFlag"],
+                    priority: row["priority"],
+                    hasAttachments: row["hasAttachments"],
+                    trustLevel: row["trustLevelString"],
+                    categorySlug: row["categorySlug"],
+                    receivedAt: receivedAt,
+                    formattedTimestamp: formattedTimestamp
+                )
+            )
+        }
+        return out
+    }
 
     private static func reindexFTS(db: Database, message: StoredMessage) throws {
         try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [message.id])

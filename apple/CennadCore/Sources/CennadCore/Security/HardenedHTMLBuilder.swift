@@ -224,12 +224,78 @@ public enum HardenedHTMLBuilder {
     }
 
     /// Cleans a single-line header or snippet (stripping any stray HTML tags/entities and collapsing whitespace).
+    /// Fast-paths plain strings with zero regex allocations when no `<` or `&` characters are present.
     public static func cleanInlineText(_ raw: String) -> String {
         guard !raw.isEmpty else { return "" }
+        if !raw.contains("<") && !raw.contains("&") {
+            return collapseWhitespace(raw)
+        }
         let plain = extractPlainText(fromHTML: raw)
-        return plain
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return collapseWhitespace(plain)
+    }
+
+    /// Computes a compact list preview snippet (at most `maxChars` characters) at ingest/hydration time,
+    /// avoiding full-document regex passes over huge HTML bodies when a substantive `text/plain` body exists.
+    public static func computeListPreview(
+        textPlain: String?,
+        htmlSanitized: String?,
+        fallbackPreview: String,
+        isHydrated: Bool,
+        maxChars: Int = 240
+    ) -> String {
+        if !isHydrated {
+            return String(cleanInlineText(fallbackPreview).prefix(maxChars))
+        }
+
+        let rawPlain = (textPlain ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let plainLooksLikeHTML = rawPlain.contains("<") &&
+            rawPlain.range(of: #"<\s*(?i:!doctype|html|head|body|style|table|div|p|br|span)\b"#, options: .regularExpression) != nil
+
+        if !rawPlain.isEmpty && !plainLooksLikeHTML && rawPlain.count >= 120 {
+            let prefixSlice = String(rawPlain.prefix(maxChars * 4))
+            return String(collapseWhitespace(prefixSlice).prefix(maxChars))
+        }
+
+        if let html = htmlSanitized, !html.isEmpty {
+            let cappedHTML = html.count > 32_000 ? String(html.prefix(32_000)) : html
+            let extracted = collapseWhitespace(extractPlainText(fromHTML: cappedHTML))
+            if !extracted.isEmpty {
+                if !rawPlain.isEmpty && !plainLooksLikeHTML {
+                    let cleanShortPlain = collapseWhitespace(rawPlain)
+                    if extracted.count <= cleanShortPlain.count * 3 {
+                        return String(cleanShortPlain.prefix(maxChars))
+                    }
+                }
+                return String(extracted.prefix(maxChars))
+            }
+        }
+
+        if !rawPlain.isEmpty {
+            let cleaned = plainLooksLikeHTML ? extractPlainText(fromHTML: rawPlain) : rawPlain
+            return String(collapseWhitespace(cleaned).prefix(maxChars))
+        }
+
+        return String(cleanInlineText(fallbackPreview).prefix(maxChars))
+    }
+
+    public static func collapseWhitespace(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(min(text.count, 512))
+        var pendingSpace = false
+        for scalar in text.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                if !result.isEmpty {
+                    pendingSpace = true
+                }
+            } else {
+                if pendingSpace {
+                    result.append(" ")
+                    pendingSpace = false
+                }
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
     }
 
     private static func decodeHTMLEntities(_ text: String) -> String {

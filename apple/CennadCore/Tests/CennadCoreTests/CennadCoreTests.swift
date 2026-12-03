@@ -165,6 +165,14 @@ struct CennadCoreTests {
             )
         ])
 
+        let unreadBeforeSeen = try store.unreadSidebarCounts()
+        #expect(unreadBeforeSeen.nonJunk == 1)
+        #expect(unreadBeforeSeen.byCategory["transactional"] == 1)
+        let projectedRows = try store.listMessageRows()
+        #expect(projectedRows.count == 1)
+        #expect(projectedRows[0].cleanSubject == "Café Receipt")
+        #expect(projectedRows[0].isUnread == true)
+
         // Metadata flag update arrives later with higher sync_seq — hydrated body MUST be preserved!
         let updatedInbox = sampleWireMessage(
             id: "m-inbox",
@@ -175,6 +183,12 @@ struct CennadCoreTests {
             syncSeq: 3
         )
         try store.upsertMessagesFromWire([updatedInbox], newSyncSeq: 3)
+
+        let unreadAfterSeen = try store.unreadSidebarCounts()
+        #expect(unreadAfterSeen.nonJunk == 0)
+        let projectedAfterSeen = try store.listMessageRows()
+        #expect(projectedAfterSeen[0].isUnread == false)
+        #expect(projectedAfterSeen[0].isFlagged == true)
 
         let reloaded = try #require(try store.getMessage(id: "m-inbox"))
         #expect(reloaded.isHydrated == true)
@@ -716,12 +730,15 @@ struct CennadCoreTests {
         #expect(htmlDoc.contains("font-size: 20px;"))
 
         // Appearance & Composing settings
+        #expect(engine.showUnreadCounts == true)
+        engine.showUnreadCounts = false
         engine.listPreviewLines = 0
         engine.showSenderDomainHint = false
         engine.defaultReplyMode = "all"
         engine.quoteOriginalOnReply = false
         engine.defaultSignature = "Cofion cynnes,\nRob"
 
+        #expect(engine.showUnreadCounts == false)
         #expect(engine.listPreviewLines == 0)
         #expect(engine.showSenderDomainHint == false)
         #expect(engine.defaultReplyMode == "all")

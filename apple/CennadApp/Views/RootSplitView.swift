@@ -1,5 +1,9 @@
 import SwiftUI
+import UserNotifications
 import CennadCore
+#if os(macOS)
+import AppKit
+#endif
 
 public enum SidebarDestination: Hashable {
     case priority
@@ -165,7 +169,26 @@ public struct RootSplitView: View {
         }
         .task {
             await engine.restoreSessionIfAvailable()
+            syncAppIconBadge()
         }
+        .onChange(of: engine.unreadNonJunkCount) { _, _ in
+            syncAppIconBadge()
+        }
+        .onChange(of: engine.showUnreadCounts) { _, _ in
+            syncAppIconBadge()
+        }
+        .onChange(of: engine.isAuthenticated) { _, _ in
+            syncAppIconBadge()
+        }
+    }
+
+    private func syncAppIconBadge() {
+        let displayedCount = (engine.isAuthenticated && engine.showUnreadCounts) ? engine.unreadNonJunkCount : 0
+        #if os(macOS)
+        NSApplication.shared.dockTile.badgeLabel = displayedCount > 0 ? "\(displayedCount)" : nil
+        #elseif os(iOS)
+        UNUserNotificationCenter.current().setBadgeCount(displayedCount)
+        #endif
     }
 }
 

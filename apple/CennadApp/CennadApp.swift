@@ -1,8 +1,53 @@
 import SwiftUI
 import CennadCore
+#if os(macOS)
+import AppKit
+
+@MainActor
+final class CennadMacAppDelegate: NSObject, NSApplicationDelegate {
+    private var menuObserver: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        stripAppMenuIcons()
+        menuObserver = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stripAppMenuIcons()
+            }
+        }
+    }
+
+    func stripAppMenuIcons() {
+        guard let appSubmenu = NSApp?.mainMenu?.items.first?.submenu else { return }
+        for item in appSubmenu.items {
+            item.image = nil
+            if #available(macOS 27.0, *) {
+                item.preferredImageVisibility = .hidden
+            }
+        }
+    }
+}
+
+private struct SettingsMenuCommandButton: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Settings…") {
+            openWindow(id: "settings")
+        }
+        .keyboardShortcut(",", modifiers: [.command])
+    }
+}
+#endif
 
 @main
 struct CennadApp: App {
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor(CennadMacAppDelegate.self) private var appDelegate
+    #endif
     @State private var engine: SyncEngine
 
     init() {
@@ -19,7 +64,8 @@ struct CennadApp: App {
         #if os(macOS)
         .defaultSize(width: 1300, height: 820)
         .commands {
-            CommandGroup(after: .appSettings) {
+            CommandGroup(replacing: .appSettings) {
+                SettingsMenuCommandButton()
                 if engine.isAuthenticated {
                     Divider()
                     Button("Sign Out of Cennad") {
@@ -41,9 +87,10 @@ struct CennadApp: App {
         }
         .defaultSize(width: 680, height: 540)
 
-        Settings {
+        Window("Settings", id: "settings") {
             AppSettingsView(engine: engine)
         }
+        .windowResizability(.contentSize)
         #endif
     }
 
