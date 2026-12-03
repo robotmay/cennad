@@ -515,7 +515,7 @@ struct CennadCoreTests {
         )
 
         // Verify seeded categories arrived from real Elixir Postgres
-        #expect(aliceEngine.categories.map(\.slug) == ["personal", "transactional", "newsletters", "quarantine"])
+        #expect(aliceEngine.categories.map(\.slug) == ["personal", "security", "transactional", "newsletters", "quarantine"])
 
         // Flow 2: Custom category create + edit + delete + Playbook edits
         try await aliceEngine.createCustomCategory(

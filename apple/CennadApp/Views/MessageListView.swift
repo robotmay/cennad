@@ -801,18 +801,6 @@ private struct MessageRowView: View, Equatable {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
-                // Urgent / Priority Explanation Line (shown whenever message is marked Urgent)
-                if let urgentReason = row.priorityReason {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: badgeIconSize - 1, weight: .semibold))
-                        Text(urgentReason)
-                            .font(.system(size: domainFontSize, weight: .medium))
-                            .lineLimit(2)
-                    }
-                    .foregroundStyle(.orange)
-                }
-
                 // Line 3: Pre-cleaned Body Excerpt
                 if previewLines > 0 && !row.cleanPreview.isEmpty {
                     Text(row.cleanPreview)

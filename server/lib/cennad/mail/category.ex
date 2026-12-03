@@ -60,12 +60,24 @@ defmodule Cennad.Mail.Category do
         sort_order: 10
       },
       %{
+        slug: "security",
+        name: "Security",
+        icon: "lock.shield",
+        color: "indigo",
+        ai_description:
+          "One-time passcodes (OTP), two-factor authentication (2FA) codes, sign-in and new-device login notifications, magic sign-in links, password resets, and account security alerts.",
+        notify_policy: "push",
+        move_to_junk: false,
+        is_system: true,
+        sort_order: 15
+      },
+      %{
         slug: "transactional",
         name: "Transactional & Receipts",
         icon: "receipt",
         color: "amber",
         ai_description:
-          "Automated order confirmations, invoices, shipping updates, 2FA/security codes, account notifications, and service alerts.",
+          "Automated order confirmations, payment receipts, invoices, payouts, shipping updates, booking confirmations, and non-security service notifications.",
         notify_policy: "silent_badge",
         move_to_junk: false,
         is_system: true,

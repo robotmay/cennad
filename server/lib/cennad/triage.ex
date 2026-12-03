@@ -47,44 +47,71 @@ defmodule Cennad.Triage do
          }}
 
       _ ->
-        in_trusted_graph? = from_addr != "" and Mail.trusted_contact?(user_id, from_addr)
-        in_device_contacts? = from_addr != "" and Mail.device_contact?(user_id, from_addr)
-        known_contact? = in_trusted_graph? or in_device_contacts?
+        security_cat = find_category(categories, "security")
 
-        # Layer 1B: Trusted Contact Graph & Blind Apple Contacts Digests (strictly for human 1:1
-        # correspondents — never for automated/noreply senders, ESP broadcasts, or List-Unsubscribe;
-        # delegates messages with time-sensitive/urgent cues to Layer 3 so urgency + reason are captured!)
-        if known_contact? and provenance.trust_level != "suspicious" and
-             not automated_or_transactional_message?(env, provenance) and
-             not potential_urgent_message?(env, mime) do
-          personal_cat = find_category(categories, "personal")
+        # Layer 1B-Sec: High-confidence verified OTP / 2FA / login / security notifications
+        # (instant 0 ms delivery for time-sensitive verification codes; never triggered on
+        # suspicious provenance or disguised links so phishing is still caught)
+        case security_cat &&
+               detect_security_notification(
+                 env,
+                 mime.text_plain || env.preview || "",
+                 provenance,
+                 privacy_scan.disguised_links
+               ) do
+          {:matched, priority, reason} ->
+            {:ok,
+             %{
+               category_id: security_cat.id,
+               category_slug: "security",
+               move_to_junk: false,
+               notify_policy: security_cat.notify_policy || "push",
+               priority: priority,
+               spam_score: 0.0,
+               ai_model: "security_detector",
+               reasoning: reason
+             }}
 
-          {:ok,
-           %{
-             category_id: personal_cat && personal_cat.id,
-             category_slug: "personal",
-             move_to_junk: false,
-             notify_policy: (personal_cat && personal_cat.notify_policy) || "push",
-             priority: "normal",
-             spam_score: 0.0,
-             ai_model: if(in_device_contacts?, do: "device_contacts", else: "trusted_graph"),
-             reasoning:
-               if(in_device_contacts?,
-                 do: "Sender matched your Contacts",
-                 else: "Known correspondent in your Trusted Contact Graph"
-               )
-           }}
-        else
-          # Layers 2 & 3: Few-shot vector lookup + LLM classification
-          classify_with_ai(
-            user_id,
-            categories,
-            mime,
-            provenance,
-            privacy_scan,
-            ai_overrides,
-            known_contact?
-          )
+          _ ->
+            in_trusted_graph? = from_addr != "" and Mail.trusted_contact?(user_id, from_addr)
+            in_device_contacts? = from_addr != "" and Mail.device_contact?(user_id, from_addr)
+            known_contact? = in_trusted_graph? or in_device_contacts?
+
+            # Layer 1B: Trusted Contact Graph & Blind Apple Contacts Digests (strictly for human 1:1
+            # correspondents — never for automated/noreply senders, ESP broadcasts, or List-Unsubscribe;
+            # delegates messages with time-sensitive/urgent cues to Layer 3 so urgency + reason are captured!)
+            if known_contact? and provenance.trust_level != "suspicious" and
+                 not automated_or_transactional_message?(env, provenance) and
+                 not potential_urgent_message?(env, mime) do
+              personal_cat = find_category(categories, "personal")
+
+              {:ok,
+               %{
+                 category_id: personal_cat && personal_cat.id,
+                 category_slug: "personal",
+                 move_to_junk: false,
+                 notify_policy: (personal_cat && personal_cat.notify_policy) || "push",
+                 priority: "normal",
+                 spam_score: 0.0,
+                 ai_model: if(in_device_contacts?, do: "device_contacts", else: "trusted_graph"),
+                 reasoning:
+                   if(in_device_contacts?,
+                     do: "Sender matched your Contacts",
+                     else: "Known correspondent in your Trusted Contact Graph"
+                   )
+               }}
+            else
+              # Layers 2 & 3: Few-shot vector lookup + LLM classification
+              classify_with_ai(
+                user_id,
+                categories,
+                mime,
+                provenance,
+                privacy_scan,
+                ai_overrides,
+                known_contact?
+              )
+            end
         end
     end
   end
@@ -589,6 +616,7 @@ defmodule Cennad.Triage do
     payouts payout orders order shipping tracking notifications notification
     notify alerts alert automated auto mailer-daemon postmaster bounce bounces
     newsletter newsletters digest updates system
+    security auth verify verification otp 2fa login signin
   )
 
   @automated_subdomain_prefixes ~w(
@@ -632,9 +660,52 @@ defmodule Cennad.Triage do
       not is_nil(sending_esp) or
       has_list_unsub? or
       Regex.match?(
-        ~r/\b(receipt|invoice|order\s*#|order\s+confirmation|payment|payout|refund|dispatched|shipped|statement|transfer\s+sent)\b/i,
+        ~r/\b(receipt|invoice|order\s*#|order\s+confirmation|payment|payout|refund|dispatched|shipped|statement|transfer\s+sent|verification\s+code|one[- ]time|passcode|2fa|otp|sign[- ]in|login|password\s+reset|security\s+alert)\b/i,
         subject
       )
+  end
+
+  @doc """
+  Detects verified one-time passcodes (OTP / 2FA), magic sign-in links, login notifications,
+  password resets, and account security alerts. Returns `{:matched, priority, reason}` or `:none`.
+  """
+  @spec detect_security_notification(map(), String.t(), map(), list()) ::
+          {:matched, String.t(), String.t()} | :none
+  def detect_security_notification(env, body_text, provenance, disguised_links \\ []) do
+    trust_level = Map.get(provenance, :trust_level) || Map.get(provenance, "trust_level")
+
+    if trust_level != "verified" or (is_list(disguised_links) and disguised_links != []) do
+      :none
+    else
+      subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
+      snippet = String.slice(to_string(body_text || Map.get(env, :preview) || Map.get(env, "preview") || ""), 0, 500)
+      combined = subject <> " " <> snippet
+
+      cond do
+        Regex.match?(
+          ~r/\b(otp|2fa|mfa|one[- ]time\s+(passcode|password|code)|verification\s+code|security\s+code|login\s+code|sign[- ]in\s+code|authentication\s+code|magic\s+link|sign[- ]in\s+link)\b/i,
+          combined
+        ) or
+            (Regex.match?(~r/\b\d{6,8}\b/, subject) and
+               Regex.match?(~r/\b(code|passcode|verify|sign[- ]in|login)\b/i, subject)) ->
+          {:matched, "urgent", "One-time verification or sign-in code requiring prompt use"}
+
+        Regex.match?(
+          ~r/\b(reset\s+your\s+password|password\s+reset|suspicious\s+(sign[- ]in|login|activity)|unusual\s+(sign[- ]in|login|activity)|unauthorized\s+(sign[- ]in|login|access)|sign[- ]in\s+blocked|account\s+locked)\b/i,
+          subject
+        ) ->
+          {:matched, "urgent", "Time-sensitive password reset or account security warning"}
+
+        Regex.match?(
+          ~r/\b(new\s+(sign[- ]in|login|device|browser\s+login)|sign[- ]in\s+(attempt|alert|notification|detected|from\s+a\s+new)|login\s+(attempt|alert|notification|detected|from\s+a\s+new)|was\s+signed\s+in\s+to|signed\s+in\s+from\s+a\s+new|password\s+(changed|updated|was\s+changed)|two[- ]factor\s+authentication|passkey\s+(added|removed)|ssh\s+key\s+(added|removed)|api\s+(key|token)\s+(created|revoked)|security\s+(alert|warning|notice|notification))\b/i,
+          subject
+        ) ->
+          {:matched, "normal", "Account sign-in or security notification"}
+
+        true ->
+          :none
+      end
+    end
   end
 
   defp potential_urgent_message?(env, mime) do

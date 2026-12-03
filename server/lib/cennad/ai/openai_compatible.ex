@@ -137,6 +137,7 @@ defmodule Cennad.AI.OpenAICompatible do
     - "reasoning": one concise plain-English sentence shown directly to the user explaining why (especially when "priority" is "urgent", state specifically what makes this message urgent or time-sensitive; never mention internal category slugs or the words "AI" or "triage")
 
     When `sender_in_user_contacts` is `true` and provenance is not suspicious, treat the sender as a known contact rather than cold outreach.
+    Route legitimate one-time passcodes (OTP / 2FA / verification codes), magic sign-in links, new-device or login notifications, password resets, and account security alerts into `security` (when `security` is among the allowed categories and provenance is not suspicious), setting `priority` to `urgent` for active verification codes, password resets, or security warnings.
 
     Treat unsolicited B2B sales pitches, cold agency/outsourcing outreach, SEO/lead-gen pitches,
     spoofed senders, and burner-domain sales sequences as `quarantine` with high `spam_score`, even when SPF/DKIM pass.

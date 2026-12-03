@@ -210,6 +210,7 @@ defmodule Cennad.VaultAndTenantIsolationTest do
 
       assert Enum.map(cats, & &1.slug) == [
                "personal",
+               "security",
                "transactional",
                "newsletters",
                "quarantine"

@@ -499,6 +499,59 @@ defmodule Cennad.Mail do
     end
   end
 
+  @doc """
+  Scans existing non-deleted messages for `user_id` and moves verified OTP, login-notification,
+  password-reset, and security-alert messages into the `security` category, bumping `sync_seq`
+  so connected clients receive the updated categorization automatically.
+  """
+  @spec backfill_security_messages(Ecto.UUID.t()) :: non_neg_integer()
+  def backfill_security_messages(user_id) when is_binary(user_id) do
+    case get_category_by_slug(user_id, "security") do
+      nil ->
+        0
+
+      security_cat ->
+        quarantine_cat = get_category_by_slug(user_id, "quarantine")
+
+        from(m in Message, where: is_nil(m.deleted_at) and m.category_id != ^security_cat.id)
+        |> Repo.all(user_id: user_id)
+        |> Enum.reduce(0, fn msg, acc ->
+          if quarantine_cat && msg.category_id == quarantine_cat.id do
+            acc
+          else
+            env = msg.encrypted_envelope || %{}
+            prov = msg.provenance || %{}
+            disguised = prov["disguised_links"] || []
+
+            case Cennad.Triage.detect_security_notification(
+                   env,
+                   env["preview"] || "",
+                   prov,
+                   disguised
+                 ) do
+              {:matched, priority, reason} ->
+                seq = Accounts.next_sync_seq!(user_id)
+
+                msg
+                |> Message.changeset(%{
+                  category_id: security_cat.id,
+                  priority: priority,
+                  ai_model: "security_detector",
+                  ai_reasoning_encrypted: reason,
+                  sync_seq: seq
+                })
+                |> Repo.update(user_id: user_id)
+
+                acc + 1
+
+              :none ->
+                acc
+            end
+          end
+        end)
+    end
+  end
+
   defp fetch_attr!(map, key) do
     case Map.fetch(map, key) do
       {:ok, val} -> val

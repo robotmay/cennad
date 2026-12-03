@@ -222,5 +222,45 @@ defmodule Cennad.AiTriageAndLearningTest do
 
     assert {:ok, %{category_slug: "transactional", ai_model: "glm-5.3-flash"}} =
              Triage.evaluate_message(user.id, mime_sq, prov_sq, priv_sq, test_ai_config())
+
+    # 7. Security default category catches verified OTPs & login notifications immediately,
+    # while spoofed login alerts are never fast-pathed into Security
+    otp_raw =
+      "Authentication-Results: mx; spf=pass; dkim=pass header.d=cennad.wales; dmarc=pass\r\n" <>
+        "From: Cennad Auth <security@cennad.wales>\r\nSubject: Your verification code is 482910\r\n\r\nEnter 482910 within 10 minutes."
+
+    mime_otp = MIME.parse(otp_raw)
+    prov_otp = Provenance.analyze(mime_otp)
+    priv_otp = TrackerInspector.inspect_and_sanitize(mime_otp.html_raw, user_id: user.id)
+
+    assert {:ok, %{category_slug: "security", priority: "urgent", ai_model: "security_detector"}} =
+             Triage.evaluate_message(user.id, mime_otp, prov_otp, priv_otp, %{})
+
+    login_raw =
+      "Authentication-Results: mx; spf=pass; dkim=pass header.d=cennad.wales; dmarc=pass\r\n" <>
+        "From: Cennad Auth <security@cennad.wales>\r\nSubject: New sign-in to your account on Mac\r\n\r\nWe noticed a new login."
+
+    mime_login = MIME.parse(login_raw)
+    prov_login = Provenance.analyze(mime_login)
+    priv_login = TrackerInspector.inspect_and_sanitize(mime_login.html_raw, user_id: user.id)
+
+    assert {:ok, %{category_slug: "security", priority: "normal", ai_model: "security_detector"}} =
+             Triage.evaluate_message(user.id, mime_login, prov_login, priv_login, %{})
+
+    spoofed_login_raw =
+      "Authentication-Results: mx; spf=fail; dkim=fail; dmarc=fail\r\n" <>
+        "From: Bank Security <security@cennad.wales>\r\nReply-To: phish@evil- steal.ru\r\nSubject: New sign-in to your account\r\n\r\nClick here."
+
+    mime_spoof = MIME.parse(spoofed_login_raw)
+    prov_spoof = Provenance.analyze(mime_spoof)
+    priv_spoof = TrackerInspector.inspect_and_sanitize(mime_spoof.html_raw, user_id: user.id)
+
+    assert :none ==
+             Triage.detect_security_notification(
+               mime_spoof.envelope,
+               mime_spoof.text_plain,
+               prov_spoof,
+               priv_spoof.disguised_links
+             )
   end
 end
