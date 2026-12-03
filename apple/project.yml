@@ -31,6 +31,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: co.uk.afternoonrobot.Cennad
         PRODUCT_NAME: Cennad
         INFOPLIST_FILE: CennadApp/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_USER_SCRIPT_SANDBOXING: true
     dependencies:
       - package: CennadCore

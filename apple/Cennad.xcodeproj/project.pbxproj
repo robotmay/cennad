@@ -25,11 +25,13 @@
 		7BA4800BDF826381276E5392 /* CennadNotificationExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 741F195F44F3EE05DE4CD7AE /* CennadNotificationExtension.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		7FFCB7E7C194C4F41BFA7DF9 /* CennadCore in Frameworks */ = {isa = PBXBuildFile; productRef = C8D7D9710D9B4A91E6FAB135 /* CennadCore */; };
 		8E31ED1DEDB2441D87538764 /* AccountSetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EB010EC4E5D2BFB70677DE0 /* AccountSetupView.swift */; };
+		8EF5F19C3B7452E6C7D8DCE5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9C8750E610DA23770936961B /* Assets.xcassets */; };
 		915D9214FA3345697E033174 /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A792A5A7FBDA9B25351153BD /* SidebarView.swift */; };
 		99D8CE53F7F2E25EF568E291 /* MessageReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39BD319B9FE061628BF61893 /* MessageReaderView.swift */; };
 		A425EAC3F0DA0E851B0C5345 /* RootSplitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5D4DD6943E7B608CE07A865 /* RootSplitView.swift */; };
 		A8F55A387C5E0A4665163C01 /* CennadApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFEF23DCDBD4029A2C8C6F83 /* CennadApp.swift */; };
 		B25B6B06C86116C472CE9062 /* CennadApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFEF23DCDBD4029A2C8C6F83 /* CennadApp.swift */; };
+		BCEB350DEAFC11D27CB77F51 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9C8750E610DA23770936961B /* Assets.xcassets */; };
 		C5EC737225C07672D224496E /* ComposeSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A96276EDDAB7F93A457D620D /* ComposeSheetView.swift */; };
 		CBA21E007C8266C9ABC561E2 /* CennadNotificationExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 741F195F44F3EE05DE4CD7AE /* CennadNotificationExtension.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		CDE364C51D12F732898679FE /* PrivacyDashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74536814BF93221252040CAD /* PrivacyDashboardView.swift */; };
@@ -88,6 +90,7 @@
 		741F195F44F3EE05DE4CD7AE /* CennadNotificationExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = CennadNotificationExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		74536814BF93221252040CAD /* PrivacyDashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivacyDashboardView.swift; sourceTree = "<group>"; };
 		9334E0E6DF3436FD048F5C8C /* MessageListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageListView.swift; sourceTree = "<group>"; };
+		9C8750E610DA23770936961B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A20F5245FEB37E7D6BEE8134 /* HardenedWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardenedWebView.swift; sourceTree = "<group>"; };
 		A792A5A7FBDA9B25351153BD /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
 		A96276EDDAB7F93A457D620D /* ComposeSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposeSheetView.swift; sourceTree = "<group>"; };
@@ -146,6 +149,7 @@
 		124E6DB554D0456040847435 /* CennadApp */ = {
 			isa = PBXGroup;
 			children = (
+				9C8750E610DA23770936961B /* Assets.xcassets */,
 				FFEF23DCDBD4029A2C8C6F83 /* CennadApp.swift */,
 				0CE3934D7744AB24017AB291 /* Views */,
 			);
@@ -196,6 +200,7 @@
 			buildConfigurationList = 07A071CFB49A2BD93A97A3C7 /* Build configuration list for PBXNativeTarget "Cennad_iOS" */;
 			buildPhases = (
 				78E0FFF7AD4699F81D02E6C3 /* Sources */,
+				808B03DFA696F7886C3EF0DA /* Resources */,
 				87010404998B7509D4705D49 /* Frameworks */,
 				E00B07CC24CEDE0EF251A55B /* Embed Foundation Extensions */,
 			);
@@ -236,6 +241,7 @@
 			buildConfigurationList = 56AA36FBCD2989196A14B75F /* Build configuration list for PBXNativeTarget "Cennad_macOS" */;
 			buildPhases = (
 				1F156C833F71E5F458E464BC /* Sources */,
+				B5B53EF2355D4D7A82EAACB0 /* Resources */,
 				0FDBEAB8355E139AF84A4AA6 /* Frameworks */,
 				0F0EEA2A7D63203F22996CDF /* Embed Foundation Extensions */,
 			);
@@ -298,6 +304,25 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		808B03DFA696F7886C3EF0DA /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8EF5F19C3B7452E6C7D8DCE5 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B5B53EF2355D4D7A82EAACB0 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BCEB350DEAFC11D27CB77F51 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		1F156C833F71E5F458E464BC /* Sources */ = {

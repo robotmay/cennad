@@ -140,6 +140,7 @@ public final class SyncEngine {
 
         try store.saveCurrentUser(auth.user)
         try credentials.saveToken(auth.token, forServer: serverURLString)
+        UserDefaults.standard.set(serverURLString, forKey: "cennad_last_server_url")
         self.authToken = auth.token
         self.currentUser = auth.user
         self.lastErrorMessage = nil

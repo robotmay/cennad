@@ -53,7 +53,14 @@ struct CennadApp: App {
     init() {
         let storeURL = Self.sharedDatabaseURL()
         let mailStore = (try? MailStore(path: storeURL.path)) ?? (try! MailStore())
-        let serverURL = ProcessInfo.processInfo.environment["CENNAD_SERVER_URL"] ?? "http://localhost:4050"
+        #if os(iOS) && !targetEnvironment(simulator)
+        let fallbackServerURL = "http://192.168.1.87:4050"
+        #else
+        let fallbackServerURL = "http://localhost:4050"
+        #endif
+        let serverURL = ProcessInfo.processInfo.environment["CENNAD_SERVER_URL"]
+            ?? UserDefaults.standard.string(forKey: "cennad_last_server_url")
+            ?? fallbackServerURL
         _engine = State(initialValue: SyncEngine(store: mailStore, serverURLString: serverURL))
     }
 

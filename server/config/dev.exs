@@ -20,9 +20,8 @@ config :cennad, Cennad.Repo,
 port = String.to_integer(System.get_env("PORT") || "4050")
 
 config :cennad, CennadWeb.Endpoint,
-  # Binding to loopback ipv4 address prevents access from other machines.
-  # Change to `ip: {0, 0, 0, 0}` to allow access from other machines.
-  http: [ip: {127, 0, 0, 1}, port: port],
+  # Bind on LAN in dev so paired iOS devices (e.g. iPhone on Wi-Fi) can sync against :4050.
+  http: [ip: {0, 0, 0, 0}, port: port],
   url: [host: "localhost", port: port],
   check_origin: false,
   code_reloader: true,
