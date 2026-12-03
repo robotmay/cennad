@@ -744,7 +744,7 @@ defmodule CennadWeb.ApiController do
   # --- Archive, Trash, Restore, Bulk Flags, Folder Sync, Drafts & Contacts ---
 
   def move_messages(conn, %{"message_ids" => ids, "destination" => dest})
-      when is_list(ids) and dest in ["archive", "trash", "inbox", "delete_permanent"] do
+      when is_list(ids) and dest in ["archive", "trash", "inbox", "restore", "delete_permanent"] do
     user_id = conn.assigns.user_id
 
     valid_ids =
@@ -909,19 +909,35 @@ defmodule CennadWeb.ApiController do
     end
   end
 
-  defp apply_single_move(user_id, msg, acct, dest) when dest in ["archive", "trash", "inbox"] do
+  defp apply_single_move(user_id, msg, acct, dest)
+       when dest in ["archive", "trash", "inbox", "restore"] do
+    trash_name = acct.trash_mailbox || "Trash"
+
     target_mailbox =
       case dest do
-        "archive" -> acct.archive_mailbox || "Archive"
-        "trash" -> acct.trash_mailbox || "Trash"
-        "inbox" -> "INBOX"
+        "archive" ->
+          acct.archive_mailbox || "Archive"
+
+        "trash" ->
+          trash_name
+
+        "inbox" ->
+          "INBOX"
+
+        "restore" ->
+          case msg.previous_mailbox do
+            prev when is_binary(prev) and prev != "" and prev != trash_name -> prev
+            _ -> "INBOX"
+          end
       end
 
     if msg.mailbox != target_mailbox and msg.uid > 0 do
       _ = Runtime.move_messages(user_id, acct.id, msg.mailbox, [msg.uid], target_mailbox)
     end
 
-    case Mail.move_message_mailbox(user_id, msg, target_mailbox) do
+    case Mail.move_message_mailbox(user_id, msg, target_mailbox,
+           record_previous_mailbox: dest == "trash"
+         ) do
       {:ok, moved_msg} -> [moved_msg]
       _ -> []
     end

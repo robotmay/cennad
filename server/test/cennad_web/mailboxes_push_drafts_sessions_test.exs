@@ -88,6 +88,27 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
 
     assert [%{"mailbox" => "Archive"}] = resp_arch["messages"]
 
+    # Trashing an archived message remembers previous_mailbox = "Archive" and restores right back to Archive!
+    resp_trash_arch =
+      mac_conn
+      |> post("/api/v1/messages/move", %{
+        "message_ids" => [m1.id],
+        "destination" => "trash"
+      })
+      |> json_response(200)
+
+    assert [%{"mailbox" => "Trash", "previous_mailbox" => "Archive"}] = resp_trash_arch["messages"]
+
+    resp_restore_arch =
+      mac_conn
+      |> post("/api/v1/messages/move", %{
+        "message_ids" => [m1.id],
+        "destination" => "restore"
+      })
+      |> json_response(200)
+
+    assert [%{"mailbox" => "Archive", "previous_mailbox" => nil}] = resp_restore_arch["messages"]
+
     resp_trash =
       mac_conn
       |> post("/api/v1/messages/move", %{
@@ -96,7 +117,7 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
       })
       |> json_response(200)
 
-    assert [%{"mailbox" => "Trash"}] = resp_trash["messages"]
+    assert [%{"mailbox" => "Trash", "previous_mailbox" => "INBOX"}] = resp_trash["messages"]
 
     resp_restore =
       mac_conn

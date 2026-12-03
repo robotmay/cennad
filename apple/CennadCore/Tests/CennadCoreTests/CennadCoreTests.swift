@@ -946,5 +946,51 @@ struct CennadCoreTests {
         #expect(engine.backfillClassifyDays == 180)
         engine.backfillClassifyDays = 0
         #expect(engine.backfillClassifyDays == 0)
+
+        // 7. Inline unread Priority section, "Since you were last here" cross-category counts,
+        // and Trash restore to original mailbox (e.g. Archive -> Trash -> Restore -> Archive)
+        try store.saveCategories([
+            CategoryRecord(id: "cat-personal", slug: "personal", name: "Personal", icon: "person.2", color: "blue", aiDescription: "Humans", notifyPolicy: "push", moveToJunk: false, isSystem: true, sortOrder: 10),
+            CategoryRecord(id: "cat-sec", slug: "security", name: "Security", icon: "lock.shield", color: "indigo", aiDescription: "OTPs", notifyPolicy: "push", moveToJunk: false, isSystem: true, sortOrder: 15)
+        ])
+
+        var otpWire2 = sampleWireMessage(
+            id: "otp-new-2",
+            uid: 1000,
+            subject: "New sign-in code 112233",
+            fromName: "Security",
+            fromAddress: "security@cennad.wales",
+            categorySlug: "security",
+            priority: "urgent",
+            syncSeq: 51
+        )
+        otpWire2.internalDate = ISO8601DateFormatter().string(from: Date().addingTimeInterval(7200))
+        try store.upsertMessagesFromWire([otpWire2], newSyncSeq: 51)
+        try store.saveHydratedBodies([HydratedBodyDTO(messageId: "otp-new-2", textPlain: "Code 112233")])
+        engine.reloadFromLocalStore()
+
+        // All Non-Junk surfaces both unread urgent messages in unreadPriorityRows
+        engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+        #expect(engine.unreadPriorityRows.map(\.id) == ["otp-new-2", "otp-new-1"])
+
+        // Sitting in Personal surfaces "Since you were last here" count for Security (1 new since last security view!)
+        engine.selectMailboxFilter(categorySlug: "personal", priorityOnly: false)
+        #expect(engine.unreadPriorityRows.isEmpty)
+        #expect(engine.otherCategoriesNewSummaries.count == 1)
+        #expect(engine.otherCategoriesNewSummaries.first?.category.slug == "security")
+        #expect(engine.otherCategoriesNewSummaries.first?.newCount == 1)
+
+        engine.dismissOtherCategoriesNewSummaries()
+        #expect(engine.otherCategoriesNewSummaries.isEmpty)
+
+        // Trashing an Archived message restores back to Archive (not forced into INBOX!)
+        try store.applyLocalMailboxMove(messageIds: ["th-1"], destination: "archive", queueOffline: false)
+        try store.applyLocalMailboxMove(messageIds: ["th-1"], destination: "trash", queueOffline: false)
+        engine.selectSpecialMailbox(.trash)
+        #expect(engine.messageRows.first(where: { $0.id == "th-1" })?.previousMailbox == "Archive")
+
+        try store.applyLocalMailboxMove(messageIds: ["th-1"], destination: "restore", queueOffline: false)
+        engine.selectSpecialMailbox(.archive)
+        #expect(engine.messageRows.contains(where: { $0.id == "th-1" }))
     }
 }

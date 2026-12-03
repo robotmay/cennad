@@ -389,6 +389,7 @@ public struct MessageWireDTO: Codable, Sendable, Equatable {
     public let id: String
     public let accountId: String
     public var mailbox: String
+    public var previousMailbox: String?
     public var uid: Int64
     public var uidValidity: Int64
     public var messageIdHeader: String?
@@ -415,6 +416,7 @@ public struct MessageWireDTO: Codable, Sendable, Equatable {
         case id
         case accountId = "account_id"
         case mailbox
+        case previousMailbox = "previous_mailbox"
         case uid
         case uidValidity = "uid_validity"
         case messageIdHeader = "message_id_header"
@@ -675,10 +677,22 @@ public enum MailboxScope: String, Codable, Hashable, Sendable {
     case trash
 }
 
+public struct OtherCategoryNewSummary: Equatable, Identifiable, Sendable {
+    public var id: String { category.slug }
+    public let category: CategoryRecord
+    public let newCount: Int
+
+    public init(category: CategoryRecord, newCount: Int) {
+        self.category = category
+        self.newCount = newCount
+    }
+}
+
 public struct MessageListRow: Equatable, Identifiable, Sendable {
     public let id: String
     public let accountId: String
     public let mailbox: String
+    public let previousMailbox: String?
     public let threadKey: String?
     public var threadCount: Int
     public let cleanSubject: String
@@ -701,6 +715,7 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
         id: String,
         accountId: String,
         mailbox: String = "INBOX",
+        previousMailbox: String? = nil,
         threadKey: String? = nil,
         threadCount: Int = 1,
         cleanSubject: String,
@@ -721,6 +736,7 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
         self.id = id
         self.accountId = accountId
         self.mailbox = mailbox
+        self.previousMailbox = previousMailbox
         self.threadKey = threadKey
         self.threadCount = threadCount
         self.cleanSubject = cleanSubject.isEmpty ? "(No Subject)" : cleanSubject

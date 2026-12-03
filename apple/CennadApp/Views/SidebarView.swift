@@ -22,14 +22,6 @@ struct SidebarView: View {
                     unreadCount: engine.showUnreadCounts ? engine.unreadNonJunkCount : 0
                 )
                 .tag(SidebarDestination.allInbox)
-
-                SidebarMailboxRow(
-                    title: "Urgent & Priority",
-                    systemImage: "bolt.fill",
-                    hasNewSinceLastViewed: engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.priorityBucketKey),
-                    unreadCount: engine.showUnreadCounts ? engine.unreadUrgentCount : 0
-                )
-                .tag(SidebarDestination.priority)
             }
 
             Section("Categories") {

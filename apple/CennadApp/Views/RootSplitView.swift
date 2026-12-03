@@ -119,7 +119,10 @@ public struct RootSplitView: View {
                             MessageListView(
                                 engine: engine,
                                 onCompose: { draft in triggerCompose(draft) },
-                                onReclassify: { msg in correctingMessage = msg }
+                                onReclassify: { msg in correctingMessage = msg },
+                                onSwitchCategory: { slug in
+                                    destinationBinding.wrappedValue = .category(slug)
+                                }
                             )
                         }
                     }
@@ -349,11 +352,18 @@ private struct BulkSelectionDetailView: View {
                     .buttonStyle(.bordered)
                 }
 
-                if engine.selectedMailboxScope == .archive || engine.selectedMailboxScope == .trash {
+                if engine.selectedMailboxScope == .archive {
                     Button {
                         Task { await engine.moveMessages(ids, to: "inbox") }
                     } label: {
                         Label("Move to Inbox", systemImage: "tray.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                } else if engine.selectedMailboxScope == .trash {
+                    Button {
+                        Task { await engine.moveMessages(ids, to: "restore") }
+                    } label: {
+                        Label("Restore", systemImage: "arrow.uturn.backward")
                     }
                     .buttonStyle(.bordered)
                 }

@@ -13,6 +13,8 @@ public final class SyncEngine {
     public var accounts: [MailAccountRecord] = []
     public var categories: [CategoryRecord] = []
     public var messageRows: [MessageListRow] = []
+    public var unreadPriorityRows: [MessageListRow] = []
+    public var otherCategoriesNewSummaries: [OtherCategoryNewSummary] = []
 
     /// Lazy compatibility accessor for full `StoredMessage` records (never evaluated by `MessageListView`,
     /// keeping category switching strictly to a single `< 0.3 ms` scalar SQLite query).
@@ -234,6 +236,8 @@ public final class SyncEngine {
         accounts = []
         categories = []
         messageRows = []
+        unreadPriorityRows = []
+        otherCategoriesNewSummaries = []
         currentListLimit = Self.pageSize
         hasMoreMessages = false
         categoryCounts = [:]
@@ -1204,6 +1208,28 @@ public final class SyncEngine {
         let latest = (try? store.bucketLatestTimestamps()) ?? [:]
         try? store.markBucketViewed(bucketKey, upTo: latest[bucketKey] ?? 0)
         bucketsWithNewMessages.remove(bucketKey)
+        refreshOtherCategoriesNewSummaries()
+    }
+
+    public func dismissOtherCategoriesNewSummaries() {
+        let latest = (try? store.bucketLatestTimestamps()) ?? [:]
+        for item in otherCategoriesNewSummaries {
+            let key = MailStore.categoryBucketKey(item.category.slug)
+            try? store.markBucketViewed(key, upTo: latest[key] ?? 0)
+            bucketsWithNewMessages.remove(key)
+        }
+        otherCategoriesNewSummaries = []
+    }
+
+    private func refreshOtherCategoriesNewSummaries() {
+        guard selectedMailboxScope == .inbox, selectedCategorySlug != nil else {
+            otherCategoriesNewSummaries = []
+            return
+        }
+        otherCategoriesNewSummaries = (try? store.otherCategoryNewCounts(
+            excluding: selectedCategorySlug,
+            categories: categories
+        )) ?? []
     }
 
     private func refreshNewMessageBuckets() {
@@ -1239,6 +1265,7 @@ public final class SyncEngine {
             }
         }
         bucketsWithNewMessages = updatedSet
+        refreshOtherCategoriesNewSummaries()
     }
 
     private func reloadMessageWindowOnly() {
@@ -1247,6 +1274,7 @@ public final class SyncEngine {
         let scope = selectedMailboxScope
         let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSearch.isEmpty {
+            unreadPriorityRows = []
             if let page = try? store.searchMessageRowsPage(
                 query: trimmedSearch,
                 mailboxScope: scope,
@@ -1261,6 +1289,15 @@ public final class SyncEngine {
                 hasMoreMessages = false
             }
         } else {
+            if scope == .inbox && !showPriorityOnly && selectedCategorySlug != "quarantine" {
+                unreadPriorityRows = (try? store.listUnreadPriorityRows(
+                    categorySlug: selectedCategorySlug,
+                    groupByThread: threaded
+                )) ?? []
+            } else {
+                unreadPriorityRows = []
+            }
+
             if let page = try? store.listMessageRowsPage(
                 mailboxScope: scope,
                 categorySlug: selectedCategorySlug,
@@ -1275,6 +1312,7 @@ public final class SyncEngine {
                 hasMoreMessages = false
             }
         }
+        refreshOtherCategoriesNewSummaries()
     }
 
     private func replayOfflineOutbox(client: CennadAPIClient, token: String) async {

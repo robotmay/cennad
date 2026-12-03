@@ -178,6 +178,12 @@ public final class MailStore: Sendable {
             )
         }
 
+        migrator.registerMigration("v6_previous_mailbox") { db in
+            try db.alter(table: "messages") { t in
+                t.add(column: "previousMailbox", .text)
+            }
+        }
+
         return migrator
     }
 
@@ -593,6 +599,12 @@ public final class MailStore: Sendable {
                 let merged = try StoredMessage.fromWire(dto, existingBody: existing)
                 try merged.save(db)
                 try Self.syncRowCacheColumns(db: db, message: merged)
+                if dto.previousMailbox != nil || dto.mailbox != "Trash" {
+                    try db.execute(
+                        sql: "UPDATE messages SET previousMailbox = ? WHERE id = ?",
+                        arguments: [dto.previousMailbox, dto.id]
+                    )
+                }
                 try Self.reindexFTS(db: db, message: merged)
                 try Self.upsertKnownContact(db: db, address: dto.envelope.fromAddress, name: dto.envelope.fromName)
             }
@@ -678,6 +690,12 @@ public final class MailStore: Sendable {
 
             try merged.save(db)
             try Self.syncRowCacheColumns(db: db, message: merged)
+            if dto.previousMailbox != nil || dto.mailbox != "Trash" {
+                try db.execute(
+                    sql: "UPDATE messages SET previousMailbox = ? WHERE id = ?",
+                    arguments: [dto.previousMailbox, dto.id]
+                )
+            }
             try Self.reindexFTS(db: db, message: merged)
             try Self.upsertKnownContact(db: db, address: dto.envelope.fromAddress, name: dto.envelope.fromName)
 
@@ -692,7 +710,7 @@ public final class MailStore: Sendable {
     }
 
     private static let rowProjectionColumns = """
-        id, accountId, mailbox, threadKey, cleanSubject, fromName, fromAddress, fromDomain,
+        id, accountId, mailbox, previousMailbox, threadKey, cleanSubject, fromName, fromAddress, fromDomain,
         cleanPreview, isUnreadFlag, isFlaggedFlag, priority, aiReasoning, hasAttachments,
         trustLevelString, categorySlug, receivedAt
         """
@@ -831,7 +849,7 @@ public final class MailStore: Sendable {
         let safeLimit = max(1, limit)
         let fetchLimit = safeLimit + 1
         let projectedCols = """
-            m.id, m.accountId, m.mailbox, m.threadKey, m.cleanSubject, m.fromName, m.fromAddress, m.fromDomain,
+            m.id, m.accountId, m.mailbox, m.previousMailbox, m.threadKey, m.cleanSubject, m.fromName, m.fromAddress, m.fromDomain,
             m.cleanPreview, m.isUnreadFlag, m.isFlaggedFlag, m.priority, m.aiReasoning, m.hasAttachments,
             m.trustLevelString, m.categorySlug, m.receivedAt
             """
@@ -1141,6 +1159,7 @@ public final class MailStore: Sendable {
                     id: row["id"],
                     accountId: row["accountId"],
                     mailbox: row["mailbox"],
+                    previousMailbox: row["previousMailbox"],
                     threadKey: row["threadKey"],
                     threadCount: 1,
                     cleanSubject: row["cleanSubject"],
@@ -1219,12 +1238,33 @@ public final class MailStore: Sendable {
                     _ = try StoredMessage.deleteOne(db, key: id)
                 } else if var msg = try StoredMessage.fetchOne(db, key: id) {
                     switch destination {
-                    case "archive": msg.mailbox = "Archive"
-                    case "trash": msg.mailbox = "Trash"
-                    case "inbox": msg.mailbox = "INBOX"
-                    default: break
+                    case "archive":
+                        msg.mailbox = "Archive"
+                        try msg.save(db)
+                        try db.execute(sql: "UPDATE messages SET previousMailbox = NULL WHERE id = ?", arguments: [id])
+                    case "trash":
+                        let priorMailbox = msg.mailbox
+                        msg.mailbox = "Trash"
+                        try msg.save(db)
+                        if priorMailbox != "Trash" {
+                            try db.execute(
+                                sql: "UPDATE messages SET previousMailbox = ? WHERE id = ?",
+                                arguments: [priorMailbox, id]
+                            )
+                        }
+                    case "inbox":
+                        msg.mailbox = "INBOX"
+                        try msg.save(db)
+                        try db.execute(sql: "UPDATE messages SET previousMailbox = NULL WHERE id = ?", arguments: [id])
+                    case "restore":
+                        let prev = try String.fetchOne(db, sql: "SELECT previousMailbox FROM messages WHERE id = ?", arguments: [id])
+                        let restored = (prev?.isEmpty == false && prev != "Trash") ? prev! : "INBOX"
+                        msg.mailbox = restored
+                        try msg.save(db)
+                        try db.execute(sql: "UPDATE messages SET previousMailbox = NULL WHERE id = ?", arguments: [id])
+                    default:
+                        break
                     }
-                    try msg.save(db)
                 }
             }
 
@@ -1546,6 +1586,77 @@ public final class MailStore: Sendable {
             try db.execute(
                 sql: "INSERT INTO kv_meta (key, value) VALUES ('seen_watermarks_seeded', '1') ON CONFLICT(key) DO UPDATE SET value = '1'"
             )
+        }
+    }
+
+    /// Fetches recent unread priority (`priority = 'urgent' AND isUnreadFlag = 1`) rows for the
+    /// highlighted top Priority section in `All Non-Junk` or a specific category.
+    public func listUnreadPriorityRows(
+        categorySlug: String? = nil,
+        groupByThread: Bool = false,
+        limit: Int = 25
+    ) throws -> [MessageListRow] {
+        if categorySlug == "quarantine" { return [] }
+        return try dbWriter.read { db in
+            let rawRows: [Row]
+            if let slug = categorySlug {
+                rawRows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT \(Self.rowProjectionColumns) FROM messages
+                        WHERE mailbox = 'INBOX' AND isHydrated = 1 AND isUnreadFlag = 1
+                          AND priority = 'urgent' AND categorySlug = ?
+                        ORDER BY receivedAt DESC, syncSeq DESC
+                        LIMIT ?
+                        """,
+                    arguments: [slug, limit]
+                )
+            } else {
+                rawRows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT \(Self.rowProjectionColumns) FROM messages
+                        WHERE mailbox = 'INBOX' AND isHydrated = 1 AND isUnreadFlag = 1
+                          AND priority = 'urgent' AND categorySlug != 'quarantine'
+                        ORDER BY receivedAt DESC, syncSeq DESC
+                        LIMIT ?
+                        """,
+                    arguments: [limit]
+                )
+            }
+            let mapped = Self.mapMessageListRows(rawRows)
+            return groupByThread ? Self.collapseIntoThreads(mapped) : mapped
+        }
+    }
+
+    /// Computes how many new messages have arrived in each *other* non-junk category since the user
+    /// last viewed that category (powering the mobile "Since you were last here" digest strip).
+    public func otherCategoryNewCounts(
+        excluding currentCategorySlug: String?,
+        categories: [CategoryRecord]
+    ) throws -> [OtherCategoryNewSummary] {
+        let (seeded, watermarks) = try bucketWatermarksState()
+        guard seeded else { return [] }
+
+        return try dbWriter.read { db in
+            var summaries: [OtherCategoryNewSummary] = []
+            for cat in categories where !cat.moveToJunk && cat.slug != "quarantine" && cat.slug != currentCategorySlug {
+                let seenTs = watermarks[Self.categoryBucketKey(cat.slug)] ?? 0
+                let cutoffDate = Date(timeIntervalSince1970: seenTs + 0.001)
+                let cnt = try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT COUNT(*) FROM messages
+                        WHERE mailbox = 'INBOX' AND isHydrated = 1
+                          AND categorySlug = ? AND receivedAt > ?
+                        """,
+                    arguments: [cat.slug, cutoffDate]
+                ) ?? 0
+                if cnt > 0 {
+                    summaries.append(OtherCategoryNewSummary(category: cat, newCount: cnt))
+                }
+            }
+            return summaries
         }
     }
 

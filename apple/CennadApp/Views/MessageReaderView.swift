@@ -217,7 +217,14 @@ struct MessageReaderView: View {
                 .help(engine.defaultReplyMode == "all" ? "Reply All (⌘R)" : "Reply to Sender (⌘R)")
                 .keyboardShortcut("r", modifiers: [.command])
 
-                if displayedMessage.mailbox != "Archive" {
+                if displayedMessage.mailbox == "Trash" {
+                    Button {
+                        Task { await engine.moveMessages([displayedMessage.id], to: "restore") }
+                    } label: {
+                        Label("Restore", systemImage: "arrow.uturn.backward")
+                    }
+                    .help("Restore Message to Original Mailbox")
+                } else if displayedMessage.mailbox != "Archive" {
                     Button {
                         Task { await engine.moveMessages([displayedMessage.id], to: "archive") }
                     } label: {

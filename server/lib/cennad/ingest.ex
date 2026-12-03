@@ -200,6 +200,7 @@ defmodule Cennad.Ingest do
       id: msg.id,
       account_id: msg.account_id,
       mailbox: msg.mailbox,
+      previous_mailbox: msg.previous_mailbox,
       uid: msg.uid,
       uid_validity: msg.uid_validity,
       message_id_header: msg.message_id_header,

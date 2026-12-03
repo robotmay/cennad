@@ -10,124 +10,160 @@ struct MessageListView: View {
     @Bindable var engine: SyncEngine
     let onCompose: (ComposeDraft) -> Void
     let onReclassify: (StoredMessage) -> Void
+    var onSwitchCategory: ((String) -> Void)? = nil
 
     @State private var markReadTask: Task<Void, Never>?
+    @State private var isPrioritySectionExpanded: Bool = false
 
     private var myAccountAddresses: Set<String> {
         Set(engine.accounts.map { $0.emailAddress.lowercased() })
     }
 
+    private var unreadPriorityIdSet: Set<String> {
+        Set(engine.unreadPriorityRows.map(\.id))
+    }
+
+    private var regularChronologicalRows: [MessageListRow] {
+        guard !engine.unreadPriorityRows.isEmpty else { return engine.messageRows }
+        return engine.messageRows.filter { !unreadPriorityIdSet.contains($0.id) }
+    }
+
+    private var visiblePriorityRows: [MessageListRow] {
+        if isPrioritySectionExpanded || engine.unreadPriorityRows.count <= 2 {
+            return engine.unreadPriorityRows
+        }
+        return Array(engine.unreadPriorityRows.prefix(2))
+    }
+
     var body: some View {
         List(selection: $engine.selectedMessageIds) {
-            ForEach(engine.messageRows) { row in
-                MessageRowView(
-                    row: row,
-                    matchedContact: engine.localContact(forEmail: row.fromAddress),
-                    previewLines: engine.listPreviewLines,
-                    showDomainHint: engine.showSenderDomainHint
-                )
-                .equatable()
-                .tag(row.id)
-                .onAppear {
-                    engine.loadMoreMessagesIfNearEnd(appearingRowId: row.id)
-                }
-                .contextMenu {
-                    messageContextMenu(for: row)
-                }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    if engine.selectedMailboxScope == .trash {
-                        Button(role: .destructive) {
-                            Task { await engine.moveMessages([row.id], to: "delete_permanent") }
-                        } label: {
-                            Label("Delete", systemImage: "trash.slash")
+            #if os(iOS)
+            if engine.selectedMailboxScope == .inbox,
+               engine.selectedCategorySlug != nil,
+               engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !engine.otherCategoriesNewSummaries.isEmpty {
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(engine.otherCategoriesNewSummaries) { item in
+                                Button {
+                                    onSwitchCategory?(item.category.slug)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: item.category.icon)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(CategoryPalette.swiftUIColor(for: item.category.color))
+                                        Text(item.category.name)
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                        Text("\(item.newCount)")
+                                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(.quaternary.opacity(0.6), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                    } else {
-                        Button(role: .destructive) {
-                            Task { await engine.moveMessages([row.id], to: "trash") }
-                        } label: {
-                            Label("Trash", systemImage: "trash")
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    HStack {
+                        Text("Since you were last here")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Dismiss") {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                engine.dismissOtherCategoriesNewSummaries()
+                            }
                         }
+                        .font(.footnote.weight(.medium))
+                    }
+                    .textCase(nil)
+                }
+            }
+            #endif
+
+            if !engine.unreadPriorityRows.isEmpty {
+                Section {
+                    ForEach(visiblePriorityRows) { row in
+                        configuredMessageRow(row, isHighlightedPriority: true)
                     }
 
-                    if engine.selectedMailboxScope != .archive {
+                    if engine.unreadPriorityRows.count > 2 {
+                        let extra = engine.unreadPriorityRows.count - 2
                         Button {
-                            Task { await engine.moveMessages([row.id], to: "archive") }
-                        } label: {
-                            Label("Archive", systemImage: "archivebox")
-                        }
-                        .tint(.indigo)
-                    } else {
-                        Button {
-                            Task { await engine.moveMessages([row.id], to: "inbox") }
-                        } label: {
-                            Label("Inbox", systemImage: "tray.and.arrow.down")
-                        }
-                        .tint(.teal)
-                    }
-
-                    if row.categorySlug != "quarantine" {
-                        Button {
-                            Task {
-                                await engine.markVerdict(
-                                    messageId: row.id,
-                                    verdict: "junk",
-                                    categorySlug: "quarantine"
-                                )
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                isPrioritySectionExpanded.toggle()
                             }
                         } label: {
-                            Label("Junk", systemImage: "shield.slash")
-                        }
-                        .tint(.orange)
-                    } else {
-                        Button {
-                            Task {
-                                await engine.markVerdict(
-                                    messageId: row.id,
-                                    verdict: "keep",
-                                    categorySlug: "personal"
-                                )
+                            HStack(spacing: 6) {
+                                Image(systemName: isPrioritySectionExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text(isPrioritySectionExpanded
+                                     ? "Show Fewer Priority Messages"
+                                     : "Show \(extra) More Priority \(extra == 1 ? "Message" : "Messages")")
+                                    .font(.system(size: 13, weight: .medium))
+                                Spacer()
                             }
-                        } label: {
-                            Label("Not Junk", systemImage: "checkmark.shield")
+                            .foregroundStyle(.orange)
+                            .padding(.vertical, 4)
                         }
-                        .tint(.green)
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.orange.opacity(0.05))
                     }
-                }
-                .swipeActions(edge: .leading) {
-                    Button {
-                        Task { await engine.setRead(row.id, read: row.isUnread) }
-                    } label: {
-                        Label(
-                            row.isUnread ? "Read" : "Unread",
-                            systemImage: row.isUnread ? "envelope.open" : "envelope.badge"
-                        )
+                } header: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "bolt.fill")
+                            .foregroundStyle(.orange)
+                        Text("Priority")
+                            .foregroundStyle(.orange)
+                        Text("· \(engine.unreadPriorityRows.count) unread")
+                            .foregroundStyle(.secondary)
                     }
-                    .tint(.blue)
+                    .font(.footnote.weight(.semibold))
+                    .textCase(nil)
                 }
             }
 
-            if engine.hasMoreMessages {
-                Button {
-                    engine.loadMoreMessages()
-                } label: {
-                    HStack(spacing: 8) {
-                        Spacer()
-                        Text("Load More Messages")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .padding(.vertical, 8)
+            Section {
+                ForEach(regularChronologicalRows) { row in
+                    configuredMessageRow(row, isHighlightedPriority: false)
                 }
-                .buttonStyle(.plain)
-                .onAppear {
-                    engine.loadMoreMessages()
+
+                if engine.hasMoreMessages {
+                    Button {
+                        engine.loadMoreMessages()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Spacer()
+                            Text("Load More Messages")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.plain)
+                    .onAppear {
+                        engine.loadMoreMessages()
+                    }
+                }
+            } header: {
+                if !engine.unreadPriorityRows.isEmpty && !regularChronologicalRows.isEmpty {
+                    Text("Messages")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(nil)
                 }
             }
         }
         .searchable(text: $engine.searchQuery, prompt: "Search subject, sender, or body")
         .overlay {
-            if engine.messageRows.isEmpty && !engine.isSyncing {
+            if engine.messageRows.isEmpty && engine.unreadPriorityRows.isEmpty && !engine.isSyncing {
                 ContentUnavailableView(
                     engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? "No Messages"
@@ -213,10 +249,129 @@ struct MessageListView: View {
             engine.setMessageListVisible(false)
         }
         .onChange(of: engine.currentMailboxBucketKey) { _, _ in
+            isPrioritySectionExpanded = false
             if engine.isMessageListVisible {
                 engine.markCurrentBucketViewed()
             }
         }
+    }
+
+    @ViewBuilder
+    private func configuredMessageRow(_ row: MessageListRow, isHighlightedPriority: Bool) -> some View {
+        MessageRowView(
+            row: row,
+            matchedContact: engine.localContact(forEmail: row.fromAddress),
+            previewLines: engine.listPreviewLines,
+            showDomainHint: engine.showSenderDomainHint
+        )
+        .equatable()
+        .tag(row.id)
+        .listRowBackground(isHighlightedPriority ? Color.orange.opacity(0.08) : nil)
+        .onAppear {
+            if !isHighlightedPriority {
+                engine.loadMoreMessagesIfNearEnd(appearingRowId: row.id)
+            }
+        }
+        .contextMenu {
+            messageContextMenu(for: row)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: engine.selectedMailboxScope != .trash) {
+            if engine.selectedMailboxScope == .trash {
+                Button(role: .destructive) {
+                    Task { await engine.moveMessages([row.id], to: "delete_permanent") }
+                } label: {
+                    Label("Delete", systemImage: "trash.slash")
+                }
+
+                Button {
+                    Task { await engine.moveMessages([row.id], to: "restore") }
+                } label: {
+                    Label("Restore", systemImage: "arrow.uturn.backward")
+                }
+                .tint(.teal)
+            } else {
+                Button(role: .destructive) {
+                    Task { await engine.moveMessages([row.id], to: "trash") }
+                } label: {
+                    Label("Trash", systemImage: "trash")
+                }
+
+                if engine.selectedMailboxScope != .archive {
+                    Button {
+                        Task { await engine.moveMessages([row.id], to: "archive") }
+                    } label: {
+                        Label("Archive", systemImage: "archivebox")
+                    }
+                    .tint(.indigo)
+                } else {
+                    Button {
+                        Task { await engine.moveMessages([row.id], to: "inbox") }
+                    } label: {
+                        Label("Inbox", systemImage: "tray.and.arrow.down")
+                    }
+                    .tint(.teal)
+                }
+
+                if row.categorySlug != "quarantine" {
+                    Button {
+                        Task {
+                            await engine.markVerdict(
+                                messageId: row.id,
+                                verdict: "junk",
+                                categorySlug: "quarantine"
+                            )
+                        }
+                    } label: {
+                        Label("Junk", systemImage: "shield.slash")
+                    }
+                    .tint(.orange)
+                } else {
+                    Button {
+                        Task {
+                            await engine.markVerdict(
+                                messageId: row.id,
+                                verdict: "keep",
+                                categorySlug: "personal"
+                            )
+                        }
+                    } label: {
+                        Label("Not Junk", systemImage: "checkmark.shield")
+                    }
+                    .tint(.green)
+                }
+            }
+        }
+        .swipeActions(edge: .leading) {
+            if engine.selectedMailboxScope == .trash {
+                Button {
+                    Task { await engine.moveMessages([row.id], to: "restore") }
+                } label: {
+                    Label("Restore", systemImage: "arrow.uturn.backward")
+                }
+                .tint(.green)
+            }
+
+            Button {
+                Task { await engine.setRead(row.id, read: row.isUnread) }
+            } label: {
+                Label(
+                    row.isUnread ? "Read" : "Unread",
+                    systemImage: row.isUnread ? "envelope.open" : "envelope.badge"
+                )
+            }
+            .tint(.blue)
+        }
+    }
+
+    private func restoreMenuTitle(for row: MessageListRow, isBulk: Bool, count: Int) -> String {
+        if isBulk {
+            return "Restore \(count) Messages"
+        }
+        if let prev = row.previousMailbox, !prev.isEmpty, prev != "Trash" {
+            let destLabel = prev == "INBOX" ? "Inbox" : prev
+            return "Restore to \(destLabel)"
+        }
+        return "Restore to Inbox"
     }
 
     private func targetIds(for row: MessageListRow) -> [String] {
@@ -290,33 +445,37 @@ struct MessageListView: View {
 
         Divider()
 
-        if engine.selectedMailboxScope != .archive {
+        if engine.selectedMailboxScope == .trash {
             Button {
-                Task { await engine.moveMessages(ids, to: "archive") }
+                Task { await engine.moveMessages(ids, to: "restore") }
             } label: {
-                Label(isBulk ? "Archive \(ids.count) Messages" : "Archive", systemImage: "archivebox")
+                Label(restoreMenuTitle(for: row, isBulk: isBulk, count: ids.count), systemImage: "arrow.uturn.backward")
             }
-        }
 
-        if engine.selectedMailboxScope == .archive || engine.selectedMailboxScope == .trash {
-            Button {
-                Task { await engine.moveMessages(ids, to: "inbox") }
-            } label: {
-                Label("Move to Inbox", systemImage: "tray.and.arrow.down")
-            }
-        }
-
-        if engine.selectedMailboxScope != .trash {
-            Button(role: .destructive) {
-                Task { await engine.moveMessages(ids, to: "trash") }
-            } label: {
-                Label(isBulk ? "Move \(ids.count) to Trash" : "Move to Trash", systemImage: "trash")
-            }
-        } else {
             Button(role: .destructive) {
                 Task { await engine.moveMessages(ids, to: "delete_permanent") }
             } label: {
                 Label("Delete Permanently", systemImage: "trash.slash")
+            }
+        } else {
+            if engine.selectedMailboxScope != .archive {
+                Button {
+                    Task { await engine.moveMessages(ids, to: "archive") }
+                } label: {
+                    Label(isBulk ? "Archive \(ids.count) Messages" : "Archive", systemImage: "archivebox")
+                }
+            } else {
+                Button {
+                    Task { await engine.moveMessages(ids, to: "inbox") }
+                } label: {
+                    Label("Move to Inbox", systemImage: "tray.and.arrow.down")
+                }
+            }
+
+            Button(role: .destructive) {
+                Task { await engine.moveMessages(ids, to: "trash") }
+            } label: {
+                Label(isBulk ? "Move \(ids.count) to Trash" : "Move to Trash", systemImage: "trash")
             }
         }
 

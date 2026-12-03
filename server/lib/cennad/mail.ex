@@ -285,10 +285,19 @@ defmodule Cennad.Mail do
     |> Repo.one(user_id: user_id)
   end
 
-  @spec move_message_mailbox(Ecto.UUID.t(), Message.t(), String.t()) ::
+  @spec move_message_mailbox(Ecto.UUID.t(), Message.t(), String.t(), keyword()) ::
           {:ok, Message.t()} | {:error, Ecto.Changeset.t()}
-  def move_message_mailbox(user_id, %Message{} = msg, dest_mailbox)
+  def move_message_mailbox(user_id, %Message{} = msg, dest_mailbox, opts \\ [])
       when is_binary(dest_mailbox) do
+    record_previous? = Keyword.get(opts, :record_previous_mailbox, false)
+
+    next_prev =
+      cond do
+        record_previous? and msg.mailbox != dest_mailbox -> msg.mailbox
+        record_previous? -> msg.previous_mailbox
+        true -> nil
+      end
+
     Repo.transaction(fn ->
       seq = Accounts.next_sync_seq!(user_id)
 
@@ -302,7 +311,11 @@ defmodule Cennad.Mail do
       |> Repo.delete_all(user_id: user_id)
 
       case msg
-           |> Message.changeset(%{mailbox: dest_mailbox, sync_seq: seq})
+           |> Message.changeset(%{
+             mailbox: dest_mailbox,
+             previous_mailbox: next_prev,
+             sync_seq: seq
+           })
            |> Repo.update(user_id: user_id) do
         {:ok, updated} -> updated
         {:error, cs} -> Repo.rollback(cs)
