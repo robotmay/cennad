@@ -16,7 +16,7 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
       Accounts.register_user(%{email: "features-bob@cennad.wales", password: "bob-password-123"})
 
     {:ok, alice_mac_token, _} = Accounts.issue_api_token(alice, device_name: "Alice MacBook Pro")
-    {:ok, alice_ios_token, _} = Accounts.issue_api_token(alice, device_name: "Cheery iPhone")
+    {:ok, alice_ios_token, _} = Accounts.issue_api_token(alice, device_name: "Alice iPhone")
     {:ok, bob_token, _} = Accounts.issue_api_token(bob, device_name: "Bob iPad")
 
     mac_conn = put_req_header(base_conn, "authorization", "Bearer #{alice_mac_token}")
@@ -158,7 +158,7 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
     ios_conn
     |> post("/api/v1/devices/push_token", %{
       "apns_token" => "deadbeef0123456789abcdef",
-      "device_name" => "Cheery"
+      "device_name" => "Alice iPhone"
     })
     |> json_response(200)
 
@@ -177,7 +177,7 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
     assert {:ok, 1} =
              APNs.notify_new_message(alice.id, m1, "push",
                key_id: "KEY1234567",
-               team_id: "LUTPKL9276",
+               team_id: "TEAM123456",
                private_key_pem: pem_str,
                server_url: "https://cennad.wales",
                req_options: [plug: apns_plug]
@@ -194,7 +194,7 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
     assert {:ok, 0} =
              APNs.notify_new_message(alice.id, m1, "push",
                key_id: "KEY1234567",
-               team_id: "LUTPKL9276",
+               team_id: "TEAM123456",
                private_key_pem: pem_str,
                req_options: [plug: unreg_plug]
              )

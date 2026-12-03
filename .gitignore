@@ -19,9 +19,18 @@ apple/*.xcodeproj/xcuserdata/
 *.dSYM.zip
 *.dSYM
 
-# OS / Scratch
+# OS / Scratch / Local Secrets & Databases
 .DS_Store
 tmp/
 .env
 .env.*
 !.env.example
+*.p8
+*.pem
+*.key
+*.p12
+*.cer
+*.mobileprovision
+*.sqlite
+*.sqlite-*
+*.db

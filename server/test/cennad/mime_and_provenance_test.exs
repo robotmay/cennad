@@ -13,7 +13,7 @@ defmodule Cennad.MimeAndProvenanceTest do
           [
             "Return-Path: <bounces@cennad.co.uk>",
             "From: =?UTF-8?B?UmhvZGFy?= <rhodri@mail.cennad.co.uk>",
-            "To: \"Alex Morgan\" <alex@studio.example>",
+            "To: \"Sian Evans\" <sian@cennad.wales>",
             "Subject: =?ISO-8859-1?Q?Caf=E9_Invoice_#42?=",
             "Message-ID: <msg-42@cennad.co.uk>",
             "References: <root-1@cennad.co.uk> <msg-41@cennad.co.uk>",
@@ -119,14 +119,14 @@ defmodule Cennad.MimeAndProvenanceTest do
       raw =
         Enum.join(
           [
-            "Return-Path: <bounce@mailer.afternoonrobot.co.uk>",
+            "Return-Path: <bounce@mailer.cennad.co.uk>",
             "Received: from mx1.fastmail.com (mx1.fastmail.com [103.168.172.1]) by imap.local",
-            "Received: from smtp.afternoonrobot.co.uk (smtp.afternoonrobot.co.uk [93.184.216.34]) by mx1.fastmail.com",
-            "Authentication-Results: mx1.fastmail.com; spf=pass smtp.mailfrom=mailer.afternoonrobot.co.uk; dkim=pass header.d=afternoonrobot.co.uk; dmarc=pass",
-            "From: Afternoon Robot <news@sub.afternoonrobot.co.uk>",
-            "To: alex@cennad.example",
+            "Received: from smtp.cennad.co.uk (smtp.cennad.co.uk [93.184.216.34]) by mx1.fastmail.com",
+            "Authentication-Results: mx1.fastmail.com; spf=pass smtp.mailfrom=mailer.cennad.co.uk; dkim=pass header.d=cennad.co.uk; dmarc=pass",
+            "From: Cennad Dispatch <news@sub.cennad.co.uk>",
+            "To: sian@cennad.wales",
             "Subject: Monthly Digest",
-            "List-Unsubscribe: <mailto:unsub@studio.example>, <https://afternoonrobot.co.uk/unsub/abc>",
+            "List-Unsubscribe: <mailto:unsub@cennad.co.uk>, <https://cennad.co.uk/unsub/abc>",
             "List-Unsubscribe-Post: List-Unsubscribe=One-Click",
             "",
             "Digest body"
@@ -137,15 +137,15 @@ defmodule Cennad.MimeAndProvenanceTest do
       prov = raw |> MIME.parse() |> Provenance.analyze()
 
       assert prov.trust_level == "verified"
-      assert prov.from_org_domain == "afternoonrobot.co.uk"
+      assert prov.from_org_domain == "cennad.co.uk"
       assert prov.auth.dkim_aligned == true
       assert prov.return_path_aligned == true
       assert prov.warnings == []
-      assert prov.relays == ["smtp.afternoonrobot.co.uk", "mx1.fastmail.com"]
+      assert prov.relays == ["smtp.cennad.co.uk", "mx1.fastmail.com"]
 
       assert prov.unsubscribe == %{
-               url: "https://afternoonrobot.co.uk/unsub/abc",
-               mailto: "mailto:unsub@studio.example",
+               url: "https://cennad.co.uk/unsub/abc",
+               mailto: "mailto:unsub@cennad.co.uk",
                one_click: true
              }
     end
@@ -215,8 +215,8 @@ defmodule Cennad.MimeAndProvenanceTest do
       raw =
         Enum.join(
           [
-            "From: Studio <hello@cambria.example>",
-            "To: alex@cennad.example",
+            "From: Studio <hello@cennad.wales>",
+            "To: sian@cennad.wales",
             "Subject: Inline proof",
             "MIME-Version: 1.0",
             "Content-Type: multipart/related; boundary=\"rel-1\"",

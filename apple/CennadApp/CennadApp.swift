@@ -173,7 +173,7 @@ struct CennadApp: App {
         let storeURL = Self.sharedDatabaseURL()
         let mailStore = (try? MailStore(path: storeURL.path)) ?? (try! MailStore())
         #if os(iOS) && !targetEnvironment(simulator)
-        let fallbackServerURL = "http://192.168.1.87:4050"
+        let fallbackServerURL = "https://cennad.wales"
         #else
         let fallbackServerURL = "http://localhost:4050"
         #endif
