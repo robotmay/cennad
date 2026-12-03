@@ -8,7 +8,7 @@ defmodule Cennad.Mail.Message do
   @timestamps_opts [type: :utc_datetime_usec]
 
   @priorities ~w(urgent normal low)
-  @triage_statuses ~w(pending triaged manual classified skipped_age_cap)
+  @triage_statuses ~w(pending triaged manual classified skipped_age_cap search_discovered)
 
   schema "messages" do
     field :mailbox, :string

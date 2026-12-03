@@ -560,9 +560,17 @@ defmodule Cennad.Ingest do
                }}
             )
 
+            {recent_missing, older_missing} =
+              partition_backfill_uids(client, missing_desc, now, cap_days)
+
+            # Phase A: Inside the AI classification window (newest-first, full body for triage & tracker scan)
+            phase_a_chunks = Enum.chunk_every(recent_missing, 8)
+            phase_a_last_idx = max(length(phase_a_chunks) - 1, 0)
+
             {final_client, total_synced} =
-              Enum.reduce(Enum.chunk_every(missing_desc, 8), {client, 0}, fn uid_batch,
-                                                                             {cur_client, count} ->
+              phase_a_chunks
+              |> Enum.with_index()
+              |> Enum.reduce({client, 0}, fn {uid_batch, idx}, {cur_client, count} ->
                 case Cennad.IMAP.Client.uid_fetch(
                        cur_client,
                        uid_batch,
@@ -583,6 +591,53 @@ defmodule Cennad.Ingest do
                       )
 
                     new_count = count + length(saved)
+
+                    if rem(idx, 2) == 0 or idx == phase_a_last_idx do
+                      remaining = max(total_missing - new_count, 0)
+
+                      _ =
+                        Mail.set_account_backfill_state(
+                          user_id,
+                          account.id,
+                          "running",
+                          remaining
+                        )
+                    end
+
+                    {next_client, new_count}
+
+                  {:error, _} ->
+                    {cur_client, count}
+                end
+              end)
+
+            # Phase B: Outside the AI age cap — headers-only fetch in batches of 100 (zero attachment/body transfer)
+            {final_client, total_synced} =
+              older_missing
+              |> Enum.chunk_every(100)
+              |> Enum.reduce({final_client, total_synced}, fn uid_batch, {cur_client, count} ->
+                case Cennad.IMAP.Client.uid_fetch(
+                       cur_client,
+                       uid_batch,
+                       ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[HEADER]"]
+                     ) do
+                  {:ok, next_client, fetched_list} ->
+                    saved_count =
+                      Enum.count(fetched_list, fn fetched ->
+                        match?(
+                          {:ok, _},
+                          ingest_headers_only_capped_message(
+                            user_id,
+                            account,
+                            "INBOX",
+                            uid_val,
+                            fetched,
+                            cap_days
+                          )
+                        )
+                      end)
+
+                    new_count = count + saved_count
                     remaining = max(total_missing - new_count, 0)
 
                     _ =
@@ -729,28 +784,31 @@ defmodule Cennad.Ingest do
             |> Enum.take(limit)
             |> Enum.reject(&MapSet.member?(existing_uids, &1))
 
-          case Cennad.IMAP.Client.uid_fetch(
-                 client,
-                 target_uids,
-                 ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[]"]
-               ) do
-            {:ok, _client, fetched_list} ->
-              Enum.count(fetched_list, fn fetched ->
-                raw = get_in(fetched, [:bodies, "BODY[]"]) || ""
+          Enum.reduce(Enum.chunk_every(target_uids, 25), 0, fn uid_batch, synced_acc ->
+            case Cennad.IMAP.Client.uid_fetch(
+                   client,
+                   uid_batch,
+                   ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[HEADER]"]
+                 ) do
+              {:ok, _client, fetched_list} ->
+                synced_acc +
+                  Enum.count(fetched_list, fn fetched ->
+                    raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
 
-                ingest_folder_message_without_ai(
-                  user_id,
-                  account,
-                  mailbox_name,
-                  uid_val,
-                  fetched,
-                  raw
-                )
-              end)
+                    ingest_folder_message_without_ai(
+                      user_id,
+                      account,
+                      mailbox_name,
+                      uid_val,
+                      fetched,
+                      raw_hdr <> "\r\n\r\n"
+                    )
+                  end)
 
-            _ ->
-              0
-          end
+              _ ->
+                synced_acc
+            end
+          end)
         else
           _ -> 0
         end
@@ -836,5 +894,291 @@ defmodule Cennad.Ingest do
 
       match?({:ok, _}, Mail.upsert_message_metadata(user_id, attrs))
     end
+  end
+
+  @doc """
+  Searches active IMAP accounts directly on the mail server (`UID SEARCH TEXT`) for messages
+  matching `query` (including older messages not cached locally on the client), fetching
+  headers-only metadata for any newly discovered UIDs so clients can immediately hydrate them on tap.
+  """
+  @spec search_messages_remote(Ecto.UUID.t(), String.t(), keyword()) :: {:ok, [Message.t()]}
+  def search_messages_remote(user_id, query, opts \\ []) when is_binary(user_id) do
+    clean_query = query |> to_string() |> String.trim()
+    limit = opts |> Keyword.get(:limit, 40) |> max(1) |> min(50)
+    mailbox_role = Keyword.get(opts, :mailbox, "inbox")
+
+    cond do
+      clean_query == "" or byte_size(clean_query) > 200 ->
+        {:ok, []}
+
+      String.contains?(clean_query, ["\r", "\n", <<0>>]) ->
+        {:ok, []}
+
+      true ->
+        accounts = Mail.list_mail_accounts(user_id) |> Enum.filter(&(&1.status == "active"))
+        quoted_query = Cennad.IMAP.Wire.quote_astring(clean_query)
+        personal_cat = Mail.get_category_by_slug(user_id, "personal")
+
+        results =
+          accounts
+          |> Task.async_stream(
+            fn account ->
+              search_single_account_imap(
+                user_id,
+                account,
+                mailbox_role,
+                quoted_query,
+                limit,
+                personal_cat
+              )
+            end,
+            max_concurrency: 4,
+            timeout: 15_000,
+            on_timeout: :kill_task
+          )
+          |> Enum.flat_map(fn
+            {:ok, msgs} when is_list(msgs) -> msgs
+            _ -> []
+          end)
+          |> Enum.sort_by(
+            fn msg ->
+              case msg.internal_date do
+                %DateTime{} = dt -> DateTime.to_unix(dt, :microsecond)
+                _ -> 0
+              end
+            end,
+            :desc
+          )
+          |> Enum.take(limit)
+
+        {:ok, results}
+    end
+  end
+
+  defp search_single_account_imap(
+         user_id,
+         account,
+         mailbox_role,
+         quoted_query,
+         limit,
+         personal_cat
+       ) do
+    Process.flag(:sensitive, true)
+    creds = account.encrypted_credentials || %{}
+    transport = Application.get_env(:cennad, :imap_transport, Cennad.IMAP.Transport.SSL)
+
+    mailbox_name =
+      case mailbox_role do
+        "sent" -> account.sent_mailbox || "Sent"
+        "archive" -> account.archive_mailbox || "Archive"
+        "trash" -> account.trash_mailbox || "Trash"
+        _ -> "INBOX"
+      end
+
+    with {:ok, client} <-
+           Cennad.IMAP.Client.connect(
+             host: account.imap_host,
+             port: account.imap_port,
+             transport: transport,
+             timeout: 12_000
+           ) do
+      try do
+        with {:ok, client} <-
+               Cennad.IMAP.Client.login(client, creds["username"], creds["password"]),
+             {:ok, client, info} <- Cennad.IMAP.Client.examine(client, mailbox_name),
+             {:ok, client, matched_uids} <-
+               Cennad.IMAP.Client.uid_search(client, "TEXT #{quoted_query}") do
+          top_uids = matched_uids |> Enum.sort(:desc) |> Enum.take(limit)
+
+          if top_uids == [] do
+            []
+          else
+            uid_val = info.uid_validity || 1
+
+            existing_by_uid =
+              from(m in Message,
+                where:
+                  m.account_id == ^account.id and m.mailbox == ^mailbox_name and
+                    m.uid in ^top_uids and is_nil(m.deleted_at)
+              )
+              |> Repo.all(user_id: user_id)
+              |> Map.new(&{&1.uid, &1})
+
+            missing_uids = Enum.reject(top_uids, &Map.has_key?(existing_by_uid, &1))
+
+            discovered_by_uid =
+              if missing_uids == [] do
+                %{}
+              else
+                case Cennad.IMAP.Client.uid_fetch(
+                       client,
+                       missing_uids,
+                       ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[HEADER]"]
+                     ) do
+                  {:ok, _client, fetched_list} ->
+                    Enum.reduce(fetched_list, %{}, fn fetched, acc ->
+                      raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
+                      mime = MIME.parse(raw_hdr <> "\r\n\r\n")
+                      prov = Provenance.analyze(mime)
+
+                      true_date =
+                        MIME.parse_email_datetime(
+                          Map.get(fetched, :internal_date_raw),
+                          mime.envelope.date_raw
+                        )
+
+                      attrs = %{
+                        account_id: account.id,
+                        mailbox: mailbox_name,
+                        uid: fetched.uid,
+                        uid_validity: uid_val,
+                        message_id_header: mime.envelope.message_id,
+                        thread_key: mime.envelope.thread_key,
+                        flags: Map.get(fetched, :flags, []),
+                        internal_date: true_date,
+                        size_bytes: Map.get(fetched, :size_bytes, byte_size(raw_hdr)),
+                        has_attachments: false,
+                        encrypted_envelope: stringify_envelope(mime.envelope),
+                        provenance: stringify_map(prov),
+                        tracker_count: 0,
+                        unsubscribe_info: stringify_map(prov.unsubscribe),
+                        category_id:
+                          if(mailbox_name == "INBOX" and personal_cat,
+                            do: personal_cat.id,
+                            else: nil
+                          ),
+                        priority: "normal",
+                        spam_score: 0.0,
+                        triage_status: "search_discovered",
+                        ai_model: "imap_search"
+                      }
+
+                      case Mail.upsert_message_metadata(user_id, attrs) do
+                        {:ok, saved} ->
+                          Map.put(acc, saved.uid, saved)
+
+                        {:error, _} ->
+                          case from(m in Message,
+                                 where:
+                                   m.account_id == ^account.id and m.mailbox == ^mailbox_name and
+                                     m.uid == ^fetched.uid and is_nil(m.deleted_at),
+                                 limit: 1
+                               )
+                               |> Repo.one(user_id: user_id) do
+                            %Message{} = raced -> Map.put(acc, raced.uid, raced)
+                            nil -> acc
+                          end
+                      end
+                    end)
+
+                  _ ->
+                    %{}
+                end
+              end
+
+            Enum.flat_map(top_uids, fn uid ->
+              case Map.get(existing_by_uid, uid) || Map.get(discovered_by_uid, uid) do
+                %Message{} = msg -> [msg]
+                nil -> []
+              end
+            end)
+          end
+        else
+          _ -> []
+        end
+      after
+        Cennad.IMAP.Client.close(client)
+      end
+    else
+      _ -> []
+    end
+  end
+
+  defp partition_backfill_uids(_client, missing_desc, _now, 0), do: {missing_desc, []}
+
+  defp partition_backfill_uids(client, missing_desc, now, cap_days) when cap_days > 0 do
+    cutoff = DateTime.add(now, -cap_days * 86_400, :second)
+    since_str = format_imap_search_date(cutoff)
+
+    case Cennad.IMAP.Client.uid_search(client, "SINCE #{since_str}") do
+      {:ok, _client, recent_uids} ->
+        recent_set = MapSet.new(recent_uids)
+
+        {Enum.filter(missing_desc, &MapSet.member?(recent_set, &1)),
+         Enum.reject(missing_desc, &MapSet.member?(recent_set, &1))}
+
+      {:error, _} ->
+        {missing_desc, []}
+    end
+  end
+
+  @imap_months %{
+    1 => "Jan",
+    2 => "Feb",
+    3 => "Mar",
+    4 => "Apr",
+    5 => "May",
+    6 => "Jun",
+    7 => "Jul",
+    8 => "Aug",
+    9 => "Sep",
+    10 => "Oct",
+    11 => "Nov",
+    12 => "Dec"
+  }
+
+  defp format_imap_search_date(%DateTime{} = dt) do
+    mon = Map.fetch!(@imap_months, dt.month)
+    day = String.pad_leading(Integer.to_string(dt.day), 2, "0")
+    "#{day}-#{mon}-#{dt.year}"
+  end
+
+  defp ingest_headers_only_capped_message(user_id, account, mailbox, uid_val, fetched, cap_days) do
+    raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
+    mime = MIME.parse(raw_hdr <> "\r\n\r\n")
+    prov = Provenance.analyze(mime)
+
+    true_date =
+      MIME.parse_email_datetime(
+        Map.get(fetched, :internal_date_raw),
+        mime.envelope.date_raw
+      )
+
+    empty_privacy = %{
+      detections: [],
+      disguised_links: [],
+      html_sanitized: nil,
+      remote_image_count: 0,
+      blocked_beacon_count: 0,
+      unwrapped_link_count: 0
+    }
+
+    {:ok, verdict} =
+      Triage.evaluate_backfill_capped_message(user_id, mime, prov, empty_privacy, cap_days)
+
+    msg_attrs = %{
+      account_id: account.id,
+      mailbox: mailbox,
+      uid: fetched.uid,
+      uid_validity: uid_val,
+      message_id_header: mime.envelope.message_id,
+      thread_key: mime.envelope.thread_key,
+      flags: Map.get(fetched, :flags, []),
+      internal_date: true_date,
+      size_bytes: Map.get(fetched, :size_bytes, byte_size(raw_hdr)),
+      has_attachments: false,
+      encrypted_envelope: stringify_envelope(mime.envelope),
+      provenance: stringify_map(prov),
+      tracker_count: 0,
+      unsubscribe_info: stringify_map(prov.unsubscribe),
+      category_id: verdict.category_id,
+      priority: verdict.priority,
+      spam_score: verdict.spam_score,
+      triage_status: Map.get(verdict, :triage_status, "skipped_age_cap"),
+      ai_model: verdict.ai_model,
+      ai_reasoning_encrypted: verdict.reasoning
+    }
+
+    Mail.upsert_message_metadata(user_id, msg_attrs)
   end
 end

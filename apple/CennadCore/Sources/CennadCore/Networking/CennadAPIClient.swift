@@ -48,6 +48,7 @@ public struct BootstrapResponse: Codable, Sendable {
 public struct SyncDeltaResponse: Codable, Sendable {
     public let syncSeq: Int64
     public let hasMore: Bool
+    public let hasOlderOnServer: Bool?
     public let messages: [MessageWireDTO]
     public let categories: [CategoryRecord]
     public let accounts: [MailAccountRecord]?
@@ -56,6 +57,7 @@ public struct SyncDeltaResponse: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case syncSeq = "sync_seq"
         case hasMore = "has_more"
+        case hasOlderOnServer = "has_older_on_server"
         case messages
         case categories
         case accounts
@@ -253,16 +255,81 @@ public final class CennadAPIClient: Sendable {
         try await requestJSON(method: "GET", path: "/api/v1/bootstrap", token: token)
     }
 
-    public func syncDelta(token: String, sinceSeq: Int64, limit: Int = 250) async throws -> SyncDeltaResponse {
-        try await requestJSON(
+    public func syncDelta(
+        token: String,
+        sinceSeq: Int64,
+        limit: Int = 250,
+        initialLimit: Int? = nil,
+        windowDays: Int? = nil
+    ) async throws -> SyncDeltaResponse {
+        var items = [
+            URLQueryItem(name: "since_seq", value: String(sinceSeq)),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        if let initialLimit, initialLimit > 0 {
+            items.append(URLQueryItem(name: "initial_limit", value: String(initialLimit)))
+        }
+        if let windowDays, windowDays > 0 {
+            items.append(URLQueryItem(name: "window_days", value: String(windowDays)))
+        }
+        return try await requestJSON(
             method: "GET",
             path: "/api/v1/sync",
-            queryItems: [
-                URLQueryItem(name: "since_seq", value: String(sinceSeq)),
-                URLQueryItem(name: "limit", value: String(limit))
-            ],
+            queryItems: items,
             token: token
         )
+    }
+
+    public func fetchOlderMessages(
+        token: String,
+        beforeDate: Date,
+        limit: Int = 100,
+        mailbox: String? = nil,
+        categorySlug: String? = nil
+    ) async throws -> (messages: [MessageWireDTO], hasMore: Bool) {
+        struct OlderResponse: Decodable {
+            let messages: [MessageWireDTO]
+            let has_more: Bool
+        }
+        let iso = ISO8601DateFormatter().string(from: beforeDate)
+        var items = [
+            URLQueryItem(name: "before_date", value: iso),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        if let mailbox, !mailbox.isEmpty {
+            items.append(URLQueryItem(name: "mailbox", value: mailbox))
+        }
+        if let categorySlug, !categorySlug.isEmpty {
+            items.append(URLQueryItem(name: "category_slug", value: categorySlug))
+        }
+        let resp: OlderResponse = try await requestJSON(
+            method: "GET",
+            path: "/api/v1/messages/older",
+            queryItems: items,
+            token: token
+        )
+        return (resp.messages, resp.has_more)
+    }
+
+    public func searchMessages(
+        token: String,
+        query: String,
+        mailbox: String = "inbox",
+        limit: Int = 40
+    ) async throws -> [MessageWireDTO] {
+        struct Body: Encodable {
+            let query: String
+            let mailbox: String
+            let limit: Int
+        }
+        struct Wrapper: Decodable { let messages: [MessageWireDTO] }
+        let resp: Wrapper = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/messages/search",
+            token: token,
+            body: Body(query: query, mailbox: mailbox, limit: limit)
+        )
+        return resp.messages
     }
 
     public func hydrateMessages(token: String, messageIds: [String]) async throws -> [HydratedBodyDTO] {

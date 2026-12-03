@@ -358,6 +358,20 @@ private struct AccountOverviewSection: View {
                 Text("All Mail (No Limit)").tag(0)
             }
 
+            Picker("Local Cache (This Device)", selection: $engine.localSyncWindowLimit) {
+                #if os(iOS)
+                Text("Latest 250 Messages").tag(250)
+                Text("Latest 500 Messages (Default)").tag(500)
+                Text("Latest 1,000 Messages").tag(1_000)
+                Text("Latest 2,500 Messages").tag(2_500)
+                #else
+                Text("Latest 500 Messages").tag(500)
+                Text("Latest 2,000 Messages (Default)").tag(2_000)
+                Text("Latest 10,000 Messages").tag(10_000)
+                Text("All Mail (Full Local Cache)").tag(0)
+                #endif
+            }
+
             ForEach(engine.accounts.filter { $0.status == "active" }) { acc in
                 LabeledContent(acc.label) {
                     if acc.backfillStatus == "running" {
@@ -386,7 +400,7 @@ private struct AccountOverviewSection: View {
         } header: {
             Text("Mailbox Sync & Sorting")
         } footer: {
-            Text("Caps automatic category classification when importing mailbox history (default: 90 days). Messages older than this window are still downloaded, verified, and stripped of trackers without running remote classification.")
+            Text("Caps automatic category classification when importing mailbox history (default: 90 days). Messages older than this window are indexed headers-only without transferring bodies or running remote AI, while Local Cache controls how many messages stay synced on this device.")
         }
     }
 }

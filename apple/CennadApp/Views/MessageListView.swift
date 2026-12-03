@@ -194,8 +194,11 @@ struct MessageListView: View {
             }
         }
         .searchable(text: $engine.searchQuery, prompt: "Search subject, sender, or body")
+        .onSubmit(of: .search) {
+            engine.triggerServerSearchNow()
+        }
         .overlay {
-            if engine.messageRows.isEmpty && engine.unreadPriorityRows.isEmpty && !engine.isSyncing {
+            if engine.messageRows.isEmpty && engine.unreadPriorityRows.isEmpty && !engine.isSyncing && !engine.isSearchingServer {
                 ContentUnavailableView(
                     engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? "No Messages"
@@ -210,7 +213,7 @@ struct MessageListView: View {
             }
         }
         .onChange(of: engine.searchQuery) { _, _ in
-            engine.resetPaginationAndReload()
+            engine.handleSearchQueryChanged()
         }
         .onChange(of: engine.selectedMessageId) { _, newId in
             markReadTask?.cancel()
@@ -299,6 +302,19 @@ struct MessageListView: View {
             configuredMessageRow(row, isHighlightedPriority: false)
         }
 
+        if engine.isSearchingServer && !engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            HStack(spacing: 8) {
+                Spacer()
+                ProgressView()
+                    .controlSize(.small)
+                Text("Searching mail server…")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.vertical, 8)
+        }
+
         if engine.hasMoreMessages {
             Button {
                 engine.loadMoreMessages()
@@ -313,6 +329,26 @@ struct MessageListView: View {
                 .padding(.vertical, 8)
             }
             .buttonStyle(.plain)
+        } else if engine.hasOlderMessagesOnServer &&
+                    engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Button {
+                Task { await engine.loadOlderMessagesFromServer() }
+            } label: {
+                HStack(spacing: 8) {
+                    Spacer()
+                    if engine.isLoadingOlderFromServer {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(engine.isLoadingOlderFromServer ? "Loading Older Messages…" : "Load Older Messages from Server")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+            .disabled(engine.isLoadingOlderFromServer)
         }
     }
 

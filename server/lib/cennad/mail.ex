@@ -228,6 +228,79 @@ defmodule Cennad.Mail do
     |> Repo.all(user_id: user_id)
   end
 
+  @doc """
+  Fetches a bounded initial window of newest non-deleted messages for a fresh client sync
+  without forcing mobile or desktop clients to pull 100k historical rows upfront.
+  """
+  @spec list_initial_window(Ecto.UUID.t(), keyword()) :: {[Message.t()], boolean()}
+  def list_initial_window(user_id, opts \\ []) when is_binary(user_id) do
+    limit = opts |> Keyword.get(:limit, 500) |> max(1) |> min(5_000)
+    window_days = Keyword.get(opts, :window_days)
+
+    base =
+      from(m in Message,
+        where: is_nil(m.deleted_at),
+        order_by: [desc: m.internal_date, desc: m.sync_seq]
+      )
+
+    scoped =
+      if is_integer(window_days) and window_days > 0 do
+        cutoff = DateTime.add(DateTime.utc_now(), -window_days * 86_400, :second)
+        from(m in base, where: m.internal_date >= ^cutoff)
+      else
+        base
+      end
+
+    rows = scoped |> limit(^(limit + 1)) |> Repo.all(user_id: user_id)
+
+    # Dormant accounts with no mail in `window_days` still receive their latest 50 rows
+    rows =
+      if rows == [] and is_integer(window_days) and window_days > 0 do
+        fallback_limit = min(limit, 50)
+        base |> limit(^(fallback_limit + 1)) |> Repo.all(user_id: user_id)
+      else
+        rows
+      end
+
+    {Enum.take(rows, limit), length(rows) > limit}
+  end
+
+  @doc """
+  Pages older non-deleted messages before `before_dt` on demand when a user scrolls past
+  their local cache window.
+  """
+  @spec list_older_messages(Ecto.UUID.t(), DateTime.t(), keyword()) :: {[Message.t()], boolean()}
+  def list_older_messages(user_id, %DateTime{} = before_dt, opts \\ [])
+      when is_binary(user_id) do
+    limit = opts |> Keyword.get(:limit, 100) |> max(1) |> min(250)
+    mailbox = Keyword.get(opts, :mailbox)
+    category_id = Keyword.get(opts, :category_id)
+
+    query =
+      from(m in Message,
+        where: is_nil(m.deleted_at) and m.internal_date < ^before_dt,
+        order_by: [desc: m.internal_date, desc: m.sync_seq],
+        limit: ^(limit + 1)
+      )
+
+    query =
+      if is_binary(mailbox) and mailbox != "" do
+        from(m in query, where: m.mailbox == ^mailbox)
+      else
+        query
+      end
+
+    query =
+      if is_binary(category_id) and category_id != "" do
+        from(m in query, where: m.category_id == ^category_id)
+      else
+        query
+      end
+
+    rows = Repo.all(query, user_id: user_id)
+    {Enum.take(rows, limit), length(rows) > limit}
+  end
+
   @spec known_inbox_uids(Ecto.UUID.t(), Ecto.UUID.t()) :: MapSet.t(non_neg_integer())
   def known_inbox_uids(user_id, account_id) when is_binary(user_id) and is_binary(account_id) do
     from(m in Message,

@@ -64,6 +64,8 @@ defmodule CennadWeb.Router do
     put "/categories/:id", ApiController, :update_category
     delete "/categories/:id", ApiController, :delete_category
 
+    get "/messages/older", ApiController, :older_messages
+    post "/messages/search", ApiController, :search_messages
     post "/messages/hydrate", ApiController, :hydrate_messages
     post "/messages/move", ApiController, :move_messages
     post "/messages/bulk_flags", ApiController, :bulk_update_flags

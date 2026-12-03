@@ -611,7 +611,7 @@ public final class MailStore: Sendable {
                 sql: """
                     SELECT categorySlug, COUNT(*) AS cnt
                     FROM messages
-                    WHERE (mailbox = 'INBOX' AND isHydrated = 1) OR categorySlug = 'quarantine'
+                    WHERE mailbox = 'INBOX' OR categorySlug = 'quarantine'
                     GROUP BY categorySlug
                     """
             )
@@ -628,7 +628,6 @@ public final class MailStore: Sendable {
                 sql: """
                     SELECT COUNT(*) FROM messages
                     WHERE mailbox = 'INBOX'
-                      AND isHydrated = 1
                       AND priority = 'urgent'
                       AND categorySlug != 'quarantine'
                     """
@@ -645,7 +644,7 @@ public final class MailStore: Sendable {
                     SELECT categorySlug, COUNT(*) AS cnt
                     FROM messages
                     WHERE isUnreadFlag = 1
-                      AND ((mailbox = 'INBOX' AND isHydrated = 1) OR categorySlug = 'quarantine')
+                      AND (mailbox = 'INBOX' OR categorySlug = 'quarantine')
                     GROUP BY categorySlug
                     """
             )
@@ -663,7 +662,6 @@ public final class MailStore: Sendable {
                     SELECT COUNT(*) FROM messages
                     WHERE mailbox = 'INBOX'
                       AND isUnreadFlag = 1
-                      AND isHydrated = 1
                       AND priority = 'urgent'
                       AND categorySlug != 'quarantine'
                     """
@@ -743,16 +741,165 @@ public final class MailStore: Sendable {
         }
     }
 
-    public func unhydratedNonJunkMessageIds(limit: Int = 25) throws -> [String] {
+    public func localSetting(forKey key: String) -> String? {
+        try? dbWriter.read { db in
+            try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = ?", arguments: ["local:\(key)"])
+        }
+    }
+
+    public func setLocalSetting(_ value: String?, forKey key: String) throws {
+        try dbWriter.write { db in
+            let fullKey = "local:\(key)"
+            if let value {
+                try db.execute(
+                    sql: "INSERT INTO kv_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    arguments: [fullKey, value]
+                )
+            } else {
+                try db.execute(sql: "DELETE FROM kv_meta WHERE key = ?", arguments: [fullKey])
+            }
+        }
+    }
+
+    public func upsertSearchDiscoveredMessages(_ wireItems: [MessageWireDTO]) throws {
+        try upsertMessagesFromWire(wireItems, newSyncSeq: nil)
+    }
+
+    public func listMessageRows(matchingIds ids: [String]) throws -> [MessageListRow] {
+        let clean = Array(Set(ids)).filter { !$0.isEmpty }
+        guard !clean.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: clean.count).joined(separator: ",")
+        return try dbWriter.read { db in
+            let rawRows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT \(Self.rowProjectionColumns) FROM messages
+                    WHERE id IN (\(placeholders))
+                    ORDER BY receivedAt DESC, syncSeq DESC
+                    """,
+                arguments: StatementArguments(clean)
+            )
+            return Self.mapMessageListRows(rawRows)
+        }
+    }
+
+    public func oldestMessageDate(mailboxScope: MailboxScope = .inbox, categorySlug: String? = nil) throws -> Date? {
         try dbWriter.read { db in
-            try String.fetchAll(
+            let sql: String
+            var args: StatementArguments = []
+            switch mailboxScope {
+            case .sent:
+                sql = "SELECT MIN(receivedAt) FROM messages WHERE mailbox = 'Sent'"
+            case .archive:
+                sql = "SELECT MIN(receivedAt) FROM messages WHERE mailbox = 'Archive'"
+            case .trash:
+                sql = "SELECT MIN(receivedAt) FROM messages WHERE mailbox = 'Trash'"
+            case .inbox:
+                if let slug = categorySlug {
+                    sql = "SELECT MIN(receivedAt) FROM messages WHERE mailbox = 'INBOX' AND categorySlug = ?"
+                    args = [slug]
+                } else {
+                    sql = "SELECT MIN(receivedAt) FROM messages WHERE mailbox = 'INBOX' AND categorySlug != 'quarantine'"
+                }
+            }
+            return try Date.fetchOne(db, sql: sql, arguments: args)
+        }
+    }
+
+    /// Evicts cold hydrated bodies and cold read/unflagged metadata beyond device window caps
+    /// so bounded devices (e.g. iPhone) never balloon on 100k+ accounts.
+    public func pruneColdCache(maxMetadataRows: Int, maxHydratedBodies: Int) throws {
+        try dbWriter.write { db in
+            if maxHydratedBodies > 0 {
+                let keepBodyIds = try String.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id FROM messages
+                        WHERE isHydrated = 1
+                        ORDER BY receivedAt DESC, syncSeq DESC
+                        LIMIT ?
+                        """,
+                    arguments: [maxHydratedBodies]
+                )
+                if keepBodyIds.count >= maxHydratedBodies {
+                    let keepSet = Set(keepBodyIds)
+                    let candidates = try StoredMessage.fetchAll(
+                        db,
+                        sql: """
+                            SELECT \(Self.messageWithoutHTMLColumns) FROM messages
+                            WHERE isHydrated = 1 AND isUnreadFlag = 0 AND isFlaggedFlag = 0
+                            """
+                    )
+                    for msg in candidates where !keepSet.contains(msg.id) {
+                        try db.execute(
+                            sql: """
+                                UPDATE messages
+                                SET isHydrated = 0, textPlain = NULL, htmlSanitized = NULL, attachmentsJSON = NULL
+                                WHERE id = ?
+                                """,
+                            arguments: [msg.id]
+                        )
+                        var cleared = msg
+                        cleared.isHydrated = false
+                        cleared.textPlain = nil
+                        cleared.htmlSanitized = nil
+                        try Self.reindexFTS(db: db, message: cleared)
+                    }
+                }
+            }
+
+            if maxMetadataRows > 0 {
+                let keepMetaIds = try String.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id FROM messages
+                        ORDER BY receivedAt DESC, syncSeq DESC
+                        LIMIT ?
+                        """,
+                    arguments: [maxMetadataRows]
+                )
+                if keepMetaIds.count >= maxMetadataRows {
+                    let keepSet = Set(keepMetaIds)
+                    let evictable = try String.fetchAll(
+                        db,
+                        sql: "SELECT id FROM messages WHERE isUnreadFlag = 0 AND isFlaggedFlag = 0"
+                    )
+                    for id in evictable where !keepSet.contains(id) {
+                        try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [id])
+                        try db.execute(sql: "DELETE FROM messages WHERE id = ?", arguments: [id])
+                    }
+                }
+            }
+        }
+    }
+
+    public func unhydratedNonJunkMessageIds(limit: Int = 25, withinNewest: Int? = nil) throws -> [String] {
+        try dbWriter.read { db in
+            if let withinNewest, withinNewest > 0 {
+                return try String.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id FROM (
+                            SELECT id, isHydrated FROM messages
+                            WHERE categorySlug != 'quarantine'
+                              AND mailbox != 'Junk'
+                            ORDER BY receivedAt DESC, syncSeq DESC
+                            LIMIT ?
+                        )
+                        WHERE isHydrated = 0
+                        LIMIT ?
+                        """,
+                    arguments: [withinNewest, limit]
+                )
+            }
+            return try String.fetchAll(
                 db,
                 sql: """
                     SELECT id FROM messages
                     WHERE isHydrated = 0
                       AND categorySlug != 'quarantine'
                       AND mailbox != 'Junk'
-                    ORDER BY receivedAt DESC
+                    ORDER BY receivedAt DESC, syncSeq DESC
                     LIMIT ?
                     """,
                 arguments: [limit]
@@ -873,7 +1020,7 @@ public final class MailStore: Sendable {
                 if priorityOnly {
                     sql = """
                         SELECT \(Self.rowProjectionColumns) FROM messages
-                        WHERE mailbox = 'INBOX' AND isHydrated = 1 AND priority = 'urgent' AND categorySlug != 'quarantine'
+                        WHERE mailbox = 'INBOX' AND priority = 'urgent' AND categorySlug != 'quarantine'
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
                         """
@@ -889,7 +1036,7 @@ public final class MailStore: Sendable {
                     } else {
                         sql = """
                             SELECT \(Self.rowProjectionColumns) FROM messages
-                            WHERE mailbox = 'INBOX' AND isHydrated = 1 AND categorySlug = ?
+                            WHERE mailbox = 'INBOX' AND categorySlug = ?
                             ORDER BY receivedAt DESC, syncSeq DESC
                             LIMIT ?
                             """
@@ -898,7 +1045,7 @@ public final class MailStore: Sendable {
                 } else {
                     sql = """
                         SELECT \(Self.rowProjectionColumns) FROM messages
-                        WHERE mailbox = 'INBOX' AND isHydrated = 1 AND categorySlug != 'quarantine'
+                        WHERE mailbox = 'INBOX' AND categorySlug != 'quarantine'
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
                         """
@@ -1012,7 +1159,7 @@ public final class MailStore: Sendable {
             if priorityOnly {
                 sql = """
                     SELECT \(Self.messageWithoutHTMLColumns) FROM messages
-                    WHERE mailbox = 'INBOX' AND isHydrated = 1 AND priority = 'urgent' AND categorySlug != 'quarantine'
+                    WHERE mailbox = 'INBOX' AND priority = 'urgent' AND categorySlug != 'quarantine'
                     ORDER BY receivedAt DESC, syncSeq DESC
                     LIMIT ?
                     """
@@ -1028,7 +1175,7 @@ public final class MailStore: Sendable {
                 } else {
                     sql = """
                         SELECT \(Self.messageWithoutHTMLColumns) FROM messages
-                        WHERE mailbox = 'INBOX' AND isHydrated = 1 AND categorySlug = ?
+                        WHERE mailbox = 'INBOX' AND categorySlug = ?
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
                         """
@@ -1037,7 +1184,7 @@ public final class MailStore: Sendable {
             } else {
                 sql = """
                     SELECT \(Self.messageWithoutHTMLColumns) FROM messages
-                    WHERE mailbox = 'INBOX' AND isHydrated = 1 AND categorySlug != 'quarantine'
+                    WHERE mailbox = 'INBOX' AND categorySlug != 'quarantine'
                     ORDER BY receivedAt DESC, syncSeq DESC
                     LIMIT ?
                     """
@@ -1641,7 +1788,7 @@ public final class MailStore: Sendable {
                 sql: """
                     SELECT categorySlug, MAX(receivedAt) AS latest
                     FROM messages
-                    WHERE mailbox = 'INBOX' AND isHydrated = 1 AND categorySlug != 'quarantine'
+                    WHERE mailbox = 'INBOX' AND categorySlug != 'quarantine'
                     GROUP BY categorySlug
                     """
             )
@@ -1663,7 +1810,7 @@ public final class MailStore: Sendable {
                 db,
                 sql: """
                     SELECT MAX(receivedAt) FROM messages
-                    WHERE mailbox = 'INBOX' AND isHydrated = 1 AND priority = 'urgent' AND categorySlug != 'quarantine'
+                    WHERE mailbox = 'INBOX' AND priority = 'urgent' AND categorySlug != 'quarantine'
                     """
             ) {
                 result[Self.priorityBucketKey] = urgentDate.timeIntervalSince1970
@@ -1761,7 +1908,7 @@ public final class MailStore: Sendable {
                     db,
                     sql: """
                         SELECT \(Self.rowProjectionColumns) FROM messages
-                        WHERE mailbox = 'INBOX' AND isHydrated = 1 AND isUnreadFlag = 1
+                        WHERE mailbox = 'INBOX' AND isUnreadFlag = 1
                           AND priority = 'urgent' AND categorySlug = ?
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
@@ -1773,7 +1920,7 @@ public final class MailStore: Sendable {
                     db,
                     sql: """
                         SELECT \(Self.rowProjectionColumns) FROM messages
-                        WHERE mailbox = 'INBOX' AND isHydrated = 1 AND isUnreadFlag = 1
+                        WHERE mailbox = 'INBOX' AND isUnreadFlag = 1
                           AND priority = 'urgent' AND categorySlug != 'quarantine'
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
@@ -1804,7 +1951,7 @@ public final class MailStore: Sendable {
                     db,
                     sql: """
                         SELECT COUNT(*) FROM messages
-                        WHERE mailbox = 'INBOX' AND isHydrated = 1
+                        WHERE mailbox = 'INBOX'
                           AND categorySlug = ? AND receivedAt > ?
                         """,
                     arguments: [cat.slug, cutoffDate]

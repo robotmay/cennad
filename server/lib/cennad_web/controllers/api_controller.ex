@@ -194,27 +194,119 @@ defmodule CennadWeb.ApiController do
     user_id = user.id
     since_seq = parse_non_neg_int(params["since_seq"], 0)
     limit = parse_non_neg_int(params["limit"], 250) |> min(500)
+    initial_limit = parse_pos_int(params["initial_limit"])
+    window_days = parse_pos_int(params["window_days"])
 
     categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
-    changes = Mail.list_changes_since(user_id, since_seq, limit: limit)
     fresh_user = Accounts.get_user(user_id)
 
-    has_more = length(changes) == limit and changes != []
+    if since_seq == 0 and (initial_limit != nil or window_days != nil) do
+      eff_limit = min(initial_limit || 500, 500)
 
-    next_cursor =
-      cond do
-        has_more -> List.last(changes).sync_seq
-        changes != [] -> max(List.last(changes).sync_seq, fresh_user.next_sync_seq)
-        true -> max(since_seq, fresh_user.next_sync_seq)
+      {window_msgs, has_older} =
+        Mail.list_initial_window(user_id, limit: eff_limit, window_days: window_days)
+
+      json(conn, %{
+        sync_seq: fresh_user.next_sync_seq,
+        has_more: false,
+        has_older_on_server: has_older,
+        messages: Enum.map(window_msgs, &Ingest.serialize_message_metadata(&1, categories_map)),
+        categories: Mail.list_categories(user_id) |> Enum.map(&serialize_category/1),
+        accounts: Mail.list_mail_accounts(user_id) |> Enum.map(&serialize_account/1),
+        preferences: Accounts.get_preferences(user_id)
+      })
+    else
+      changes = Mail.list_changes_since(user_id, since_seq, limit: limit)
+
+      has_more = length(changes) == limit and changes != []
+
+      next_cursor =
+        cond do
+          has_more -> List.last(changes).sync_seq
+          changes != [] -> max(List.last(changes).sync_seq, fresh_user.next_sync_seq)
+          true -> max(since_seq, fresh_user.next_sync_seq)
+        end
+
+      json(conn, %{
+        sync_seq: next_cursor,
+        has_more: has_more,
+        messages: Enum.map(changes, &Ingest.serialize_message_metadata(&1, categories_map)),
+        categories: Mail.list_categories(user_id) |> Enum.map(&serialize_category/1),
+        accounts: Mail.list_mail_accounts(user_id) |> Enum.map(&serialize_account/1),
+        preferences: Accounts.get_preferences(user_id)
+      })
+    end
+  end
+
+  def older_messages(conn, params) do
+    user_id = conn.assigns.user_id
+    limit = parse_non_neg_int(params["limit"], 100) |> max(1) |> min(250)
+
+    before_dt =
+      case params["before_date"] do
+        raw when is_binary(raw) ->
+          case DateTime.from_iso8601(raw) do
+            {:ok, dt, _} -> dt
+            _ -> nil
+          end
+
+        _ ->
+          nil
       end
 
+    if is_nil(before_dt) do
+      conn |> put_status(:bad_request) |> json(%{error: "invalid_before_date"})
+    else
+      categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+
+      cat_id =
+        case params["category_slug"] do
+          slug when is_binary(slug) and slug != "" ->
+            case Mail.get_category_by_slug(user_id, slug) do
+              %{id: id} -> id
+              _ -> nil
+            end
+
+          _ ->
+            nil
+        end
+
+      mailbox =
+        case params["mailbox"] do
+          m when m in ["INBOX", "Sent", "Archive", "Trash", "Junk"] -> m
+          _ -> nil
+        end
+
+      {msgs, has_more} =
+        Mail.list_older_messages(user_id, before_dt,
+          limit: limit,
+          mailbox: mailbox,
+          category_id: cat_id
+        )
+
+      json(conn, %{
+        messages: Enum.map(msgs, &Ingest.serialize_message_metadata(&1, categories_map)),
+        has_more: has_more
+      })
+    end
+  end
+
+  def search_messages(conn, params) do
+    user_id = conn.assigns.user_id
+    query = String.trim(to_string(params["query"] || ""))
+    limit = parse_non_neg_int(params["limit"], 40) |> max(1) |> min(50)
+
+    mailbox =
+      case params["mailbox"] do
+        m when m in ["inbox", "sent", "archive", "trash"] -> m
+        _ -> "inbox"
+      end
+
+    categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+    {:ok, msgs} = Ingest.search_messages_remote(user_id, query, limit: limit, mailbox: mailbox)
+
     json(conn, %{
-      sync_seq: next_cursor,
-      has_more: has_more,
-      messages: Enum.map(changes, &Ingest.serialize_message_metadata(&1, categories_map)),
-      categories: Mail.list_categories(user_id) |> Enum.map(&serialize_category/1),
-      accounts: Mail.list_mail_accounts(user_id) |> Enum.map(&serialize_account/1),
-      preferences: Accounts.get_preferences(user_id)
+      messages: Enum.map(msgs, &Ingest.serialize_message_metadata(&1, categories_map))
     })
   end
 
@@ -1095,6 +1187,17 @@ defmodule CennadWeb.ApiController do
       updated_at: pb.updated_at
     }
   end
+
+  defp parse_pos_int(val) when is_integer(val) and val > 0, do: val
+
+  defp parse_pos_int(val) when is_binary(val) do
+    case Integer.parse(String.trim(val)) do
+      {n, ""} when n > 0 -> n
+      _ -> nil
+    end
+  end
+
+  defp parse_pos_int(_), do: nil
 
   defp parse_non_neg_int(val, _default) when is_integer(val) and val >= 0, do: val
 

@@ -979,6 +979,8 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
           1
         )
 
+      base_dt = ~U[2026-12-01 00:00:00Z]
+
       for uid <- 1..310 do
         {:ok, _} =
           Mail.upsert_message_metadata(page_user_id, %{
@@ -986,6 +988,7 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
             mailbox: "INBOX",
             uid: uid,
             uid_validity: 1,
+            internal_date: DateTime.add(base_dt, uid * 60, :second),
             flags: [],
             triage_status: "triaged",
             encrypted_envelope: %{"subject" => "Bulk ##{uid}", "from_address" => "a@b.org"}
@@ -1025,6 +1028,177 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
         |> Enum.sort()
 
       assert all_uids == Enum.to_list(1..310)
+
+      # 11. Windowed `/api/v1/sync?since_seq=0&initial_limit=50` + `/api/v1/messages/older`
+      win =
+        base_conn
+        |> auth_conn(page_token)
+        |> get("/api/v1/sync?since_seq=0&initial_limit=50")
+        |> json_response(200)
+
+      assert win["has_more"] == false
+      assert win["has_older_on_server"] == true
+      assert length(win["messages"]) == 50
+
+      oldest_dt = List.last(win["messages"])["internal_date"]
+
+      older_page =
+        base_conn
+        |> auth_conn(page_token)
+        |> get("/api/v1/messages/older?before_date=#{URI.encode_www_form(oldest_dt)}&limit=50")
+        |> json_response(200)
+
+      assert length(older_page["messages"]) == 50
+      assert older_page["has_more"] == true
+
+      assert MapSet.disjoint?(
+               MapSet.new(win["messages"], & &1["id"]),
+               MapSet.new(older_page["messages"], & &1["id"])
+             )
+    end
+
+    test "age-capped backfill fetches headers-only for old UIDs and remote IMAP search discovers un-backfilled mail",
+         %{conn: base_conn} do
+      {user_id, token} = register_user(base_conn, "scaling@cennad.wales")
+      on_exit(fn -> Runtime.stop_user(user_id) end)
+
+      very_old_date =
+        DateTime.utc_now()
+        |> DateTime.add(-300 * 86_400, :second)
+        |> Calendar.strftime("%d-%b-%Y %H:%M:%S +0000")
+
+      recent_date =
+        DateTime.utc_now()
+        |> DateTime.add(-2 * 86_400, :second)
+        |> Calendar.strftime("%d-%b-%Y %H:%M:%S +0000")
+
+      old_raw =
+        "From: Archive Bot <archive@legacy.org>\r\nSubject: Ancient Receipt 2025\r\n\r\n" <>
+          "Your rare-obsidian-voucher code is OBS-9988."
+
+      recent_raw =
+        "From: Mair <mair@studio.wales>\r\nSubject: Today Check-in\r\n\r\nShwmae, ready for lunch?"
+
+      {:ok, imap} =
+        FakeImapServer.start_link(
+          username: "scaling@cennad.wales",
+          password: "scaling-imap-password",
+          messages: %{
+            "INBOX" => [
+              %{uid: 1, flags: [], internal_date: very_old_date, parts: %{}, raw: old_raw},
+              %{uid: 2, flags: [], internal_date: recent_date, parts: %{}, raw: recent_raw}
+            ],
+            "Junk" => [],
+            "Sent" => [],
+            "Archive" => [],
+            "Trash" => []
+          }
+        )
+
+      imap_port = FakeImapServer.port(imap)
+
+      base_conn
+      |> auth_conn(token)
+      |> put("/api/v1/preferences", %{"llm" => %{"mode" => "disabled"}})
+      |> json_response(200)
+
+      prev_tr = Application.get_env(:cennad, :imap_transport)
+      Application.put_env(:cennad, :imap_transport, Transport.TCP)
+
+      try do
+        acc_resp =
+          base_conn
+          |> auth_conn(token)
+          |> post("/api/v1/accounts", %{
+            "label" => "ScaleBox",
+            "email_address" => "scaling@cennad.wales",
+            "imap_host" => "127.0.0.1",
+            "imap_port" => imap_port,
+            "smtp_host" => "127.0.0.1",
+            "smtp_port" => 2525,
+            "password" => "scaling-imap-password"
+          })
+          |> json_response(201)
+
+        acc_id = acc_resp["account"]["id"]
+
+        {:ok, ws} = Phoenix.ChannelTest.connect(UserSocket, %{"token" => token})
+        {:ok, _, _chan} = subscribe_and_join(ws, MailChannel, "user:#{user_id}")
+
+        drain_account_status_pushes()
+
+        base_conn
+        |> auth_conn(token)
+        |> post("/api/v1/accounts/#{acc_id}/backfill", %{})
+        |> json_response(202)
+
+        assert_push "account_status_changed",
+                    %{account_id: ^acc_id, backfill_status: "running"},
+                    4_000
+
+        assert_push "account_status_changed",
+                    %{account_id: ^acc_id, backfill_status: "completed"},
+                    4_000
+
+        cmds = FakeImapServer.recorded_commands(imap)
+
+        # Older UID 1 (300d > 90d cap) MUST be fetched with BODY.PEEK[HEADER], NEVER BODY.PEEK[]!
+        assert Enum.any?(cmds, fn c ->
+                 String.contains?(c, "UID FETCH 1 ") and String.contains?(c, "BODY.PEEK[HEADER]")
+               end)
+
+        refute Enum.any?(cmds, fn c ->
+                 String.contains?(c, "UID FETCH 1 ") and String.contains?(c, "BODY.PEEK[]")
+               end)
+
+        # Recent UID 2 (2d <= 90d cap) fetched with BODY.PEEK[]
+        assert Enum.any?(cmds, fn c ->
+                 String.contains?(c, "UID FETCH 2 ") and String.contains?(c, "BODY.PEEK[]")
+               end)
+
+        # Now add an un-backfilled historical email on IMAP (UID 99) and verify POST /messages/search finds & hydrates it!
+        FakeImapServer.push_new_message(
+          imap,
+          "INBOX",
+          99,
+          "From: Museum <curator@amgueddfa.wales>\r\nSubject: Archived Artifact\r\n\r\nIncludes rare-obsidian-voucher inside body."
+        )
+
+        # Delete UID 1 from Postgres to verify search discovers BOTH un-backfilled UID 99 and re-discovers UID 1
+        Repo.delete_all(
+          from(m in Cennad.Mail.Message, where: m.account_id == ^acc_id and m.uid == 1),
+          user_id: user_id
+        )
+
+        search_res =
+          base_conn
+          |> auth_conn(token)
+          |> post("/api/v1/messages/search", %{"query" => "rare-obsidian-voucher", "limit" => 20})
+          |> json_response(200)
+
+        found_uids = Enum.map(search_res["messages"], & &1["uid"]) |> Enum.sort()
+        assert found_uids == [1, 99]
+
+        uid99_msg = Enum.find(search_res["messages"], &(&1["uid"] == 99))
+        assert uid99_msg["triage_status"] == "search_discovered"
+
+        {:ok, _} =
+          Runtime.ensure_account_started(user_id, Mail.get_mail_account(user_id, acc_id),
+            transport: Transport.TCP
+          )
+
+        hydrated =
+          base_conn
+          |> auth_conn(token)
+          |> post("/api/v1/messages/hydrate", %{"message_ids" => [uid99_msg["id"]]})
+          |> json_response(200)
+
+        assert hd(hydrated["hydrated"])["text_plain"] =~ "rare-obsidian-voucher"
+      after
+        if prev_tr,
+          do: Application.put_env(:cennad, :imap_transport, prev_tr),
+          else: Application.delete_env(:cennad, :imap_transport)
+      end
     end
   end
 

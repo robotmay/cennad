@@ -73,6 +73,9 @@ public final class SyncEngine {
     public var blockingRules: [BlockingRuleDTO] = []
     public var playbook: TriagePlaybookDTO?
     public var isSyncing: Bool = false
+    public var isSearchingServer: Bool = false
+    public var isLoadingOlderFromServer: Bool = false
+    public var hasOlderMessagesOnServer: Bool = false
     public var syncStatusMessage: String? = nil
     public var lastErrorMessage: String?
     public var contactsAuthorizationState: ContactsAuthorizationState = .notDetermined
@@ -109,6 +112,59 @@ public final class SyncEngine {
     private var wsTask: Task<Void, Never>?
     @ObservationIgnored
     private var backfillPollTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var serverSearchTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var lastServerSearchQuery: String = ""
+    @ObservationIgnored
+    private var serverSearchMatchedRows: [MessageListRow] = []
+
+    public static var defaultLocalSyncWindowLimit: Int {
+        #if os(iOS)
+        return 500
+        #else
+        return 2_000
+        #endif
+    }
+
+    public static var defaultAutoHydrateLimit: Int {
+        #if os(iOS)
+        return 150
+        #else
+        return 500
+        #endif
+    }
+
+    /// Maximum metadata rows fetched on initial sign-in (`0` = full archive on Mac).
+    public var localSyncWindowLimit: Int {
+        get {
+            if let raw = store.localSetting(forKey: "sync_window_limit"), let n = Int(raw), n >= 0 {
+                return n
+            }
+            return Self.defaultLocalSyncWindowLimit
+        }
+        set {
+            let clean = max(0, newValue)
+            try? store.setLocalSetting(String(clean), forKey: "sync_window_limit")
+        }
+    }
+
+    /// Maximum recent non-junk bodies auto-hydrated in the background (`0` = hydrate all synced).
+    public var autoHydrateLimit: Int {
+        get {
+            if let raw = store.localSetting(forKey: "auto_hydrate_limit"), let n = Int(raw), n >= 0 {
+                return n
+            }
+            if localSyncWindowLimit == 0 {
+                return 0
+            }
+            return Self.defaultAutoHydrateLimit
+        }
+        set {
+            let clean = max(0, newValue)
+            try? store.setLocalSetting(String(clean), forKey: "auto_hydrate_limit")
+        }
+    }
 
     public var isAuthenticated: Bool {
         authToken != nil && currentUser != nil
@@ -136,6 +192,7 @@ public final class SyncEngine {
         self.authToken = credentials.loadToken(forServer: serverURLString)
         if self.authToken != nil {
             self.currentUser = try? store.loadCachedUser()
+            self.hasOlderMessagesOnServer = store.localSetting(forKey: "has_older_on_server") == "1"
         }
         self.contactsAuthorizationState = contactsBridge.authorizationState
         reloadFromLocalStore()
@@ -235,6 +292,13 @@ public final class SyncEngine {
     public func logout() throws {
         wsTask?.cancel()
         wsTask = nil
+        serverSearchTask?.cancel()
+        serverSearchTask = nil
+        serverSearchMatchedRows = []
+        lastServerSearchQuery = ""
+        isSearchingServer = false
+        isLoadingOlderFromServer = false
+        hasOlderMessagesOnServer = false
         backfillPollTask?.cancel()
         backfillPollTask = nil
         watermarkSyncTask?.cancel()
@@ -324,16 +388,23 @@ public final class SyncEngine {
             await syncBlindContactsIfNeeded(client: client, token: token)
         }
 
-        // 3. Page delta sync from last local cursor (writing off-MainActor so large delta batches never stall UI)
+        // 3. Page delta sync from last local cursor (windowed on fresh login unless full archive is selected)
         let storeRef = self.store
         var cursor = try store.lastSyncSeq()
         var hasMore = true
         var syncedHeadersCount = 0
+        let windowLimit = localSyncWindowLimit
         while hasMore {
             syncStatusMessage = syncedHeadersCount == 0
                 ? "Syncing…"
                 : "Syncing (\(syncedHeadersCount))"
-            let delta = try await client.syncDelta(token: token, sinceSeq: cursor)
+            let isWindowedInitial = (cursor == 0 && windowLimit > 0)
+            let delta = try await client.syncDelta(
+                token: token,
+                sinceSeq: cursor,
+                limit: isWindowedInitial ? min(windowLimit, 500) : 250,
+                initialLimit: isWindowedInitial ? windowLimit : nil
+            )
             let cats = delta.categories
             let deltaAccounts = delta.accounts
             let prefs = delta.preferences
@@ -349,6 +420,11 @@ public final class SyncEngine {
                 }
                 try storeRef.upsertMessagesFromWire(wireMsgs, newSyncSeq: nextSeq)
             }.value
+            if isWindowedInitial {
+                let older = delta.hasOlderOnServer ?? false
+                self.hasOlderMessagesOnServer = older
+                try? store.setLocalSetting(older ? "1" : "0", forKey: "has_older_on_server")
+            }
             syncedHeadersCount += wireMsgs.count
             cursor = delta.syncSeq
             hasMore = delta.hasMore && !delta.messages.isEmpty
@@ -358,13 +434,19 @@ public final class SyncEngine {
             reloadFromLocalStore()
         }
 
-        // 4. Hydrate missing non-junk messages in fast 12-message micro-batches off-MainActor so
-        // HTML parsing, FTS5 indexing, and SQLite writes never block UI responsiveness!
+        // 4. Hydrate missing recent non-junk messages in fast 12-message micro-batches off-MainActor
+        //    (capped by `autoHydrateLimit` so 100k mailboxes never exhaust iPhone storage)
         var lastUIReload = Date.distantPast
         var hydratedTotal = 0
+        let hydrateCap = autoHydrateLimit
         while true {
+            if hydrateCap > 0 && hydratedTotal >= hydrateCap { break }
+            let batchLimit = hydrateCap > 0 ? min(12, hydrateCap - hydratedTotal) : 12
             let missingIds = try await Task.detached(priority: .utility) {
-                try storeRef.unhydratedNonJunkMessageIds(limit: 12)
+                try storeRef.unhydratedNonJunkMessageIds(
+                    limit: batchLimit,
+                    withinNewest: hydrateCap > 0 ? hydrateCap : nil
+                )
             }.value
             if missingIds.isEmpty { break }
             syncStatusMessage = hydratedTotal == 0
@@ -386,6 +468,15 @@ public final class SyncEngine {
                 lastErrorMessage = error.localizedDescription
                 break
             }
+        }
+
+        // 5. Prune cold read/unflagged cache beyond local window caps on bounded devices
+        if windowLimit > 0 {
+            let maxMeta = max(windowLimit * 2, 1_000)
+            let maxBodies = hydrateCap > 0 ? max(hydrateCap * 2, 300) : 0
+            try? await Task.detached(priority: .utility) {
+                try storeRef.pruneColdCache(maxMetadataRows: maxMeta, maxHydratedBodies: maxBodies)
+            }.value
         }
 
         // Seed initial "last viewed" baseline after a brand-new sign-in finishes downloading initial history
@@ -1300,6 +1391,122 @@ public final class SyncEngine {
         reloadFromLocalStore()
     }
 
+    public func handleSearchQueryChanged() {
+        resetPaginationAndReload()
+        serverSearchTask?.cancel()
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else {
+            isSearchingServer = false
+            lastServerSearchQuery = ""
+            serverSearchMatchedRows = []
+            reloadMessageWindowOnly()
+            return
+        }
+        serverSearchMatchedRows = []
+        serverSearchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self else { return }
+            await self.executeServerSearch(trimmed)
+        }
+    }
+
+    public func triggerServerSearchNow() {
+        serverSearchTask?.cancel()
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return }
+        serverSearchTask = Task { @MainActor [weak self] in
+            await self?.executeServerSearch(trimmed)
+        }
+    }
+
+    public func executeServerSearch(_ query: String) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2,
+              trimmed != lastServerSearchQuery,
+              let token = currentToken,
+              let client = try? makeClient() else { return }
+
+        isSearchingServer = true
+        defer { isSearchingServer = false }
+
+        let mailboxParam: String = {
+            switch selectedMailboxScope {
+            case .inbox: return "inbox"
+            case .sent: return "sent"
+            case .archive: return "archive"
+            case .trash: return "trash"
+            }
+        }()
+
+        do {
+            let found = try await client.searchMessages(
+                token: token,
+                query: trimmed,
+                mailbox: mailboxParam,
+                limit: 40
+            )
+            guard !Task.isCancelled,
+                  searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+
+            let storeRef = self.store
+            let foundRows = try await Task.detached(priority: .utility) {
+                try storeRef.upsertSearchDiscoveredMessages(found)
+                return try storeRef.listMessageRows(matchingIds: found.map(\.id))
+            }.value
+
+            lastServerSearchQuery = trimmed
+            serverSearchMatchedRows = foundRows
+            reloadMessageWindowOnly()
+        } catch {
+            // Preserve local FTS5 results seamlessly if offline
+        }
+    }
+
+    public func loadOlderMessagesFromServer() async {
+        guard !isLoadingOlderFromServer,
+              hasOlderMessagesOnServer,
+              let token = currentToken,
+              let client = try? makeClient() else { return }
+
+        isLoadingOlderFromServer = true
+        defer { isLoadingOlderFromServer = false }
+
+        let beforeDate = (try? store.oldestMessageDate(
+            mailboxScope: selectedMailboxScope,
+            categorySlug: selectedCategorySlug
+        )) ?? Date()
+
+        let mailboxParam: String? = {
+            switch selectedMailboxScope {
+            case .inbox: return nil
+            case .sent: return "Sent"
+            case .archive: return "Archive"
+            case .trash: return "Trash"
+            }
+        }()
+
+        do {
+            let res = try await client.fetchOlderMessages(
+                token: token,
+                beforeDate: beforeDate,
+                limit: 100,
+                mailbox: mailboxParam,
+                categorySlug: selectedCategorySlug
+            )
+            let storeRef = self.store
+            let fetchedMsgs = res.messages
+            try await Task.detached(priority: .utility) {
+                try storeRef.upsertMessagesFromWire(fetchedMsgs, newSyncSeq: nil)
+            }.value
+            hasOlderMessagesOnServer = res.hasMore
+            try? store.setLocalSetting(res.hasMore ? "1" : "0", forKey: "has_older_on_server")
+            currentListLimit += fetchedMsgs.count
+            reloadFromLocalStore()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
     public func loadMoreMessages() {
         guard hasMoreMessages else { return }
         currentListLimit += listPageSize
@@ -1490,10 +1697,15 @@ public final class SyncEngine {
                 groupByThread: threaded,
                 limit: limit
             ) {
-                messageRows = page.rows
+                var combined = page.rows
+                var seenIds = Set(combined.map(\.id))
+                for remoteRow in serverSearchMatchedRows where seenIds.insert(remoteRow.id).inserted {
+                    combined.append(remoteRow)
+                }
+                messageRows = combined
                 hasMoreMessages = page.hasMore
             } else {
-                messageRows = []
+                messageRows = serverSearchMatchedRows
                 hasMoreMessages = false
             }
         } else {

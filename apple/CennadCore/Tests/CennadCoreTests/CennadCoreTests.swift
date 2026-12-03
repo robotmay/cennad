@@ -149,9 +149,11 @@ struct CennadCoreTests {
 
         try store.upsertMessagesFromWire([inboxMsg, spamMsg], newSyncSeq: 2)
 
-        // Unhydrated non-junk messages MUST NOT appear in inbox list or non-junk badge counts until fully downloaded!
-        #expect(try store.listMessages().isEmpty)
-        #expect(try store.sidebarCounts().nonJunk == 0)
+        // Unhydrated non-junk metadata appears immediately for browsing, while quarantine is excluded
+        // from auto-hydration and non-junk sidebar counts!
+        #expect(try store.listMessages().count == 1)
+        #expect(try store.sidebarCounts().nonJunk == 1)
+        #expect(try store.sidebarCounts().byCategory["quarantine"] == 1)
 
         // Only non-junk message should be queued for automatic body hydration
         let unhydrated = try store.unhydratedNonJunkMessageIds()
@@ -728,6 +730,14 @@ struct CennadCoreTests {
         let sentMatches = aliceEngine.messageRows.filter { $0.cleanSubject == "E2E Outbound Reply" }
         #expect(sentMatches.count == 1)
         aliceEngine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+
+        // Flow 5c: Hybrid local + IMAP server search
+        aliceEngine.searchQuery = "Order #1042"
+        aliceEngine.handleSearchQueryChanged()
+        await aliceEngine.executeServerSearch("Order #1042")
+        #expect(aliceEngine.messageRows.contains(where: { $0.cleanSubject == "Order #1042 Confirmed" }))
+        aliceEngine.searchQuery = ""
+        aliceEngine.handleSearchQueryChanged()
 
         // Flow 6: Cross-tenant safety over live HTTP
         try await bobEngine.performFullSync()
@@ -1342,5 +1352,42 @@ struct CennadCoreTests {
         #expect(lines[9].isAttributionOrSeparator == true)
         #expect(lines[10].quoteDepth == 1)
         #expect(lines[12].quoteDepth == 1)
+    }
+
+    @Test("Capped auto-hydration window & cold cache pruning preserve unread/flagged mail")
+    func autoHydrateCapAndColdCachePruning() throws {
+        let store = try MailStore()
+        try store.bindToUser("user-cap")
+
+        var wire: [MessageWireDTO] = []
+        var hydrated: [HydratedBodyDTO] = []
+        let formatter = ISO8601DateFormatter()
+        for i in 1...10 {
+            var dto = sampleWireMessage(
+                id: "m-cap-\(i)",
+                uid: Int64(i),
+                subject: "Msg \(i)",
+                flags: i <= 7 ? ["\\Seen"] : [],
+                syncSeq: Int64(i)
+            )
+            dto.internalDate = formatter.string(from: Date(timeIntervalSince1970: Double(1_700_000_000 + i * 60)))
+            wire.append(dto)
+            if i <= 8 {
+                hydrated.append(HydratedBodyDTO(messageId: "m-cap-\(i)", textPlain: "Body \(i)", htmlSanitized: "<p>Body \(i)</p>"))
+            }
+        }
+        try store.upsertMessagesFromWire(wire, newSyncSeq: 10)
+        try store.saveHydratedBodies(hydrated)
+
+        // Only newest 5 non-junk messages considered for auto-hydration (m-cap-9 and m-cap-10)
+        let cappedIds = try store.unhydratedNonJunkMessageIds(limit: 12, withinNewest: 5)
+        #expect(Set(cappedIds) == Set(["m-cap-10", "m-cap-9"]))
+
+        // Prune cold bodies down to newest 4 hydrated (read m-cap-1..4 lose bodies, unread/new kept)
+        try store.pruneColdCache(maxMetadataRows: 6, maxHydratedBodies: 4)
+        let oldest = try store.getMessage(id: "m-cap-1")
+        #expect(oldest == nil) // Evicted cold read metadata beyond maxMetadataRows: 6
+        let newest = try store.getMessage(id: "m-cap-10")
+        #expect(newest != nil)
     }
 }

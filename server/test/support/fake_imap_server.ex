@@ -271,6 +271,47 @@ defmodule Cennad.FakeImapServer do
         :ok = :gen_tcp.send(sock, ["* SEARCH #{uids}\r\n", "#{tag} OK UID SEARCH completed\r\n"])
         {:cont, sess}
 
+      match = Regex.run(~r/^UID SEARCH SINCE ([0-9]{1,2}-[A-Za-z]{3}-[0-9]{4})$/i, rest) ->
+        [_, date_str] = match
+        cutoff = Cennad.MIME.parse_imap_internaldate("#{date_str} 00:00:00 +0000")
+        msgs = Map.get(cfg.mailboxes, sess.selected, [])
+
+        uids =
+          msgs
+          |> Enum.filter(fn m ->
+            idate_str = Map.get(m, :internal_date, "01-Dec-2026 11:30:00 +0000")
+            msg_dt = Cennad.MIME.parse_imap_internaldate(idate_str)
+            is_nil(cutoff) or is_nil(msg_dt) or DateTime.compare(msg_dt, cutoff) != :lt
+          end)
+          |> Enum.map(& &1.uid)
+          |> Enum.join(" ")
+
+        search_line = if uids == "", do: "* SEARCH\r\n", else: "* SEARCH #{uids}\r\n"
+        :ok = :gen_tcp.send(sock, [search_line, "#{tag} OK UID SEARCH completed\r\n"])
+        {:cont, sess}
+
+      match = Regex.run(~r/^UID SEARCH TEXT (?:"((?:[^"\\]|\\.)*)"|(\S+))$/i, rest) ->
+        needle =
+          case match do
+            [_, quoted] -> quoted |> String.replace("\\\"", "\"") |> String.replace("\\\\", "\\")
+            [_, "", bare] -> bare
+          end
+          |> String.downcase()
+
+        msgs = Map.get(cfg.mailboxes, sess.selected, [])
+
+        uids =
+          msgs
+          |> Enum.filter(fn m ->
+            String.contains?(String.downcase(m.raw || ""), needle)
+          end)
+          |> Enum.map(& &1.uid)
+          |> Enum.join(" ")
+
+        search_line = if uids == "", do: "* SEARCH\r\n", else: "* SEARCH #{uids}\r\n"
+        :ok = :gen_tcp.send(sock, [search_line, "#{tag} OK UID SEARCH completed\r\n"])
+        {:cont, sess}
+
       match = Regex.run(~r/^UID FETCH ([0-9,:]+)\s+\((.+)\)\z/i, rest) ->
         [_, uid_set, items_str] = match
         wanted = parse_uid_set(uid_set)
@@ -312,8 +353,10 @@ defmodule Cennad.FakeImapServer do
                   [h] -> h <> "\r\n\r\n"
                 end
 
+              idate = Map.get(m, :internal_date, "01-Dec-2026 11:30:00 +0000")
+
               head =
-                "* #{seq} FETCH (UID #{m.uid} FLAGS (#{flags}) BODY[HEADER] {#{byte_size(hdr)}}\r\n"
+                "* #{seq} FETCH (UID #{m.uid} FLAGS (#{flags}) RFC822.SIZE #{byte_size(m.raw)} INTERNALDATE \"#{idate}\" BODY[HEADER] {#{byte_size(hdr)}}\r\n"
 
               :ok = :gen_tcp.send(sock, [head, hdr, ")\r\n"])
 
