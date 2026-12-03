@@ -478,47 +478,8 @@ private struct AISortingSettingsSections: View {
                 .onChange(of: provider) { _, newProv in
                     if newProv == "anthropic" && (baseUrl.isEmpty || baseUrl == "https://api.openai.com/v1") {
                         baseUrl = "https://api.anthropic.com/v1"
-                        if model.isEmpty || model == "gpt-4o-mini" {
-                            model = "claude-haiku-4-5"
-                        }
                     } else if newProv == "openai_compatible" && baseUrl == "https://api.anthropic.com/v1" {
                         baseUrl = "https://api.openai.com/v1"
-                        if model == "claude-haiku-4-5" {
-                            model = "gpt-4o-mini"
-                        }
-                    }
-                }
-
-                Menu("Fill Preset…") {
-                    Button("OpenAI (gpt-4o-mini)") {
-                        provider = "openai_compatible"
-                        baseUrl = "https://api.openai.com/v1"
-                        model = "gpt-4o-mini"
-                        embeddingModel = "text-embedding-3-small"
-                    }
-                    Button("Anthropic (claude-haiku-4-5)") {
-                        provider = "anthropic"
-                        baseUrl = "https://api.anthropic.com/v1"
-                        model = "claude-haiku-4-5"
-                        embeddingModel = ""
-                    }
-                    Button("OpenRouter (google/gemini-2.5-flash)") {
-                        provider = "openai_compatible"
-                        baseUrl = "https://openrouter.ai/api/v1"
-                        model = "google/gemini-2.5-flash"
-                        embeddingModel = ""
-                    }
-                    Button("Mistral (mistral-small-latest)") {
-                        provider = "openai_compatible"
-                        baseUrl = "https://api.mistral.ai/v1"
-                        model = "mistral-small-latest"
-                        embeddingModel = "mistral-embed"
-                    }
-                    Button("Groq (llama-3.3-70b-versatile)") {
-                        provider = "openai_compatible"
-                        baseUrl = "https://api.groq.com/openai/v1"
-                        model = "llama-3.3-70b-versatile"
-                        embeddingModel = ""
                     }
                 }
 
