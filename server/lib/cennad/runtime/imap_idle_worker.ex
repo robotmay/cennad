@@ -205,8 +205,10 @@ defmodule Cennad.Runtime.ImapIdleWorker do
       {:ok, client, uids} ->
         sorted_new = uids |> Enum.filter(&(&1 > state.last_uid)) |> Enum.sort()
 
+        was_initial_connect? = state.last_uid == 0
+
         new_uids =
-          if state.last_uid == 0 and length(sorted_new) > @initial_backfill_limit do
+          if was_initial_connect? and length(sorted_new) > @initial_backfill_limit do
             Enum.take(sorted_new, -@initial_backfill_limit)
           else
             sorted_new
@@ -215,7 +217,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
         state =
           if sorted_new != [] do
             max_uid = List.last(sorted_new)
-            if new_uids != [], do: emit_new_uids(state, new_uids)
+            if new_uids != [], do: emit_new_uids(state, new_uids, was_initial_connect?)
             %{state | last_uid: max_uid}
           else
             state
@@ -228,13 +230,14 @@ defmodule Cennad.Runtime.ImapIdleWorker do
     end
   end
 
-  defp emit_new_uids(state, new_uids) do
+  defp emit_new_uids(state, new_uids, is_backfill?) do
     event = %{
       user_id: state.user_id,
       account_id: state.account_id,
       mailbox: state.mailbox,
       uid_validity: state.uid_validity,
-      uids: new_uids
+      uids: new_uids,
+      is_backfill: is_backfill?
     }
 
     Phoenix.PubSub.broadcast(

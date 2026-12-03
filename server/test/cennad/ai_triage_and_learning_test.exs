@@ -262,5 +262,22 @@ defmodule Cennad.AiTriageAndLearningTest do
                prov_spoof,
                priv_spoof.disguised_links
              )
+
+    # 8. Backfill classification cap defaults to 90 days, honours user preference updates,
+    # and classifies older backfilled mail deterministically without external inference calls
+    assert Accounts.backfill_classify_days(user.id) == 90
+
+    {:ok, _} = Accounts.patch_preferences(user.id, %{"general" => %{"backfill_classify_days" => "30"}})
+    assert Accounts.backfill_classify_days(user.id) == 30
+
+    {:ok, _} = Accounts.patch_preferences(user.id, %{"general" => %{"backfill_classify_days" => "0"}})
+    assert Accounts.backfill_classify_days(user.id) == 0
+
+    {:ok, capped_verdict} =
+      Triage.evaluate_backfill_capped_message(user.id, mime_sq, prov_sq, priv_sq, 90)
+
+    assert capped_verdict.category_slug == "transactional"
+    assert capped_verdict.triage_status == "skipped_age_cap"
+    assert capped_verdict.ai_model == "backfill_cap"
   end
 end

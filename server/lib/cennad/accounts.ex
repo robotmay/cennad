@@ -269,11 +269,37 @@ defmodule Cennad.Accounts do
   @max_sender_format_entries 5_000
   @max_general_entries 250
 
+  @default_backfill_classify_days 90
+
   @spec get_preferences(Ecto.UUID.t()) :: map()
   def get_preferences(user_id) when is_binary(user_id) do
     case Repo.one(from(p in UserPreference), user_id: user_id) do
       %UserPreference{} = pref -> serialize_preference(pref)
       nil -> %{version: 0, sender_formats: %{}, general: %{}}
+    end
+  end
+
+  @doc """
+  Returns the user's configured backfill classification cap in days (`90` by default, or `0`
+  when unlimited classification of all historical mail is selected).
+  """
+  @spec backfill_classify_days(Ecto.UUID.t()) :: non_neg_integer()
+  def backfill_classify_days(user_id) when is_binary(user_id) do
+    general = get_preferences(user_id)[:general] || %{}
+
+    case Map.get(general, "backfill_classify_days") do
+      val when is_binary(val) ->
+        case Integer.parse(String.trim(val)) do
+          {0, ""} -> 0
+          {n, ""} when n > 0 and n <= 3650 -> n
+          _ -> @default_backfill_classify_days
+        end
+
+      val when is_integer(val) and val >= 0 and val <= 3650 ->
+        val
+
+      _ ->
+        @default_backfill_classify_days
     end
   end
 

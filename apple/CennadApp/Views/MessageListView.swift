@@ -226,6 +226,17 @@ struct MessageListView: View {
             }
         }
         #endif
+        .onAppear {
+            engine.setMessageListVisible(true)
+        }
+        .onDisappear {
+            engine.setMessageListVisible(false)
+        }
+        .onChange(of: engine.currentMailboxBucketKey) { _, _ in
+            if engine.isMessageListVisible {
+                engine.markCurrentBucketViewed()
+            }
+        }
     }
 
     private func targetIds(for row: MessageListRow) -> [String] {

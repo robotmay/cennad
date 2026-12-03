@@ -117,6 +117,102 @@ defmodule Cennad.Triage do
   end
 
   @doc """
+  Evaluates a backfilled historical message that falls outside the user's `backfill_classify_days`
+  window using strictly local `0 ms` deterministic checks (`€0`, zero external inference calls).
+  """
+  @spec evaluate_backfill_capped_message(Ecto.UUID.t(), map(), map(), map(), pos_integer()) ::
+          {:ok, map()}
+  def evaluate_backfill_capped_message(user_id, mime, provenance, privacy_scan, cap_days) do
+    categories = Mail.list_categories(user_id)
+    env = mime.envelope
+    from_addr = env.from_address || ""
+    from_domain = env.from_domain || ""
+
+    case Privacy.evaluate_rules(user_id, from_addr, from_domain, privacy_scan.detections) do
+      {:matched, action, rule} when action in ["quarantine", "delete"] ->
+        quarantine_cat = find_category(categories, "quarantine")
+
+        {:ok,
+         %{
+           category_id: quarantine_cat && quarantine_cat.id,
+           category_slug: "quarantine",
+           move_to_junk: true,
+           notify_policy: "none",
+           priority: "low",
+           spam_score: 1.0,
+           triage_status: "triaged",
+           ai_model: "rule:#{rule.rule_type}",
+           reasoning: "Matched blocking rule #{rule.rule_type}=#{rule.pattern}"
+         }}
+
+      _ ->
+        security_cat = find_category(categories, "security")
+
+        case security_cat &&
+               detect_security_notification(
+                 env,
+                 mime.text_plain || env.preview || "",
+                 provenance,
+                 privacy_scan.disguised_links
+               ) do
+          {:matched, priority, reason} ->
+            {:ok,
+             %{
+               category_id: security_cat.id,
+               category_slug: "security",
+               move_to_junk: false,
+               notify_policy: "none",
+               priority: priority,
+               spam_score: 0.0,
+               triage_status: "triaged",
+               ai_model: "security_detector",
+               reasoning: reason
+             }}
+
+          _ ->
+            has_unsub? =
+              get_in(provenance, [:unsubscribe, :has_list_unsubscribe]) == true or
+                get_in(provenance, ["unsubscribe", "has_list_unsubscribe"]) == true or
+                not is_nil(get_in(provenance, [:unsubscribe, :url])) or
+                not is_nil(get_in(provenance, [:unsubscribe, :mailto]))
+
+            target_slug =
+              cond do
+                from_addr != "" and provenance.trust_level != "suspicious" and
+                  not automated_or_transactional_message?(env, provenance) and
+                    (Mail.trusted_contact?(user_id, from_addr) or
+                       Mail.device_contact?(user_id, from_addr)) ->
+                  "personal"
+
+                has_unsub? ->
+                  "newsletters"
+
+                automated_or_transactional_message?(env, provenance) ->
+                  "transactional"
+
+                true ->
+                  "personal"
+              end
+
+            cat = find_category(categories, target_slug) || find_category(categories, "personal") || hd(categories)
+
+            {:ok,
+             %{
+               category_id: cat.id,
+               category_slug: cat.slug,
+               move_to_junk: false,
+               notify_policy: "none",
+               priority: "normal",
+               spam_score: 0.0,
+               triage_status: "skipped_age_cap",
+               ai_model: "backfill_cap",
+               reasoning: "Skipped automatic classification (older than #{cap_days}-day backfill window)"
+             }}
+        end
+    end
+  end
+
+  @doc """
   Records an explicit user Junk / Keep / Re-categorize decision, embeds a structural summary
   for immediate few-shot learning on the very next email, and triggers Playbook re-distillation
   every #{@distill_threshold} overrides (or when `:force_distill` is true).

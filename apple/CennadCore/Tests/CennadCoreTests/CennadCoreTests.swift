@@ -905,5 +905,46 @@ struct CennadCoreTests {
         #expect(StoredMessage.cleanPriorityReason("Sorted into Personal (urgent): Flight gate changed", priority: "urgent") == "Flight gate changed")
         #expect(StoredMessage.cleanPriorityReason("", priority: "urgent") == "Flagged as time-sensitive")
         #expect(StoredMessage.cleanPriorityReason("Routine receipt", priority: "normal") == nil)
+
+        // 5. "New messages since last viewed" bucket watermarks work even with unread counts OFF
+        // and clear on viewing the category without needing to mark messages as read
+        engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+        engine.showUnreadCounts = false
+        #expect(engine.bucketsWithNewMessages.isEmpty)
+
+        var otpWire = sampleWireMessage(
+            id: "otp-new-1",
+            uid: 999,
+            subject: "Your verification code is 991204",
+            fromName: "Security",
+            fromAddress: "security@cennad.wales",
+            categorySlug: "security",
+            priority: "urgent",
+            syncSeq: 50
+        )
+        otpWire.internalDate = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+
+        try store.upsertMessagesFromWire([otpWire], newSyncSeq: 50)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(messageId: "otp-new-1", textPlain: "Code 991204")
+        ])
+        engine.reloadFromLocalStore()
+
+        #expect(engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.allInboxBucketKey) == true)
+        #expect(engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.priorityBucketKey) == true)
+        #expect(engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.categoryBucketKey("security")) == true)
+        #expect(engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.categoryBucketKey("personal")) == false)
+
+        // Viewing the Security category clears its indicator even while the message remains unread!
+        engine.markBucketViewed(MailStore.categoryBucketKey("security"))
+        #expect(engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.categoryBucketKey("security")) == false)
+        #expect((try store.getMessage(id: "otp-new-1"))?.isUnread == true)
+
+        // 6. Backfill classification cap defaults to 90 days and persists updates cleanly
+        #expect(engine.backfillClassifyDays == 90)
+        engine.backfillClassifyDays = 180
+        #expect(engine.backfillClassifyDays == 180)
+        engine.backfillClassifyDays = 0
+        #expect(engine.backfillClassifyDays == 0)
     }
 }

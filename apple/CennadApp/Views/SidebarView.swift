@@ -15,20 +15,32 @@ struct SidebarView: View {
     var body: some View {
         List(selection: $selection) {
             Section("Inbox") {
-                Label("All Non-Junk", systemImage: "tray.full")
-                    .unreadCountBadge(engine.showUnreadCounts ? engine.unreadNonJunkCount : 0)
-                    .tag(SidebarDestination.allInbox)
+                SidebarMailboxRow(
+                    title: "All Non-Junk",
+                    systemImage: "tray.full",
+                    hasNewSinceLastViewed: engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.allInboxBucketKey),
+                    unreadCount: engine.showUnreadCounts ? engine.unreadNonJunkCount : 0
+                )
+                .tag(SidebarDestination.allInbox)
 
-                Label("Urgent & Priority", systemImage: "bolt.fill")
-                    .unreadCountBadge(engine.showUnreadCounts ? engine.unreadUrgentCount : 0)
-                    .tag(SidebarDestination.priority)
+                SidebarMailboxRow(
+                    title: "Urgent & Priority",
+                    systemImage: "bolt.fill",
+                    hasNewSinceLastViewed: engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.priorityBucketKey),
+                    unreadCount: engine.showUnreadCounts ? engine.unreadUrgentCount : 0
+                )
+                .tag(SidebarDestination.priority)
             }
 
             Section("Categories") {
                 ForEach(engine.categories) { category in
-                    Label(category.name, systemImage: category.icon)
-                        .unreadCountBadge(engine.showUnreadCounts ? (engine.unreadCategoryCounts[category.slug] ?? 0) : 0)
-                        .tag(SidebarDestination.category(category.slug))
+                    SidebarMailboxRow(
+                        title: category.name,
+                        systemImage: category.icon,
+                        hasNewSinceLastViewed: engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.categoryBucketKey(category.slug)),
+                        unreadCount: engine.showUnreadCounts ? (engine.unreadCategoryCounts[category.slug] ?? 0) : 0
+                    )
+                    .tag(SidebarDestination.category(category.slug))
                 }
 
                 Button {
@@ -197,6 +209,28 @@ struct CompactHeaderSyncBadge: View {
             }
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+private struct SidebarMailboxRow: View {
+    let title: String
+    let systemImage: String
+    let hasNewSinceLastViewed: Bool
+    let unreadCount: Int
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Label(title, systemImage: systemImage)
+            Spacer(minLength: 4)
+            if hasNewSinceLastViewed {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.88))
+                    .frame(width: 6.5, height: 6.5)
+                    .help("New messages since you last viewed \(title)")
+                    .accessibilityLabel("New messages")
+            }
+        }
+        .unreadCountBadge(unreadCount)
     }
 }
 

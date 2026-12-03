@@ -1427,6 +1427,128 @@ public final class MailStore: Sendable {
         }
     }
 
+    // MARK: - Per-Bucket "New Messages Since Last Viewed" Watermarks
+
+    public static let allInboxBucketKey = "inbox:all"
+    public static let priorityBucketKey = "inbox:priority"
+
+    public static func categoryBucketKey(_ slug: String) -> String {
+        "category:\(slug)"
+    }
+
+    /// Returns the newest `receivedAt` epoch seconds for `inbox:all`, `inbox:priority`, and each `category:<slug>`.
+    public func bucketLatestTimestamps() throws -> [String: Double] {
+        try dbWriter.read { db in
+            var result: [String: Double] = [:]
+            var maxNonJunk: Double = 0
+
+            let catRows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT categorySlug, MAX(receivedAt) AS latest
+                    FROM messages
+                    WHERE mailbox = 'INBOX' AND isHydrated = 1 AND categorySlug != 'quarantine'
+                    GROUP BY categorySlug
+                    """
+            )
+            for row in catRows {
+                let slug: String = row["categorySlug"]
+                if let date: Date = row["latest"] {
+                    let ts = date.timeIntervalSince1970
+                    result[Self.categoryBucketKey(slug)] = ts
+                    if ts > maxNonJunk {
+                        maxNonJunk = ts
+                    }
+                }
+            }
+            if maxNonJunk > 0 {
+                result[Self.allInboxBucketKey] = maxNonJunk
+            }
+
+            if let urgentDate = try Date.fetchOne(
+                db,
+                sql: """
+                    SELECT MAX(receivedAt) FROM messages
+                    WHERE mailbox = 'INBOX' AND isHydrated = 1 AND priority = 'urgent' AND categorySlug != 'quarantine'
+                    """
+            ) {
+                result[Self.priorityBucketKey] = urgentDate.timeIntervalSince1970
+            }
+
+            if let quarantineDate = try Date.fetchOne(
+                db,
+                sql: """
+                    SELECT MAX(receivedAt) FROM messages
+                    WHERE categorySlug = 'quarantine' AND mailbox != 'Trash' AND mailbox != 'Archive'
+                    """
+            ) {
+                result[Self.categoryBucketKey("quarantine")] = quarantineDate.timeIntervalSince1970
+            }
+
+            return result
+        }
+    }
+
+    public func bucketWatermarksState() throws -> (seeded: Bool, watermarks: [String: Double]) {
+        try dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT key, value FROM kv_meta WHERE key = 'seen_watermarks_seeded' OR key LIKE 'seen_bucket_ts:%'"
+            )
+            var seeded = false
+            var map: [String: Double] = [:]
+            let prefix = "seen_bucket_ts:"
+            for row in rows {
+                let k: String = row["key"]
+                let v: String = row["value"]
+                if k == "seen_watermarks_seeded" {
+                    seeded = (v == "1")
+                } else if k.hasPrefix(prefix), let ts = Double(v) {
+                    let bucketKey = String(k.dropFirst(prefix.count))
+                    map[bucketKey] = ts
+                }
+            }
+            return (seeded, map)
+        }
+    }
+
+    public func seedBucketWatermarks(_ latest: [String: Double], categorySlugs: [String]) throws {
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "INSERT INTO kv_meta (key, value) VALUES ('seen_watermarks_seeded', '1') ON CONFLICT(key) DO UPDATE SET value = '1'"
+            )
+            var allKeys = Set(latest.keys)
+            allKeys.insert(Self.allInboxBucketKey)
+            allKeys.insert(Self.priorityBucketKey)
+            for slug in categorySlugs {
+                allKeys.insert(Self.categoryBucketKey(slug))
+            }
+            for bucketKey in allKeys {
+                let ts = latest[bucketKey] ?? 0
+                try db.execute(
+                    sql: "INSERT INTO kv_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    arguments: ["seen_bucket_ts:\(bucketKey)", String(format: "%.6f", ts)]
+                )
+            }
+        }
+    }
+
+    public func markBucketViewed(_ bucketKey: String, upTo timestamp: Double) throws {
+        try dbWriter.write { db in
+            let metaKey = "seen_bucket_ts:\(bucketKey)"
+            let existing = (try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = ?", arguments: [metaKey]))
+                .flatMap(Double.init) ?? 0
+            let nextVal = max(existing, timestamp)
+            try db.execute(
+                sql: "INSERT INTO kv_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                arguments: [metaKey, String(format: "%.6f", nextVal)]
+            )
+            try db.execute(
+                sql: "INSERT INTO kv_meta (key, value) VALUES ('seen_watermarks_seeded', '1') ON CONFLICT(key) DO UPDATE SET value = '1'"
+            )
+        }
+    }
+
     private static func reindexFTS(db: Database, message: StoredMessage) throws {
         try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [message.id])
         let senderField = [message.fromName, message.fromAddress].compactMap { $0 }.joined(separator: " ")

@@ -276,7 +276,7 @@ defmodule Cennad.FakeImapServer do
 
             String.contains?(String.upcase(items_str), "BODY.PEEK[]") ->
               payload = m.raw
-              idate = Map.get(m, :internal_date, "14-Oct-2025 11:30:00 +0000")
+              idate = Map.get(m, :internal_date, "01-Dec-2026 11:30:00 +0000")
 
               head =
                 "* #{seq} FETCH (UID #{m.uid} FLAGS (#{flags}) RFC822.SIZE #{byte_size(payload)} INTERNALDATE \"#{idate}\" BODY[] {#{byte_size(payload)}}\r\n"

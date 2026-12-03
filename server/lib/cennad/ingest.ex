@@ -25,13 +25,15 @@ defmodule Cennad.Ingest do
           mailbox: mailbox,
           uid_validity: uid_validity,
           uids: uids
-        },
+        } = event,
         opts \\ []
       )
       when is_binary(user_id) and is_list(uids) do
     Process.flag(:sensitive, true)
     enqueue_retry? = Keyword.get(opts, :enqueue_retry_on_ai_error, true)
     ai_overrides = Keyword.get(opts, :ai_config)
+    is_backfill? = Keyword.get(opts, :is_backfill, Map.get(event, :is_backfill, false))
+    cap_days = if is_backfill?, do: Cennad.Accounts.backfill_classify_days(user_id), else: 0
 
     with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, account_id) do
       effective_ai_cfg = ai_overrides || account.ai_config || %{}
@@ -64,7 +66,9 @@ defmodule Cennad.Ingest do
                 eff_uid_val,
                 fetched_list,
                 effective_ai_cfg,
-                enqueue_retry?
+                enqueue_retry?,
+                not is_backfill?,
+                cap_days
               )
 
             {:error, _} ->
@@ -232,11 +236,18 @@ defmodule Cennad.Ingest do
          raw,
          ai_cfg,
          enqueue_retry?,
-         allow_move_to_junk?
+         allow_move_to_junk?,
+         backfill_cap_days
        ) do
     uid = fetched.uid
     mime = MIME.parse(raw)
     prov = Provenance.analyze(mime)
+
+    true_date =
+      MIME.parse_email_datetime(
+        Map.get(fetched, :internal_date_raw),
+        mime.envelope.date_raw
+      )
 
     privacy =
       TrackerInspector.inspect_and_sanitize(mime.html_raw,
@@ -262,7 +273,22 @@ defmodule Cennad.Ingest do
         Map.put(prov, :disguised_links, [])
       end
 
-    triage_outcome = Triage.evaluate_message(user_id, mime, prov_with_links, privacy, ai_cfg)
+    exceeds_backfill_cap? =
+      is_integer(backfill_cap_days) and backfill_cap_days > 0 and
+        DateTime.diff(DateTime.utc_now(), true_date, :second) > backfill_cap_days * 86_400
+
+    triage_outcome =
+      if exceeds_backfill_cap? do
+        Triage.evaluate_backfill_capped_message(
+          user_id,
+          mime,
+          prov_with_links,
+          privacy,
+          backfill_cap_days
+        )
+      else
+        Triage.evaluate_message(user_id, mime, prov_with_links, privacy, ai_cfg)
+      end
 
     {triage_attrs, move_to_junk?, notify_policy} =
       case triage_outcome do
@@ -271,7 +297,7 @@ defmodule Cennad.Ingest do
              category_id: verdict.category_id,
              priority: verdict.priority,
              spam_score: verdict.spam_score,
-             triage_status: "triaged",
+             triage_status: Map.get(verdict, :triage_status, "triaged"),
              ai_model: verdict.ai_model,
              ai_reasoning_encrypted: verdict.reasoning
            }, verdict.move_to_junk, verdict.notify_policy}
@@ -309,12 +335,6 @@ defmodule Cennad.Ingest do
       else
         mailbox
       end
-
-    true_date =
-      MIME.parse_email_datetime(
-        Map.get(fetched, :internal_date_raw),
-        mime.envelope.date_raw
-      )
 
     msg_attrs =
       Map.merge(
@@ -434,7 +454,8 @@ defmodule Cennad.Ingest do
          fetched_list,
          ai_cfg,
          enqueue_retry?,
-         allow_move_to_junk? \\ true
+         allow_move_to_junk?,
+         backfill_cap_days
        ) do
     fetched_list
     |> Task.async_stream(
@@ -451,7 +472,8 @@ defmodule Cennad.Ingest do
           raw,
           ai_cfg,
           enqueue_retry?,
-          allow_move_to_junk?
+          allow_move_to_junk?,
+          backfill_cap_days
         )
       end,
       max_concurrency: 3,
@@ -482,22 +504,36 @@ defmodule Cennad.Ingest do
           # 1. Seed trusted_contacts from recent Sent recipients for fast 0ms Personal recognition
           client = maybe_seed_sent_contacts(user_id, account, client)
 
-          # 2. Discover all INBOX UIDs not yet ingested, sorted newest-first
+          # 2. Discover all INBOX UIDs not yet ingested (plus any previously age-capped UIDs
+          # that now fall within an expanded backfill_classify_days setting), sorted newest-first
           with {:ok, client, info} <- Cennad.IMAP.Client.select(client, "INBOX"),
                {:ok, client, all_uids} <- Cennad.IMAP.Client.uid_search(client, "ALL") do
             uid_val = info.uid_validity || account.inbox_uid_validity || 1
+            cap_days = Cennad.Accounts.backfill_classify_days(user_id)
 
-            existing_uids =
+            existing_rows =
               from(m in Message,
                 where: m.account_id == ^account.id and m.mailbox == "INBOX",
-                select: m.uid
+                select: {m.uid, m.triage_status, m.internal_date}
               )
               |> Repo.all(user_id: user_id)
+
+            now = DateTime.utc_now()
+
+            already_done_uids =
+              existing_rows
+              |> Enum.reject(fn {_uid, status, idate} ->
+                status == "skipped_age_cap" and
+                  (cap_days == 0 or
+                     (match?(%DateTime{}, idate) and
+                        DateTime.diff(now, idate, :second) <= cap_days * 86_400))
+              end)
+              |> Enum.map(&elem(&1, 0))
               |> MapSet.new()
 
             missing_desc =
               all_uids
-              |> Enum.reject(&MapSet.member?(existing_uids, &1))
+              |> Enum.reject(&MapSet.member?(already_done_uids, &1))
               |> Enum.sort(:desc)
 
             Phoenix.PubSub.broadcast(
@@ -530,7 +566,8 @@ defmodule Cennad.Ingest do
                         fetched_list,
                         account.ai_config || %{},
                         true,
-                        false
+                        false,
+                        cap_days
                       )
 
                     {next_client, count + length(saved)}

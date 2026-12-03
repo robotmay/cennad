@@ -22,6 +22,8 @@ public final class SyncEngine {
     public var unreadCategoryCounts: [String: Int] = [:]
     public var unreadNonJunkCount: Int = 0
     public var unreadUrgentCount: Int = 0
+    public var bucketsWithNewMessages: Set<String> = []
+    public var isMessageListVisible: Bool = false
     public var selectedMailboxScope: MailboxScope = .inbox
     public var selectedCategorySlug: String? = nil
     public var showPriorityOnly: Bool = false
@@ -231,6 +233,8 @@ public final class SyncEngine {
         unreadCategoryCounts = [:]
         unreadNonJunkCount = 0
         unreadUrgentCount = 0
+        bucketsWithNewMessages = []
+        isMessageListVisible = false
         selectedMailboxScope = .inbox
         selectedMessageId = nil
         drafts = []
@@ -349,6 +353,12 @@ public final class SyncEngine {
                 lastErrorMessage = error.localizedDescription
                 break
             }
+        }
+
+        // Seed initial "last viewed" baseline after a brand-new sign-in finishes downloading initial history
+        if let state = try? store.bucketWatermarksState(), !state.seeded {
+            let latest = (try? store.bucketLatestTimestamps()) ?? [:]
+            try? store.seedBucketWatermarks(latest, categorySlugs: categories.map(\.slug))
         }
 
         reloadFromLocalStore()
@@ -677,6 +687,21 @@ public final class SyncEngine {
         set {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             setGeneralPreference(trimmed.isEmpty ? nil : String(newValue.prefix(1500)), forKey: "default_signature")
+        }
+    }
+
+    /// Maximum age in days for automatic classification during historical mailbox backfills (`90` by default; `0` = unlimited).
+    public var backfillClassifyDays: Int {
+        get {
+            if let raw = generalPreference(forKey: "backfill_classify_days"),
+               let days = Int(raw), days >= 0 && days <= 3650 {
+                return days
+            }
+            return 90
+        }
+        set {
+            let clamped = min(max(newValue, 0), 3650)
+            setGeneralPreference("\(clamped)", forKey: "backfill_classify_days")
         }
     }
 
@@ -1136,7 +1161,72 @@ public final class SyncEngine {
             unreadUrgentCount = unreadCounts.urgent
         }
 
+        refreshNewMessageBuckets()
         reloadMessageWindowOnly()
+    }
+
+    public var currentMailboxBucketKey: String? {
+        guard selectedMailboxScope == .inbox else { return nil }
+        if showPriorityOnly { return MailStore.priorityBucketKey }
+        if let slug = selectedCategorySlug { return MailStore.categoryBucketKey(slug) }
+        return MailStore.allInboxBucketKey
+    }
+
+    public func hasNewMessagesSinceLastViewed(forBucket bucketKey: String) -> Bool {
+        bucketsWithNewMessages.contains(bucketKey)
+    }
+
+    public func setMessageListVisible(_ visible: Bool) {
+        isMessageListVisible = visible
+        if visible {
+            markCurrentBucketViewed()
+        }
+    }
+
+    public func markCurrentBucketViewed() {
+        guard let bucketKey = currentMailboxBucketKey else { return }
+        markBucketViewed(bucketKey)
+    }
+
+    public func markBucketViewed(_ bucketKey: String) {
+        let latest = (try? store.bucketLatestTimestamps()) ?? [:]
+        try? store.markBucketViewed(bucketKey, upTo: latest[bucketKey] ?? 0)
+        bucketsWithNewMessages.remove(bucketKey)
+    }
+
+    private func refreshNewMessageBuckets() {
+        let latest = (try? store.bucketLatestTimestamps()) ?? [:]
+        var (seeded, watermarks) = (try? store.bucketWatermarksState()) ?? (false, [:])
+
+        // Upgrade path: if messages already exist locally before any sync runs, establish baseline cleanly
+        if !seeded && !isSyncing && !latest.isEmpty {
+            try? store.seedBucketWatermarks(latest, categorySlugs: categories.map(\.slug))
+            seeded = true
+            watermarks = latest
+        }
+
+        guard seeded else {
+            bucketsWithNewMessages = []
+            return
+        }
+
+        // If the user is actively viewing a mailbox list right now, keep its watermark current
+        if isMessageListVisible, let visibleKey = currentMailboxBucketKey {
+            let currentMax = latest[visibleKey] ?? 0
+            if currentMax > (watermarks[visibleKey] ?? 0) {
+                try? store.markBucketViewed(visibleKey, upTo: currentMax)
+                watermarks[visibleKey] = currentMax
+            }
+        }
+
+        var updatedSet = Set<String>()
+        for (bucketKey, latestTs) in latest {
+            let seenTs = watermarks[bucketKey] ?? 0
+            if latestTs > seenTs + 0.001 {
+                updatedSet.insert(bucketKey)
+            }
+        }
+        bucketsWithNewMessages = updatedSet
     }
 
     private func reloadMessageWindowOnly() {

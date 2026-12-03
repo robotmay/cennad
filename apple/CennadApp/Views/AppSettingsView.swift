@@ -341,6 +341,21 @@ private struct AccountOverviewSection: View {
                     .foregroundStyle(.secondary)
             }
         }
+
+        Section {
+            Picker("Backfill Classification Window", selection: $engine.backfillClassifyDays) {
+                Text("Last 14 Days").tag(14)
+                Text("Last 30 Days").tag(30)
+                Text("Last 90 Days").tag(90)
+                Text("Last 6 Months").tag(180)
+                Text("Last Year").tag(365)
+                Text("All Mail (No Limit)").tag(0)
+            }
+        } header: {
+            Text("Mailbox Sync & Sorting")
+        } footer: {
+            Text("Caps automatic category classification when importing mailbox history (default: 90 days). Messages older than this window are still downloaded, verified, and stripped of trackers without running remote classification.")
+        }
     }
 }
 
