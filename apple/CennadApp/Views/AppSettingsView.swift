@@ -28,14 +28,20 @@ public struct AppSettingsView: View {
                 .tabItem {
                     Label("Composing", systemImage: "square.and.pencil")
                 }
+
+            SecuritySettingsPane(engine: engine)
+                .tabItem {
+                    Label("Security", systemImage: "lock.shield")
+                }
         }
-        .frame(width: 560, height: 470)
+        .frame(width: 580, height: 500)
         #else
         NavigationStack {
             Form {
                 ReadingSettingsSections(engine: engine)
                 AppearanceSettingsSections(engine: engine)
                 ComposingSettingsSections(engine: engine)
+                SecuritySettingsSections(engine: engine)
             }
             .navigationTitle("Settings")
             .toolbar {
@@ -87,6 +93,8 @@ private struct ReadingSettingsSections: View {
                 Text("After 2 Seconds").tag("delay_2s")
                 Text("Manually Only").tag("manual")
             }
+
+            Toggle("Organize Messages by Conversation Thread", isOn: $engine.groupByThread)
         } header: {
             Text("Message Display")
         } footer: {
@@ -247,6 +255,149 @@ private struct ComposingSettingsSections: View {
             if engine.defaultSignature != signatureDraft {
                 engine.defaultSignature = signatureDraft
             }
+        }
+    }
+}
+
+// MARK: - Security & Active Sessions Tab
+
+private struct SecuritySettingsPane: View {
+    @Bindable var engine: SyncEngine
+
+    var body: some View {
+        Form {
+            SecuritySettingsSections(engine: engine)
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct SecuritySettingsSections: View {
+    @Bindable var engine: SyncEngine
+
+    @State private var currentPassword: String = ""
+    @State private var newPassword: String = ""
+    @State private var confirmPassword: String = ""
+    @State private var isUpdatingPassword: Bool = false
+    @State private var passwordFeedback: String?
+    @State private var passwordIsSuccess: Bool = false
+
+    private var canUpdatePassword: Bool {
+        !isUpdatingPassword
+            && !currentPassword.isEmpty
+            && newPassword.count >= 10
+            && newPassword == confirmPassword
+    }
+
+    var body: some View {
+        if engine.isAuthenticated {
+            Section {
+                SecureField("Current Password", text: $currentPassword)
+                SecureField("New Password (10+ characters)", text: $newPassword)
+                SecureField("Confirm New Password", text: $confirmPassword)
+
+                if let passwordFeedback {
+                    Text(passwordFeedback)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(passwordIsSuccess ? .green : .red)
+                }
+
+                HStack {
+                    Spacer()
+                    Button(isUpdatingPassword ? "Updating…" : "Update Password") {
+                        Task { await submitPasswordChange() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canUpdatePassword)
+                }
+            } header: {
+                Text("Change Cennad Password")
+            } footer: {
+                Text("Updating your password keeps this device signed in and immediately revokes all other signed-in devices.")
+            }
+
+            Section {
+                if engine.activeSessions.isEmpty {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("Loading signed-in devices…")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(engine.activeSessions) { session in
+                        HStack(spacing: 10) {
+                            Image(systemName: session.hasPushToken ? "iphone" : "laptopcomputer")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(session.deviceName)
+                                        .font(.system(size: 13.5, weight: .medium))
+                                    if session.isCurrent {
+                                        Text("This Device")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Color.green.opacity(0.14), in: Capsule())
+                                    }
+                                    if session.hasPushToken {
+                                        Text("Push Active")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let lastUsed = session.lastUsedAt {
+                                    Text("Last active: \(String(lastUsed.prefix(16)).replacingOccurrences(of: "T", with: " "))")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            Spacer()
+
+                            if !session.isCurrent {
+                                Button("Revoke", role: .destructive) {
+                                    Task { try? await engine.revokeSession(id: session.id) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            } header: {
+                Text("Signed-In Devices")
+            }
+            .task {
+                await engine.refreshSessions()
+            }
+        } else {
+            Section("Security") {
+                Text("Sign in to your Cennad account to change your password or manage active devices.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func submitPasswordChange() async {
+        isUpdatingPassword = true
+        passwordFeedback = nil
+        defer { isUpdatingPassword = false }
+
+        do {
+            try await engine.changePassword(currentPassword: currentPassword, newPassword: newPassword)
+            currentPassword = ""
+            newPassword = ""
+            confirmPassword = ""
+            passwordIsSuccess = true
+            passwordFeedback = "Password updated. Other signed-in devices have been signed out."
+        } catch {
+            passwordIsSuccess = false
+            passwordFeedback = error.localizedDescription
         }
     }
 }

@@ -40,9 +40,13 @@ defmodule Cennad.SMTP do
       _ =
         Runtime.append_message(user_id, account.id, account.sent_mailbox, ["\\Seen"], raw_rfc5322)
 
-      # Automatically register recipients in the user's Trusted Contact Graph
+      # Persist outbound message metadata into Sent mailbox & push live to clients
+      record_outbound_sent_message(user_id, account, raw_rfc5322)
+
+      # Automatically register human recipients in the user's Trusted Contact Graph
       for rcpt <- all_rcpts do
-        for %{address: addr} <- MIME.parse_address_list(rcpt), addr != "" do
+        for %{address: addr} <- MIME.parse_address_list(rcpt),
+            addr != "" and not Cennad.Triage.automated_sender_address?(addr) do
           _ = Mail.trust_contact(user_id, addr, "sent")
         end
       end
@@ -125,6 +129,72 @@ defmodule Cennad.SMTP do
       receipt when is_binary(receipt) -> :ok
       {:error, type, detail} -> {:error, {type, detail}}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp record_outbound_sent_message(user_id, account, raw_rfc5322) do
+    mime = MIME.parse(raw_rfc5322)
+    prov = Cennad.Provenance.analyze(mime)
+    synthetic_uid = -System.unique_integer([:positive])
+
+    envelope_map = %{
+      "subject" => mime.envelope.subject,
+      "from_name" => mime.envelope.from_name,
+      "from_address" => mime.envelope.from_address,
+      "from_domain" => mime.envelope.from_domain,
+      "to" => Enum.map(mime.envelope.to, &(Jason.encode!(&1) |> Jason.decode!())),
+      "cc" => Enum.map(mime.envelope.cc, &(Jason.encode!(&1) |> Jason.decode!())),
+      "reply_to" => [],
+      "return_path" => account.email_address,
+      "date_raw" => mime.envelope.date_raw,
+      "preview" => mime.envelope.preview
+    }
+
+    attrs = %{
+      account_id: account.id,
+      mailbox: account.sent_mailbox || "Sent",
+      uid: synthetic_uid,
+      uid_validity: 1,
+      message_id_header: mime.envelope.message_id,
+      thread_key: mime.envelope.thread_key,
+      flags: ["\\Seen"],
+      internal_date: DateTime.utc_now() |> DateTime.truncate(:second),
+      size_bytes: byte_size(raw_rfc5322),
+      has_attachments: mime.has_attachments,
+      encrypted_envelope: envelope_map,
+      provenance: Jason.encode!(prov) |> Jason.decode!(),
+      tracker_count: 0,
+      unsubscribe_info: %{},
+      priority: "normal",
+      spam_score: 0.0,
+      triage_status: "triaged",
+      ai_model: "outbound"
+    }
+
+    with {:ok, msg} <- Mail.upsert_message_metadata(user_id, attrs) do
+      categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+
+      live_payload = %{
+        user_id: user_id,
+        notify_policy: "none",
+        message: Cennad.Ingest.serialize_message_metadata(msg, categories_map),
+        hydrated: %{
+          message_id: msg.id,
+          text_plain: mime.text_plain,
+          html_sanitized: mime.html_raw,
+          remote_image_count: 0,
+          blocked_beacon_count: 0,
+          unwrapped_link_count: 0,
+          disguised_links: [],
+          attachments: mime.attachments
+        }
+      }
+
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Runtime.user_topic(user_id),
+        {:mail_synced, live_payload}
+      )
     end
   end
 end

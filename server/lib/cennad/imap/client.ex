@@ -256,14 +256,57 @@ defmodule Cennad.IMAP.Client do
     end
   end
 
+  @spec create_mailbox(t(), String.t()) :: {:ok, t()} | {:error, term()}
+  def create_mailbox(%__MODULE__{} = client, mailbox) when is_binary(mailbox) do
+    case execute_command(client, "CREATE #{Wire.quote_astring(mailbox)}") do
+      {:ok, client, _untagged, _text} -> {:ok, client}
+      {:error, reason, _client} -> {:error, reason}
+    end
+  end
+
+  @spec uid_expunge(t(), [pos_integer()]) :: {:ok, t()} | {:error, term()}
+  def uid_expunge(%__MODULE__{} = client, []), do: {:ok, client}
+
+  def uid_expunge(%__MODULE__{} = client, uids) when is_list(uids) do
+    uid_set = format_uid_set(uids)
+
+    with {:ok, client} <- uid_store_flags(client, uids, :add, ["\\Deleted"]) do
+      expunge_cmd =
+        if MapSet.member?(client.capabilities, "UIDPLUS"),
+          do: "UID EXPUNGE #{uid_set}",
+          else: "EXPUNGE"
+
+      case execute_command(client, expunge_cmd) do
+        {:ok, client, _, _} -> {:ok, client}
+        {:error, reason, _} -> {:error, reason}
+      end
+    end
+  end
+
   @doc """
   Moves UIDs to `dest_mailbox` using RFC 6851 `UID MOVE` when supported by the server,
-  transparently falling back to `UID COPY` + `+FLAGS.SILENT (\\Deleted)` + `UID EXPUNGE`/`EXPUNGE`.
+  transparently creating missing destination folders (`TRYCREATE`) and falling back to
+  `UID COPY` + `+FLAGS.SILENT (\\Deleted)` + `UID EXPUNGE`/`EXPUNGE`.
   """
   @spec uid_move(t(), [pos_integer()], String.t()) :: {:ok, t()} | {:error, term()}
   def uid_move(%__MODULE__{} = client, [], _dest_mailbox), do: {:ok, client}
 
   def uid_move(%__MODULE__{} = client, uids, dest_mailbox) when is_binary(dest_mailbox) do
+    case do_uid_move(client, uids, dest_mailbox) do
+      {:ok, client} ->
+        {:ok, client}
+
+      {:error, {:no, _}} ->
+        with {:ok, client} <- create_mailbox(client, dest_mailbox) do
+          do_uid_move(client, uids, dest_mailbox)
+        end
+
+      other ->
+        other
+    end
+  end
+
+  defp do_uid_move(client, uids, dest_mailbox) do
     uid_set = format_uid_set(uids)
     quoted_dest = Wire.quote_astring(dest_mailbox)
 
@@ -274,16 +317,8 @@ defmodule Cennad.IMAP.Client do
       end
     else
       with {:ok, client, _, _} <- execute_command(client, "UID COPY #{uid_set} #{quoted_dest}"),
-           {:ok, client} <- uid_store_flags(client, uids, :add, ["\\Deleted"]) do
-        expunge_cmd =
-          if MapSet.member?(client.capabilities, "UIDPLUS"),
-            do: "UID EXPUNGE #{uid_set}",
-            else: "EXPUNGE"
-
-        case execute_command(client, expunge_cmd) do
-          {:ok, client, _, _} -> {:ok, client}
-          {:error, reason, _} -> {:error, reason}
-        end
+           {:ok, client} <- uid_expunge(client, uids) do
+        {:ok, client}
       else
         {:error, reason, _client} -> {:error, reason}
         {:error, reason} -> {:error, reason}

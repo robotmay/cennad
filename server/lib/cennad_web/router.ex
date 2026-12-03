@@ -3,6 +3,7 @@ defmodule CennadWeb.Router do
 
   pipeline :api do
     plug :accepts, ["json"]
+    plug CennadWeb.Plugs.TrustedProxyIp
   end
 
   pipeline :auth_rate_limited do
@@ -30,6 +31,11 @@ defmodule CennadWeb.Router do
     pipe_through [:api, :authenticated]
 
     post "/auth/logout", ApiController, :logout
+    get "/auth/sessions", ApiController, :list_sessions
+    delete "/auth/sessions/:id", ApiController, :revoke_session
+    post "/auth/password", ApiController, :change_password
+    post "/devices/push_token", ApiController, :register_push_token
+
     get "/bootstrap", ApiController, :bootstrap
     get "/sync", ApiController, :sync
 
@@ -38,6 +44,7 @@ defmodule CennadWeb.Router do
     put "/accounts/:id", ApiController, :update_account
     delete "/accounts/:id", ApiController, :delete_account
     post "/accounts/:id/backfill", ApiController, :backfill_account
+    post "/mailboxes/sync", ApiController, :sync_mailbox_folder
 
     get "/categories", ApiController, :list_categories
     post "/categories", ApiController, :create_category
@@ -45,11 +52,18 @@ defmodule CennadWeb.Router do
     delete "/categories/:id", ApiController, :delete_category
 
     post "/messages/hydrate", ApiController, :hydrate_messages
+    post "/messages/move", ApiController, :move_messages
+    post "/messages/bulk_flags", ApiController, :bulk_update_flags
     post "/messages/send", ApiController, :send_message
     get "/messages/:id/attachments/:part_id", ApiController, :download_attachment
     post "/messages/:id/flags", ApiController, :update_flags
     post "/messages/:id/feedback", ApiController, :submit_feedback
     post "/messages/:id/unsubscribe", ApiController, :one_click_unsubscribe
+
+    get "/drafts", ApiController, :list_drafts
+    post "/drafts", ApiController, :upsert_draft
+    delete "/drafts/:id", ApiController, :delete_draft
+    get "/contacts", ApiController, :list_contacts
 
     get "/privacy/stats", ApiController, :privacy_stats
     get "/privacy/rules", ApiController, :list_rules

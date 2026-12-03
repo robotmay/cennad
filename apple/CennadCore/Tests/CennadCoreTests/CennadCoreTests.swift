@@ -808,4 +808,78 @@ struct CennadCoreTests {
         #expect(engine.currentListLimit == SyncEngine.pageSize)
         #expect(engine.messageRows.count == SyncEngine.pageSize)
     }
+
+    @Test("Mailboxes (Archive/Trash/Sent), Conversation Threading, Draft Persistence, Contact Autocomplete, and Bulk Actions")
+    @MainActor
+    func mailboxesThreadingDraftsContactsAndBulkActions() throws {
+        let store = try MailStore()
+        let creds = InMemoryCredentialStore()
+        let engine = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales")
+
+        var m1 = sampleWireMessage(id: "th-1", uid: 201, subject: "Studio Order", syncSeq: 1)
+        m1.threadKey = "<shared-thread@wales.org>"
+        var m2 = sampleWireMessage(id: "th-2", uid: 202, subject: "Re: Studio Order", flags: ["\\Seen"], syncSeq: 2)
+        m2.threadKey = "<shared-thread@wales.org>"
+        let m3 = sampleWireMessage(id: "solo-3", uid: 203, subject: "Standalone Note", fromName: "Rhys", fromAddress: "rhys@cymru.wales", syncSeq: 3)
+
+        try store.upsertMessagesFromWire([m1, m2, m3], newSyncSeq: 3)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(messageId: "th-1", textPlain: "First in thread"),
+            HydratedBodyDTO(messageId: "th-2", textPlain: "Second in thread"),
+            HydratedBodyDTO(messageId: "solo-3", textPlain: "Standalone body")
+        ])
+
+        // 1. Conversation threading collapses shared threadKey into 1 row with threadCount == 2 and propagates unread
+        engine.groupByThread = true
+        engine.reloadFromLocalStore()
+        #expect(engine.messageRows.count == 2)
+        let threadHead = try #require(engine.messageRows.first(where: { $0.threadKey == "<shared-thread@wales.org>" }))
+        #expect(threadHead.threadCount == 2)
+        #expect(threadHead.isUnread == true)
+
+        let headStored = try #require(try store.getMessage(id: threadHead.id))
+        #expect(engine.messagesInThread(for: headStored).count == 2)
+
+        engine.groupByThread = false
+        #expect(engine.messageRows.count == 3)
+
+        // 2. Bulk flag update + Archive + Trash + Restore + Permanent Delete
+        try store.applyLocalBulkFlagUpdate(messageIds: ["th-1", "solo-3"], mode: "add", flags: ["\\Seen"], queueOffline: true)
+        #expect(try store.unreadSidebarCounts().nonJunk == 0)
+
+        try store.applyLocalMailboxMove(messageIds: ["solo-3"], destination: "archive", queueOffline: true)
+        engine.reloadFromLocalStore()
+        #expect(engine.messageRows.count == 2)
+        engine.selectSpecialMailbox(.archive)
+        #expect(engine.messageRows.map(\.id) == ["solo-3"])
+
+        try store.applyLocalMailboxMove(messageIds: ["solo-3"], destination: "trash", queueOffline: false)
+        engine.selectSpecialMailbox(.trash)
+        #expect(engine.messageRows.map(\.id) == ["solo-3"])
+
+        try store.applyLocalMailboxMove(messageIds: ["solo-3"], destination: "delete_permanent", queueOffline: false)
+        engine.reloadFromLocalStore()
+        #expect(engine.messageRows.isEmpty)
+        #expect(try store.getMessage(id: "solo-3") == nil)
+
+        // 3. Drafts persistence & Contact autocomplete
+        let draft = ComposeDraft(
+            accountId: "acc-1",
+            toRecipients: ["ceri@wales.dev"],
+            subject: "Print Quote",
+            bodyText: "Draft quote details"
+        )
+        engine.saveDraft(draft)
+        #expect(engine.drafts.count == 1)
+        #expect(engine.drafts.first?.subject == "Print Quote")
+
+        try store.saveKnownContacts(["ceri@wales.dev", "megan@cardiff.co.uk"])
+        let matches = engine.suggestContacts(for: "rhys")
+        #expect(matches.contains(where: { $0.address == "rhys@cymru.wales" }))
+        let meganMatches = engine.suggestContacts(for: "megan")
+        #expect(meganMatches.map(\.address) == ["megan@cardiff.co.uk"])
+
+        engine.deleteDraft(id: draft.id)
+        #expect(engine.drafts.isEmpty)
+    }
 }

@@ -5,6 +5,7 @@ defmodule CennadWeb.ApiController do
   `conn.assigns.user_id`.
   """
   use CennadWeb, :controller
+  import Ecto.Query, only: [from: 2]
 
   alias Cennad.{Accounts, Ingest, Mail, Privacy, Repo, Runtime, SMTP, Triage}
   alias Cennad.Mail.Message
@@ -17,31 +18,47 @@ defmodule CennadWeb.ApiController do
   end
 
   def register(conn, %{"email" => email, "password" => password} = params) do
-    if System.get_env("CENNAD_ALLOW_REGISTRATION", "true") in ["false", "0"] do
-      conn
-      |> put_status(:forbidden)
-      |> json(%{error: "New user registration is disabled on this server."})
-    else
-      case Accounts.register_user(%{email: email, password: password}) do
-        {:ok, user} ->
-          {:ok, token, _} =
-            Accounts.issue_api_token(user,
-              device_name: params["device_name"],
-              apns_token: params["apns_token"]
-            )
+    default_allow =
+      if Application.get_env(:cennad, :allow_registration_default, true),
+        do: "true",
+        else: "false"
 
-          conn
-          |> put_status(:created)
-          |> json(%{
-            user: %{id: user.id, email: user.email, sync_seq: user.next_sync_seq},
-            token: token
-          })
+    allow_env = System.get_env("CENNAD_ALLOW_REGISTRATION", default_allow)
+    invite_required = System.get_env("CENNAD_REGISTRATION_INVITE_CODE")
 
-        {:error, changeset} ->
-          conn
-          |> put_status(:unprocessable_entity)
-          |> json(%{errors: format_changeset_errors(changeset)})
-      end
+    cond do
+      allow_env in ["false", "0"] ->
+        conn
+        |> put_status(:forbidden)
+        |> json(%{error: "New user registration is disabled on this server."})
+
+      is_binary(invite_required) and invite_required != "" and
+          params["invite_code"] != invite_required ->
+        conn
+        |> put_status(:forbidden)
+        |> json(%{error: "A valid invite code is required to register on this server."})
+
+      true ->
+        case Accounts.register_user(%{email: email, password: password}) do
+          {:ok, user} ->
+            {:ok, token, _} =
+              Accounts.issue_api_token(user,
+                device_name: params["device_name"],
+                apns_token: params["apns_token"]
+              )
+
+            conn
+            |> put_status(:created)
+            |> json(%{
+              user: %{id: user.id, email: user.email, sync_seq: user.next_sync_seq},
+              token: token
+            })
+
+          {:error, changeset} ->
+            conn
+            |> put_status(:unprocessable_entity)
+            |> json(%{errors: format_changeset_errors(changeset)})
+        end
     end
   end
 
@@ -71,12 +88,67 @@ defmodule CennadWeb.ApiController do
   end
 
   def logout(conn, _params) do
-    case get_req_header(conn, "authorization") do
-      ["Bearer " <> token] -> Accounts.revoke_api_token(String.trim(token))
+    case bearer_token(conn) do
+      token when is_binary(token) -> Accounts.revoke_api_token(token)
       _ -> :ok
     end
 
     send_resp(conn, 204, "")
+  end
+
+  def list_sessions(conn, _params) do
+    sessions = Accounts.list_active_sessions(conn.assigns.user_id, bearer_token(conn))
+    json(conn, %{sessions: sessions})
+  end
+
+  def revoke_session(conn, %{"id" => session_id}) do
+    with {:ok, _} <- Ecto.UUID.cast(session_id),
+         :ok <- Accounts.revoke_session_by_id(conn.assigns.user_id, session_id) do
+      send_resp(conn, 204, "")
+    else
+      _ -> conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def change_password(
+        conn,
+        %{"current_password" => current_password, "new_password" => new_password}
+      ) do
+    user = conn.assigns.current_user
+
+    case Accounts.change_user_password(
+           user,
+           to_string(current_password),
+           to_string(new_password),
+           bearer_token(conn)
+         ) do
+      {:ok, _updated} ->
+        json(conn, %{status: "password_updated"})
+
+      {:error, :invalid_current_password} ->
+        conn
+        |> put_status(:unauthorized)
+        |> json(%{error: "Current password is incorrect."})
+
+      {:error, %Ecto.Changeset{} = cs} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{errors: format_changeset_errors(cs)})
+    end
+  end
+
+  def register_push_token(conn, %{"apns_token" => apns_token} = params)
+      when is_binary(apns_token) do
+    case bearer_token(conn) do
+      token when is_binary(token) ->
+        case Accounts.update_apns_token(token, apns_token, params["device_name"]) do
+          :ok -> json(conn, %{status: "registered"})
+          {:error, _} -> conn |> put_status(:not_found) |> json(%{error: "session_not_found"})
+        end
+
+      _ ->
+        conn |> put_status(:unauthorized) |> json(%{error: "unauthorized"})
+    end
   end
 
   # --- Bootstrap & Delta Sync ---
@@ -93,13 +165,17 @@ defmodule CennadWeb.ApiController do
     accounts = Mail.list_mail_accounts(user_id) |> Enum.map(&serialize_account/1)
     playbook = Mail.latest_playbook(user_id)
     preferences = Accounts.get_preferences(user_id)
+    drafts = Mail.list_compose_drafts(user_id) |> Enum.map(&serialize_draft/1)
+    contacts = Mail.list_trusted_contact_addresses(user_id)
 
     json(conn, %{
       user: %{id: user.id, email: user.email, sync_seq: user.next_sync_seq},
       categories: categories,
       accounts: accounts,
       playbook: serialize_playbook(playbook),
-      preferences: preferences
+      preferences: preferences,
+      drafts: drafts,
+      contacts: contacts
     })
   end
 
@@ -664,7 +740,191 @@ defmodule CennadWeb.ApiController do
     end
   end
 
+  # --- Archive, Trash, Restore, Bulk Flags, Folder Sync, Drafts & Contacts ---
+
+  def move_messages(conn, %{"message_ids" => ids, "destination" => dest})
+      when is_list(ids) and dest in ["archive", "trash", "inbox", "delete_permanent"] do
+    user_id = conn.assigns.user_id
+
+    valid_ids =
+      ids
+      |> Enum.take(100)
+      |> Enum.filter(&(is_binary(&1) and match?({:ok, _}, Ecto.UUID.cast(&1))))
+
+    msgs =
+      if valid_ids == [] do
+        []
+      else
+        from_query = from(m in Message, where: m.id in ^valid_ids)
+        Repo.all(from_query, user_id: user_id)
+      end
+
+    accounts_map = Mail.list_mail_accounts(user_id) |> Map.new(&{&1.id, &1})
+    categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+
+    updated_msgs =
+      Enum.flat_map(msgs, fn msg ->
+        acct = Map.get(accounts_map, msg.account_id)
+        apply_single_move(user_id, msg, acct, dest)
+      end)
+
+    json(conn, %{
+      messages: Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
+    })
+  end
+
+  def bulk_update_flags(conn, %{"message_ids" => ids, "mode" => mode_str, "flags" => flags})
+      when is_list(ids) and is_list(flags) do
+    user_id = conn.assigns.user_id
+    mode = parse_flag_mode(mode_str)
+
+    if not Enum.all?(flags, &Cennad.IMAP.Wire.valid_flag_atom?/1) do
+      conn |> put_status(:unprocessable_entity) |> json(%{error: "invalid_imap_flag"})
+    else
+      valid_ids =
+        ids
+        |> Enum.take(100)
+        |> Enum.filter(&(is_binary(&1) and match?({:ok, _}, Ecto.UUID.cast(&1))))
+
+      msgs =
+        if valid_ids == [] do
+          []
+        else
+          Repo.all(from(m in Message, where: m.id in ^valid_ids), user_id: user_id)
+        end
+
+      # Group upstream IMAP UID STORE by {account_id, mailbox} for 1 round-trip per mailbox!
+      msgs
+      |> Enum.filter(&(&1.uid > 0))
+      |> Enum.group_by(&{&1.account_id, &1.mailbox})
+      |> Enum.each(fn {{acct_id, mailbox}, group} ->
+        _ = Runtime.store_flags(user_id, acct_id, mailbox, Enum.map(group, & &1.uid), mode, flags)
+      end)
+
+      categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+
+      updated_msgs =
+        Enum.flat_map(msgs, fn msg ->
+          new_flags =
+            case mode do
+              :add -> Enum.uniq(msg.flags ++ flags)
+              :remove -> msg.flags -- flags
+              :set -> flags
+            end
+
+          case Mail.upsert_message_metadata(user_id, %{
+                 account_id: msg.account_id,
+                 mailbox: msg.mailbox,
+                 uid: msg.uid,
+                 uid_validity: msg.uid_validity,
+                 category_id: msg.category_id,
+                 flags: new_flags,
+                 encrypted_envelope: msg.encrypted_envelope,
+                 priority: msg.priority,
+                 spam_score: msg.spam_score,
+                 triage_status: msg.triage_status,
+                 ai_model: msg.ai_model,
+                 ai_reasoning_encrypted: msg.ai_reasoning_encrypted,
+                 provenance: msg.provenance,
+                 tracker_count: msg.tracker_count
+               }) do
+            {:ok, u} -> [u]
+            _ -> []
+          end
+        end)
+
+      json(conn, %{
+        messages: Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
+      })
+    end
+  end
+
+  def sync_mailbox_folder(conn, %{"folder" => folder})
+      when folder in ["sent", "archive", "trash"] do
+    {:ok, synced} = Ingest.sync_mailbox_folder(conn.assigns.user_id, folder)
+    json(conn, %{synced: synced})
+  end
+
+  def list_drafts(conn, _params) do
+    drafts = Mail.list_compose_drafts(conn.assigns.user_id) |> Enum.map(&serialize_draft/1)
+    json(conn, %{drafts: drafts})
+  end
+
+  def upsert_draft(conn, %{"id" => draft_id, "payload" => payload} = params)
+      when is_map(payload) do
+    user_id = conn.assigns.user_id
+
+    with {:ok, uuid} <- Ecto.UUID.cast(draft_id),
+         {:ok, draft} <- Mail.upsert_compose_draft(user_id, uuid, params["account_id"], payload) do
+      json(conn, %{draft: serialize_draft(draft)})
+    else
+      _ -> conn |> put_status(:unprocessable_entity) |> json(%{error: "invalid_draft"})
+    end
+  end
+
+  def delete_draft(conn, %{"id" => draft_id}) do
+    with {:ok, uuid} <- Ecto.UUID.cast(draft_id) do
+      Mail.delete_compose_draft(conn.assigns.user_id, uuid)
+      send_resp(conn, 204, "")
+    else
+      _ -> conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def list_contacts(conn, _params) do
+    contacts = Mail.list_trusted_contact_addresses(conn.assigns.user_id)
+    json(conn, %{contacts: contacts})
+  end
+
   # Serializers & helpers
+
+  defp apply_single_move(_user_id, _msg, nil, _dest), do: []
+
+  defp apply_single_move(user_id, msg, acct, "delete_permanent") do
+    if msg.uid > 0 do
+      _ = Runtime.expunge_messages(user_id, acct.id, msg.mailbox, [msg.uid])
+    end
+
+    case Mail.soft_delete_message(user_id, msg) do
+      {:ok, deleted_msg} -> [deleted_msg]
+      _ -> []
+    end
+  end
+
+  defp apply_single_move(user_id, msg, acct, dest) when dest in ["archive", "trash", "inbox"] do
+    target_mailbox =
+      case dest do
+        "archive" -> acct.archive_mailbox || "Archive"
+        "trash" -> acct.trash_mailbox || "Trash"
+        "inbox" -> "INBOX"
+      end
+
+    if msg.mailbox != target_mailbox and msg.uid > 0 do
+      _ = Runtime.move_messages(user_id, acct.id, msg.mailbox, [msg.uid], target_mailbox)
+    end
+
+    case Mail.move_message_mailbox(user_id, msg, target_mailbox) do
+      {:ok, moved_msg} -> [moved_msg]
+      _ -> []
+    end
+  end
+
+  defp serialize_draft(draft) do
+    %{
+      id: draft.id,
+      account_id: draft.account_id,
+      payload: draft.encrypted_payload || %{},
+      sync_seq: draft.sync_seq,
+      updated_at: draft.updated_at
+    }
+  end
+
+  defp bearer_token(conn) do
+    case get_req_header(conn, "authorization") do
+      ["Bearer " <> token] -> String.trim(token)
+      _ -> nil
+    end
+  end
 
   defp serialize_account(acc) do
     %{
@@ -679,6 +939,8 @@ defmodule CennadWeb.ApiController do
       last_error: acc.last_error,
       junk_mailbox: acc.junk_mailbox,
       sent_mailbox: acc.sent_mailbox,
+      archive_mailbox: acc.archive_mailbox,
+      trash_mailbox: acc.trash_mailbox,
       ai_config: acc.ai_config
     }
   end

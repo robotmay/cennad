@@ -1,5 +1,11 @@
 import SwiftUI
+import UserNotifications
 import CennadCore
+
+extension Notification.Name {
+    static let cennadAPNsTokenReceived = Notification.Name("CennadDidReceiveAPNsToken")
+}
+
 #if os(macOS)
 import AppKit
 
@@ -8,6 +14,9 @@ final class CennadMacAppDelegate: NSObject, NSApplicationDelegate {
     private var menuObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let appIcon = NSImage(named: "AppIcon") {
+            NSApp.applicationIconImage = appIcon
+        }
         stripAppMenuIcons()
         menuObserver = NotificationCenter.default.addObserver(
             forName: NSMenu.didBeginTrackingNotification,
@@ -41,12 +50,122 @@ private struct SettingsMenuCommandButton: View {
         .keyboardShortcut(",", modifiers: [.command])
     }
 }
+
+private struct MessageMenuCommands: View {
+    @Bindable var engine: SyncEngine
+    @Environment(\.openWindow) private var openWindow
+
+    private var selectedIds: [String] {
+        Array(engine.selectedMessageIds)
+    }
+
+    var body: some View {
+        Button("New Message") {
+            openWindow(id: "compose", value: ComposeDraft.newMessage(defaultAccountId: engine.accounts.first?.id))
+        }
+        .keyboardShortcut("n", modifiers: [.command])
+        .disabled(!engine.isAuthenticated)
+
+        Divider()
+
+        Button("Reply") {
+            guard let msg = engine.selectedMessage else { return }
+            openWindow(id: "compose", value: ComposeDraft.reply(to: msg, includeQuote: engine.quoteOriginalOnReply))
+        }
+        .keyboardShortcut("r", modifiers: [.command])
+        .disabled(engine.selectedMessage == nil)
+
+        Button("Reply All") {
+            guard let msg = engine.selectedMessage else { return }
+            let myAddrs = Set(engine.accounts.map { $0.emailAddress.lowercased() })
+            openWindow(id: "compose", value: ComposeDraft.replyAll(to: msg, myAddresses: myAddrs, includeQuote: engine.quoteOriginalOnReply))
+        }
+        .keyboardShortcut("r", modifiers: [.command, .shift])
+        .disabled(engine.selectedMessage == nil)
+
+        Button("Forward") {
+            guard let msg = engine.selectedMessage else { return }
+            openWindow(id: "compose", value: ComposeDraft.forward(of: msg))
+        }
+        .keyboardShortcut("f", modifiers: [.command, .shift])
+        .disabled(engine.selectedMessage == nil)
+
+        Divider()
+
+        Button("Archive") {
+            let ids = selectedIds
+            Task { await engine.moveMessages(ids, to: "archive") }
+        }
+        .keyboardShortcut("a", modifiers: [.command, .control])
+        .disabled(selectedIds.isEmpty)
+
+        Button("Move to Trash") {
+            let ids = selectedIds
+            let dest = engine.selectedMailboxScope == .trash ? "delete_permanent" : "trash"
+            Task { await engine.moveMessages(ids, to: dest) }
+        }
+        .keyboardShortcut(.delete, modifiers: [.command])
+        .disabled(selectedIds.isEmpty)
+
+        Divider()
+
+        Button("Toggle Read / Unread") {
+            let ids = selectedIds
+            let markRead = engine.selectedMessage?.isUnread ?? true
+            Task { await engine.setReadBulk(ids, read: markRead) }
+        }
+        .keyboardShortcut("u", modifiers: [.command, .shift])
+        .disabled(selectedIds.isEmpty)
+
+        Button("Toggle Flag") {
+            let ids = selectedIds
+            let addFlag = !(engine.selectedMessage?.isFlagged ?? false)
+            Task { await engine.setFlaggedBulk(ids, flagged: addFlag) }
+        }
+        .keyboardShortcut("l", modifiers: [.command, .shift])
+        .disabled(selectedIds.isEmpty)
+
+        Button("Mark as Junk") {
+            let ids = selectedIds
+            Task { await engine.markVerdictBulk(ids, verdict: "junk", categorySlug: "quarantine") }
+        }
+        .keyboardShortcut("j", modifiers: [.command, .shift])
+        .disabled(selectedIds.isEmpty)
+    }
+}
+#elseif os(iOS)
+import UIKit
+
+final class CennadIOSAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            guard granted else { return }
+            DispatchQueue.main.async {
+                UIApplication.shared.registerForRemoteNotifications()
+            }
+        }
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        NotificationCenter.default.post(name: .cennadAPNsTokenReceived, object: hex)
+    }
+}
 #endif
 
 @main
 struct CennadApp: App {
     #if os(macOS)
     @NSApplicationDelegateAdaptor(CennadMacAppDelegate.self) private var appDelegate
+    #elseif os(iOS)
+    @UIApplicationDelegateAdaptor(CennadIOSAppDelegate.self) private var appDelegate
     #endif
     @State private var engine: SyncEngine
 
@@ -67,6 +186,13 @@ struct CennadApp: App {
     var body: some Scene {
         WindowGroup {
             RootSplitView(engine: engine)
+                #if os(iOS)
+                .onReceive(NotificationCenter.default.publisher(for: .cennadAPNsTokenReceived)) { note in
+                    if let hex = note.object as? String {
+                        engine.registerAPNsDeviceToken(hex, deviceName: UIDevice.current.name)
+                    }
+                }
+                #endif
         }
         #if os(macOS)
         .defaultSize(width: 1300, height: 820)
@@ -79,6 +205,9 @@ struct CennadApp: App {
                         try? engine.logout()
                     }
                 }
+            }
+            CommandMenu("Message") {
+                MessageMenuCommands(engine: engine)
             }
         }
         #endif

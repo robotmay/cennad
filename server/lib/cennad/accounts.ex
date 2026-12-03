@@ -95,17 +95,156 @@ defmodule Cennad.Accounts do
 
   @spec revoke_api_token(String.t()) :: :ok
   def revoke_api_token(encoded_token) when is_binary(encoded_token) do
-    case Base.url_decode64(encoded_token, padding: false) do
-      {:ok, raw_bytes} ->
-        token_hash = :crypto.hash(:sha256, raw_bytes)
-
+    case decode_token_hash(encoded_token) do
+      {:ok, token_hash} ->
         from(t in UserToken, where: t.context == ^@api_context and t.token_hash == ^token_hash)
         |> Repo.delete_all()
 
         :ok
 
-      _ ->
+      :error ->
         :ok
+    end
+  end
+
+  @spec update_apns_token(String.t(), String.t(), String.t() | nil) :: :ok | {:error, :not_found}
+  def update_apns_token(encoded_token, apns_token_hex, device_name \\ nil)
+      when is_binary(encoded_token) and is_binary(apns_token_hex) do
+    clean_hex = apns_token_hex |> String.trim() |> String.downcase()
+
+    with {:ok, token_hash} <- decode_token_hash(encoded_token),
+         %UserToken{} = rec <-
+           Repo.one(
+             from(t in UserToken,
+               where: t.context == ^@api_context and t.token_hash == ^token_hash
+             )
+           ) do
+      changes =
+        %{
+          encrypted_apns_token: clean_hex,
+          last_used_at: DateTime.utc_now()
+        }
+        |> then(fn map ->
+          if is_binary(device_name) and String.trim(device_name) != "",
+            do: Map.put(map, :device_name, String.trim(device_name)),
+            else: map
+        end)
+
+      rec
+      |> Ecto.Changeset.change(changes)
+      |> Repo.update!()
+
+      :ok
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  @spec list_apns_tokens_for_user(Ecto.UUID.t()) :: [%{id: Ecto.UUID.t(), apns_token: String.t()}]
+  def list_apns_tokens_for_user(user_id) when is_binary(user_id) do
+    from(t in UserToken,
+      where:
+        t.user_id == ^user_id and t.context == ^@api_context and
+          not is_nil(t.encrypted_apns_token) and
+          t.inserted_at > ago(@token_max_age_days, "day")
+    )
+    |> Repo.all()
+    |> Enum.flat_map(fn t ->
+      case t.encrypted_apns_token do
+        hex when is_binary(hex) and hex != "" -> [%{id: t.id, apns_token: hex}]
+        _ -> []
+      end
+    end)
+  end
+
+  @spec clear_apns_token_by_token_id(Ecto.UUID.t()) :: :ok
+  def clear_apns_token_by_token_id(token_id) when is_binary(token_id) do
+    if rec = Repo.get(UserToken, token_id) do
+      rec
+      |> Ecto.Changeset.change(%{encrypted_apns_token: nil})
+      |> Repo.update!()
+    end
+
+    :ok
+  end
+
+  @spec list_active_sessions(Ecto.UUID.t(), String.t() | nil) :: [map()]
+  def list_active_sessions(user_id, current_encoded_token \\ nil) when is_binary(user_id) do
+    current_hash =
+      case current_encoded_token && decode_token_hash(current_encoded_token) do
+        {:ok, h} -> h
+        _ -> nil
+      end
+
+    from(t in UserToken,
+      where:
+        t.user_id == ^user_id and t.context == ^@api_context and
+          t.inserted_at > ago(@token_max_age_days, "day"),
+      order_by: [desc: t.last_used_at, desc: t.inserted_at]
+    )
+    |> Repo.all()
+    |> Enum.map(fn t ->
+      %{
+        id: t.id,
+        device_name: t.device_name || "Cennad Client",
+        has_push_token: is_binary(t.encrypted_apns_token) and t.encrypted_apns_token != "",
+        is_current: current_hash != nil and t.token_hash == current_hash,
+        last_used_at: t.last_used_at,
+        inserted_at: t.inserted_at
+      }
+    end)
+  end
+
+  @spec revoke_session_by_id(Ecto.UUID.t(), Ecto.UUID.t()) :: :ok | {:error, :not_found}
+  def revoke_session_by_id(user_id, session_id)
+      when is_binary(user_id) and is_binary(session_id) do
+    {deleted, _} =
+      from(t in UserToken,
+        where: t.user_id == ^user_id and t.id == ^session_id and t.context == ^@api_context
+      )
+      |> Repo.delete_all()
+
+    if deleted > 0, do: :ok, else: {:error, :not_found}
+  end
+
+  @spec change_user_password(User.t(), String.t(), String.t(), String.t() | nil) ::
+          {:ok, User.t()} | {:error, :invalid_current_password | Ecto.Changeset.t()}
+  def change_user_password(
+        %User{} = user,
+        current_password,
+        new_password,
+        keep_encoded_token \\ nil
+      )
+      when is_binary(current_password) and is_binary(new_password) do
+    if not Bcrypt.verify_pass(current_password, user.password_hash) do
+      {:error, :invalid_current_password}
+    else
+      case user |> User.password_changeset(%{password: new_password}) |> Repo.update() do
+        {:ok, updated_user} ->
+          case keep_encoded_token && decode_token_hash(keep_encoded_token) do
+            {:ok, keep_hash} ->
+              from(t in UserToken,
+                where: t.user_id == ^user.id and t.token_hash != ^keep_hash
+              )
+              |> Repo.delete_all()
+
+            _ ->
+              from(t in UserToken, where: t.user_id == ^user.id)
+              |> Repo.delete_all()
+          end
+
+          {:ok, updated_user}
+
+        {:error, cs} ->
+          {:error, cs}
+      end
+    end
+  end
+
+  defp decode_token_hash(encoded_token) when is_binary(encoded_token) do
+    case Base.url_decode64(String.trim(encoded_token), padding: false) do
+      {:ok, raw_bytes} -> {:ok, :crypto.hash(:sha256, raw_bytes)}
+      _ -> :error
     end
   end
 

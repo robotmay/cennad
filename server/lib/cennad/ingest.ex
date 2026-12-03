@@ -130,8 +130,26 @@ defmodule Cennad.Ingest do
         |> Repo.all(user_id: user_id)
       end
 
+    {synthetic_msgs, imap_msgs} = Enum.split_with(messages, &(&1.uid < 0))
+
+    synthetic_hydrated =
+      Enum.map(synthetic_msgs, fn msg ->
+        env = msg.encrypted_envelope || %{}
+
+        %{
+          message_id: msg.id,
+          text_plain: env["preview"] || "",
+          html_sanitized: nil,
+          remote_image_count: 0,
+          blocked_beacon_count: 0,
+          unwrapped_link_count: 0,
+          disguised_links: [],
+          attachments: []
+        }
+      end)
+
     hydrated =
-      messages
+      imap_msgs
       |> Enum.group_by(&{&1.account_id, &1.mailbox})
       |> Enum.flat_map(fn {{account_id, mailbox}, group_msgs} ->
         group_msgs
@@ -166,7 +184,7 @@ defmodule Cennad.Ingest do
         end)
       end)
 
-    {:ok, hydrated}
+    {:ok, synthetic_hydrated ++ hydrated}
   end
 
   @spec serialize_message_metadata(Message.t(), %{optional(Ecto.UUID.t()) => Category.t()}) ::
@@ -358,6 +376,10 @@ defmodule Cennad.Ingest do
         Runtime.user_topic(user_id),
         {:mail_synced, live_payload}
       )
+
+      if allow_move_to_junk? and effective_mailbox == "INBOX" do
+        _ = Cennad.Push.APNs.notify_new_message(user_id, msg, notify_policy)
+      end
 
       {:ok, msg}
     end
@@ -570,5 +592,137 @@ defmodule Cennad.Ingest do
       _ ->
         client
     end
+  end
+
+  @doc """
+  Synchronizes the latest messages (up to `limit`, default 40) from a non-INBOX folder
+  (`"sent"`, `"archive"`, or `"trash"`) across all active mail accounts for `user_id`.
+  """
+  @spec sync_mailbox_folder(Ecto.UUID.t(), String.t(), pos_integer()) :: {:ok, non_neg_integer()}
+  def sync_mailbox_folder(user_id, folder_role, limit \\ 40)
+      when folder_role in ["sent", "archive", "trash"] do
+    accounts = Mail.list_mail_accounts(user_id) |> Enum.filter(&(&1.status == "active"))
+
+    total =
+      Enum.reduce(accounts, 0, fn account, acc ->
+        mailbox_name =
+          case folder_role do
+            "sent" -> account.sent_mailbox || "Sent"
+            "archive" -> account.archive_mailbox || "Archive"
+            "trash" -> account.trash_mailbox || "Trash"
+          end
+
+        acc + sync_single_account_folder(user_id, account, mailbox_name, limit)
+      end)
+
+    {:ok, total}
+  end
+
+  defp sync_single_account_folder(user_id, account, mailbox_name, limit) do
+    Process.flag(:sensitive, true)
+    creds = account.encrypted_credentials || %{}
+    transport = Application.get_env(:cennad, :imap_transport, Cennad.IMAP.Transport.SSL)
+
+    with {:ok, client} <-
+           Cennad.IMAP.Client.connect(
+             host: account.imap_host,
+             port: account.imap_port,
+             transport: transport,
+             timeout: 20_000
+           ) do
+      try do
+        with {:ok, client} <-
+               Cennad.IMAP.Client.login(client, creds["username"], creds["password"]),
+             {:ok, client, info} <- Cennad.IMAP.Client.examine(client, mailbox_name),
+             {:ok, client, all_uids} <- Cennad.IMAP.Client.uid_search(client, "ALL") do
+          uid_val = info.uid_validity || 1
+
+          existing_uids =
+            from(m in Message,
+              where: m.account_id == ^account.id and m.mailbox == ^mailbox_name,
+              select: m.uid
+            )
+            |> Repo.all(user_id: user_id)
+            |> MapSet.new()
+
+          target_uids =
+            all_uids
+            |> Enum.sort(:desc)
+            |> Enum.take(limit)
+            |> Enum.reject(&MapSet.member?(existing_uids, &1))
+
+          case Cennad.IMAP.Client.uid_fetch(
+                 client,
+                 target_uids,
+                 ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[]"]
+               ) do
+            {:ok, _client, fetched_list} ->
+              Enum.count(fetched_list, fn fetched ->
+                raw = get_in(fetched, [:bodies, "BODY[]"]) || ""
+
+                ingest_folder_message_without_ai(
+                  user_id,
+                  account,
+                  mailbox_name,
+                  uid_val,
+                  fetched,
+                  raw
+                )
+              end)
+
+            _ ->
+              0
+          end
+        else
+          _ -> 0
+        end
+      after
+        Cennad.IMAP.Client.close(client)
+      end
+    else
+      _ -> 0
+    end
+  end
+
+  defp ingest_folder_message_without_ai(user_id, account, mailbox_name, uid_val, fetched, raw) do
+    uid = fetched.uid
+    mime = MIME.parse(raw)
+    prov = Provenance.analyze(mime)
+
+    privacy =
+      TrackerInspector.inspect_and_sanitize(mime.html_raw,
+        user_id: user_id,
+        sender_domain: mime.envelope.from_domain,
+        inline_cids: mime.inline_cids
+      )
+
+    true_date =
+      MIME.parse_email_datetime(
+        Map.get(fetched, :internal_date_raw),
+        mime.envelope.date_raw
+      )
+
+    attrs = %{
+      account_id: account.id,
+      mailbox: mailbox_name,
+      uid: uid,
+      uid_validity: uid_val,
+      message_id_header: mime.envelope.message_id,
+      thread_key: mime.envelope.thread_key,
+      flags: Map.get(fetched, :flags, ["\\Seen"]),
+      internal_date: true_date,
+      size_bytes: Map.get(fetched, :size_bytes, byte_size(raw)),
+      has_attachments: mime.has_attachments,
+      encrypted_envelope: stringify_envelope(mime.envelope),
+      provenance: stringify_map(prov),
+      tracker_count: length(privacy.detections),
+      unsubscribe_info: stringify_map(prov.unsubscribe),
+      priority: "normal",
+      spam_score: 0.0,
+      triage_status: "triaged",
+      ai_model: "folder_sync"
+    }
+
+    match?({:ok, _}, Mail.upsert_message_metadata(user_id, attrs))
   end
 end

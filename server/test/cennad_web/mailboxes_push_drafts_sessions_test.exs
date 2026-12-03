@@ -1,0 +1,246 @@
+defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
+  use CennadWeb.ConnCase, async: false
+
+  alias Cennad.{Accounts, Mail, Repo}
+  alias Cennad.Push.APNs
+
+  test "supports Archive, Trash, Restore, Permanent Delete, Bulk Flags, Drafts RLS, APNs ES256 push, and Session/Password security",
+       %{conn: base_conn} do
+    {:ok, alice} =
+      Accounts.register_user(%{
+        email: "features-alice@cennad.wales",
+        password: "alice-password-123"
+      })
+
+    {:ok, bob} =
+      Accounts.register_user(%{email: "features-bob@cennad.wales", password: "bob-password-123"})
+
+    {:ok, alice_mac_token, _} = Accounts.issue_api_token(alice, device_name: "Alice MacBook Pro")
+    {:ok, alice_ios_token, _} = Accounts.issue_api_token(alice, device_name: "Cheery iPhone")
+    {:ok, bob_token, _} = Accounts.issue_api_token(bob, device_name: "Bob iPad")
+
+    mac_conn = put_req_header(base_conn, "authorization", "Bearer #{alice_mac_token}")
+    ios_conn = put_req_header(base_conn, "authorization", "Bearer #{alice_ios_token}")
+    bob_conn = put_req_header(base_conn, "authorization", "Bearer #{bob_token}")
+
+    {:ok, acct} =
+      Mail.create_mail_account(alice.id, %{
+        label: "Shop Migadu",
+        email_address: "shop@cennad.wales",
+        imap_host: "imap.migadu.com",
+        imap_port: 993,
+        smtp_host: "smtp.migadu.com",
+        smtp_port: 465,
+        encrypted_credentials: %{"username" => "shop@cennad.wales", "password" => "secret"}
+      })
+
+    {:ok, m1} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: acct.id,
+        mailbox: "INBOX",
+        uid: -101,
+        uid_validity: 1,
+        flags: [],
+        encrypted_envelope: %{
+          "subject" => "Order #501",
+          "from_name" => "Customer",
+          "from_address" => "buyer@example.com",
+          "preview" => "Order details"
+        }
+      })
+
+    {:ok, m2} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: acct.id,
+        mailbox: "INBOX",
+        uid: -102,
+        uid_validity: 1,
+        flags: [],
+        encrypted_envelope: %{
+          "subject" => "Order #502",
+          "from_name" => "Customer 2",
+          "from_address" => "buyer2@example.com",
+          "preview" => "Second order"
+        }
+      })
+
+    # 1. Bulk mark as read + flagged
+    resp_flags =
+      mac_conn
+      |> post("/api/v1/messages/bulk_flags", %{
+        "message_ids" => [m1.id, m2.id],
+        "mode" => "add",
+        "flags" => ["\\Seen", "\\Flagged"]
+      })
+      |> json_response(200)
+
+    assert length(resp_flags["messages"]) == 2
+    assert Enum.all?(resp_flags["messages"], &("\\Seen" in &1["flags"]))
+
+    # 2. Move m1 -> Archive, m2 -> Trash, restore m1 -> INBOX, permanently delete m2
+    resp_arch =
+      mac_conn
+      |> post("/api/v1/messages/move", %{
+        "message_ids" => [m1.id],
+        "destination" => "archive"
+      })
+      |> json_response(200)
+
+    assert [%{"mailbox" => "Archive"}] = resp_arch["messages"]
+
+    resp_trash =
+      mac_conn
+      |> post("/api/v1/messages/move", %{
+        "message_ids" => [m2.id],
+        "destination" => "trash"
+      })
+      |> json_response(200)
+
+    assert [%{"mailbox" => "Trash"}] = resp_trash["messages"]
+
+    resp_restore =
+      mac_conn
+      |> post("/api/v1/messages/move", %{
+        "message_ids" => [m1.id],
+        "destination" => "inbox"
+      })
+      |> json_response(200)
+
+    assert [%{"mailbox" => "INBOX"}] = resp_restore["messages"]
+
+    resp_del =
+      mac_conn
+      |> post("/api/v1/messages/move", %{
+        "message_ids" => [m2.id],
+        "destination" => "delete_permanent"
+      })
+      |> json_response(200)
+
+    assert [%{"deleted_at" => del_ts}] = resp_del["messages"]
+    assert is_binary(del_ts)
+
+    # 3. Encrypted Compose Drafts + Cross-Tenant RLS safety
+    draft_id = Ecto.UUID.generate()
+
+    saved_draft =
+      mac_conn
+      |> post("/api/v1/drafts", %{
+        "id" => draft_id,
+        "account_id" => acct.id,
+        "payload" => %{
+          "to" => ["ceri@wales.dev"],
+          "subject" => "Draft reply",
+          "body_text" => "Work in progress draft"
+        }
+      })
+      |> json_response(200)
+
+    assert saved_draft["draft"]["payload"]["subject"] == "Draft reply"
+
+    # Alice's iOS client sees the synced draft; Bob sees zero drafts (RLS enforced!)
+    ios_drafts = ios_conn |> get("/api/v1/drafts") |> json_response(200)
+    assert [%{"id" => ^draft_id}] = ios_drafts["drafts"]
+
+    bob_drafts = bob_conn |> get("/api/v1/drafts") |> json_response(200)
+    assert bob_drafts["drafts"] == []
+
+    {:ok, bob_rls_rows} =
+      Repo.with_tenant(bob.id, fn ->
+        Mail.list_compose_drafts(bob.id)
+      end)
+
+    assert bob_rls_rows == []
+
+    assert response(delete(ios_conn, "/api/v1/drafts/#{draft_id}"), 204)
+    assert (mac_conn |> get("/api/v1/drafts") |> json_response(200))["drafts"] == []
+
+    # 4. APNs device token registration + ES256 JWT + mutable-content payload + 410 cleanup
+    ios_conn
+    |> post("/api/v1/devices/push_token", %{
+      "apns_token" => "deadbeef0123456789abcdef",
+      "device_name" => "Cheery"
+    })
+    |> json_response(200)
+
+    ec_priv = :public_key.generate_key({:namedCurve, :secp256r1})
+    pem_entry = :public_key.pem_entry_encode(:ECPrivateKey, ec_priv)
+    pem_str = :public_key.pem_encode([pem_entry])
+
+    test_pid = self()
+
+    apns_plug = fn conn ->
+      {:ok, raw, conn} = Plug.Conn.read_body(conn)
+      send(test_pid, {:apns_request, conn.request_path, conn.req_headers, Jason.decode!(raw)})
+      Plug.Conn.send_resp(conn, 200, "{}")
+    end
+
+    assert {:ok, 1} =
+             APNs.notify_new_message(alice.id, m1, "push",
+               key_id: "KEY1234567",
+               team_id: "LUTPKL9276",
+               private_key_pem: pem_str,
+               server_url: "https://cennad.wales",
+               req_options: [plug: apns_plug]
+             )
+
+    assert_receive {:apns_request, "/3/device/deadbeef0123456789abcdef", headers, body}
+    assert List.keyfind(headers, "apns-push-type", 0) == {"apns-push-type", "alert"}
+    assert body["aps"]["mutable-content"] == 1
+    assert body["cennad_message_id"] == m1.id
+
+    # Verify HTTP 410 Unregistered automatically clears stale APNs token
+    unreg_plug = fn conn -> Plug.Conn.send_resp(conn, 410, ~s({"reason":"Unregistered"})) end
+
+    assert {:ok, 0} =
+             APNs.notify_new_message(alice.id, m1, "push",
+               key_id: "KEY1234567",
+               team_id: "LUTPKL9276",
+               private_key_pem: pem_str,
+               req_options: [plug: unreg_plug]
+             )
+
+    assert Accounts.list_apns_tokens_for_user(alice.id) == []
+
+    # 5. Active sessions list, password rotation revoking other sessions, and TrustedProxyIp
+    sessions_resp = mac_conn |> get("/api/v1/auth/sessions") |> json_response(200)
+    assert length(sessions_resp["sessions"]) == 2
+    assert Enum.any?(sessions_resp["sessions"], &(&1["is_current"] == true))
+
+    # Wrong current password rejected
+    mac_conn
+    |> post("/api/v1/auth/password", %{
+      "current_password" => "wrong-password",
+      "new_password" => "brand-new-alice-pass-999"
+    })
+    |> json_response(401)
+
+    # Valid password change succeeds, keeps Mac session active, and revokes iOS session!
+    mac_conn
+    |> post("/api/v1/auth/password", %{
+      "current_password" => "alice-password-123",
+      "new_password" => "brand-new-alice-pass-999"
+    })
+    |> json_response(200)
+
+    assert {:ok, _} = Accounts.authenticate_user(alice.email, "brand-new-alice-pass-999")
+
+    assert (mac_conn |> get("/api/v1/auth/sessions") |> json_response(200))["sessions"]
+           |> length() == 1
+
+    assert ios_conn |> get("/api/v1/bootstrap") |> response(401)
+
+    # TrustedProxyIp extracts X-Forwarded-For when enabled
+    Application.put_env(:cennad, :trust_proxy_headers, true)
+
+    try do
+      proxied =
+        base_conn
+        |> put_req_header("x-forwarded-for", "203.0.113.42, 10.0.0.2")
+        |> CennadWeb.Plugs.TrustedProxyIp.call([])
+
+      assert proxied.remote_ip == {203, 0, 113, 42}
+    after
+      Application.put_env(:cennad, :trust_proxy_headers, false)
+    end
+  end
+end

@@ -20,7 +20,7 @@ struct PrivacyDashboardView: View {
 
                 ForEach(engine.privacyStats.byKind.keys.sorted(), id: \.self) { kind in
                     HStack {
-                        Text(kind.replacingOccurrences(of: "_", with: " ").capitalized)
+                        Text(Self.formattedTrackerKind(kind))
                             .font(.system(size: 13))
                         Spacer()
                         Text("\(engine.privacyStats.byKind[kind] ?? 0)")
@@ -88,6 +88,24 @@ struct PrivacyDashboardView: View {
         .navigationTitle("Tracker Shield")
         .task {
             await engine.refreshPrivacyDashboard()
+        }
+    }
+
+    private static func formattedTrackerKind(_ rawKind: String) -> String {
+        switch rawKind {
+        case "css_beacon": return "CSS Beacon"
+        case "open_pixel": return "Open Pixel"
+        case "click_wrapper": return "Click Wrapper"
+        case "tracking_param": return "URL Tracking Parameters"
+        default:
+            let acronyms: Set<String> = ["css", "url", "html", "ip", "dns", "esp"]
+            return rawKind
+                .split(separator: "_")
+                .map { word in
+                    let lower = word.lowercased()
+                    return acronyms.contains(lower) ? lower.uppercased() : lower.capitalized
+                }
+                .joined(separator: " ")
         }
     }
 }

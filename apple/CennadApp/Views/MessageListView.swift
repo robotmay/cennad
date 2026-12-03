@@ -18,7 +18,7 @@ struct MessageListView: View {
     }
 
     var body: some View {
-        List(selection: $engine.selectedMessageId) {
+        List(selection: $engine.selectedMessageIds) {
             ForEach(engine.messageRows) { row in
                 MessageRowView(
                     row: row,
@@ -34,8 +34,38 @@ struct MessageListView: View {
                     messageContextMenu(for: row)
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    if row.categorySlug != "quarantine" {
+                    if engine.selectedMailboxScope == .trash {
                         Button(role: .destructive) {
+                            Task { await engine.moveMessages([row.id], to: "delete_permanent") }
+                        } label: {
+                            Label("Delete", systemImage: "trash.slash")
+                        }
+                    } else {
+                        Button(role: .destructive) {
+                            Task { await engine.moveMessages([row.id], to: "trash") }
+                        } label: {
+                            Label("Trash", systemImage: "trash")
+                        }
+                    }
+
+                    if engine.selectedMailboxScope != .archive {
+                        Button {
+                            Task { await engine.moveMessages([row.id], to: "archive") }
+                        } label: {
+                            Label("Archive", systemImage: "archivebox")
+                        }
+                        .tint(.indigo)
+                    } else {
+                        Button {
+                            Task { await engine.moveMessages([row.id], to: "inbox") }
+                        } label: {
+                            Label("Inbox", systemImage: "tray.and.arrow.down")
+                        }
+                        .tint(.teal)
+                    }
+
+                    if row.categorySlug != "quarantine" {
+                        Button {
                             Task {
                                 await engine.markVerdict(
                                     messageId: row.id,
@@ -46,6 +76,7 @@ struct MessageListView: View {
                         } label: {
                             Label("Junk", systemImage: "shield.slash")
                         }
+                        .tint(.orange)
                     } else {
                         Button {
                             Task {
@@ -114,56 +145,77 @@ struct MessageListView: View {
             }
         }
         .navigationTitle(currentTitle)
+        #if os(iOS)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                EditButton()
+            }
+        }
+        #endif
+    }
+
+    private func targetIds(for row: MessageListRow) -> [String] {
+        if engine.selectedMessageIds.count > 1 && engine.selectedMessageIds.contains(row.id) {
+            return Array(engine.selectedMessageIds)
+        }
+        return [row.id]
     }
 
     @ViewBuilder
     private func messageContextMenu(for row: MessageListRow) -> some View {
-        Button {
-            Task {
-                await engine.ensureMessageHydrated(row.id)
-                if let hydrated = try? engine.store.getMessage(id: row.id) {
-                    onCompose(.reply(to: hydrated, includeQuote: engine.quoteOriginalOnReply))
+        let ids = targetIds(for: row)
+        let isBulk = ids.count > 1
+
+        if !isBulk {
+            Button {
+                Task {
+                    await engine.ensureMessageHydrated(row.id)
+                    if let hydrated = try? engine.store.getMessage(id: row.id) {
+                        onCompose(.reply(to: hydrated, includeQuote: engine.quoteOriginalOnReply))
+                    }
                 }
+            } label: {
+                Label("Reply", systemImage: "arrowshape.turn.up.left")
             }
-        } label: {
-            Label("Reply", systemImage: "arrowshape.turn.up.left")
+
+            Button {
+                Task {
+                    await engine.ensureMessageHydrated(row.id)
+                    if let hydrated = try? engine.store.getMessage(id: row.id) {
+                        onCompose(.replyAll(to: hydrated, myAddresses: myAccountAddresses, includeQuote: engine.quoteOriginalOnReply))
+                    }
+                }
+            } label: {
+                Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
+            }
+
+            Button {
+                Task {
+                    await engine.ensureMessageHydrated(row.id)
+                    if let hydrated = try? engine.store.getMessage(id: row.id) {
+                        onCompose(.forward(of: hydrated))
+                    }
+                }
+            } label: {
+                Label("Forward", systemImage: "arrowshape.turn.up.right")
+            }
+
+            Divider()
         }
 
         Button {
-            Task {
-                await engine.ensureMessageHydrated(row.id)
-                if let hydrated = try? engine.store.getMessage(id: row.id) {
-                    onCompose(.replyAll(to: hydrated, myAddresses: myAccountAddresses, includeQuote: engine.quoteOriginalOnReply))
-                }
-            }
-        } label: {
-            Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
-        }
-
-        Button {
-            Task {
-                await engine.ensureMessageHydrated(row.id)
-                if let hydrated = try? engine.store.getMessage(id: row.id) {
-                    onCompose(.forward(of: hydrated))
-                }
-            }
-        } label: {
-            Label("Forward", systemImage: "arrowshape.turn.up.right")
-        }
-
-        Divider()
-
-        Button {
-            Task { await engine.setRead(row.id, read: row.isUnread) }
+            Task { await engine.setReadBulk(ids, read: row.isUnread) }
         } label: {
             Label(
-                row.isUnread ? "Mark as Read" : "Mark as Unread",
+                isBulk
+                    ? (row.isUnread ? "Mark \(ids.count) as Read" : "Mark \(ids.count) as Unread")
+                    : (row.isUnread ? "Mark as Read" : "Mark as Unread"),
                 systemImage: row.isUnread ? "envelope.open" : "envelope.badge"
             )
         }
 
         Button {
-            Task { await engine.toggleFlagged(row.id) }
+            Task { await engine.setFlaggedBulk(ids, flagged: !row.isFlagged) }
         } label: {
             Label(
                 row.isFlagged ? "Remove Flag" : "Flag",
@@ -173,15 +225,49 @@ struct MessageListView: View {
 
         Divider()
 
-        Button {
-            Task {
-                await engine.ensureMessageHydrated(row.id)
-                if let full = try? engine.store.getMessage(id: row.id) {
-                    onReclassify(full)
-                }
+        if engine.selectedMailboxScope != .archive {
+            Button {
+                Task { await engine.moveMessages(ids, to: "archive") }
+            } label: {
+                Label(isBulk ? "Archive \(ids.count) Messages" : "Archive", systemImage: "archivebox")
             }
-        } label: {
-            Label("Reclassify Message…", systemImage: "arrow.triangle.branch")
+        }
+
+        if engine.selectedMailboxScope == .archive || engine.selectedMailboxScope == .trash {
+            Button {
+                Task { await engine.moveMessages(ids, to: "inbox") }
+            } label: {
+                Label("Move to Inbox", systemImage: "tray.and.arrow.down")
+            }
+        }
+
+        if engine.selectedMailboxScope != .trash {
+            Button(role: .destructive) {
+                Task { await engine.moveMessages(ids, to: "trash") }
+            } label: {
+                Label(isBulk ? "Move \(ids.count) to Trash" : "Move to Trash", systemImage: "trash")
+            }
+        } else {
+            Button(role: .destructive) {
+                Task { await engine.moveMessages(ids, to: "delete_permanent") }
+            } label: {
+                Label("Delete Permanently", systemImage: "trash.slash")
+            }
+        }
+
+        Divider()
+
+        if !isBulk {
+            Button {
+                Task {
+                    await engine.ensureMessageHydrated(row.id)
+                    if let full = try? engine.store.getMessage(id: row.id) {
+                        onReclassify(full)
+                    }
+                }
+            } label: {
+                Label("Reclassify Message…", systemImage: "arrow.triangle.branch")
+            }
         }
 
         Menu {
@@ -189,14 +275,10 @@ struct MessageListView: View {
                 Button {
                     Task {
                         let verdict = cat.moveToJunk ? "junk" : "keep"
-                        await engine.markVerdict(
-                            messageId: row.id,
-                            verdict: verdict,
-                            categorySlug: cat.slug
-                        )
+                        await engine.markVerdictBulk(ids, verdict: verdict, categorySlug: cat.slug)
                     }
                 } label: {
-                    if cat.slug == row.categorySlug {
+                    if !isBulk && cat.slug == row.categorySlug {
                         Label("\(cat.name) (Current)", systemImage: "checkmark")
                     } else {
                         Label(cat.name, systemImage: cat.icon)
@@ -212,11 +294,7 @@ struct MessageListView: View {
         if row.categorySlug != "quarantine" {
             Button(role: .destructive) {
                 Task {
-                    await engine.markVerdict(
-                        messageId: row.id,
-                        verdict: "junk",
-                        categorySlug: "quarantine"
-                    )
+                    await engine.markVerdictBulk(ids, verdict: "junk", categorySlug: "quarantine")
                 }
             } label: {
                 Label("Mark as Junk", systemImage: "shield.slash")
@@ -224,18 +302,14 @@ struct MessageListView: View {
         } else {
             Button {
                 Task {
-                    await engine.markVerdict(
-                        messageId: row.id,
-                        verdict: "keep",
-                        categorySlug: "personal"
-                    )
+                    await engine.markVerdictBulk(ids, verdict: "keep", categorySlug: "personal")
                 }
             } label: {
                 Label("Move to Inbox (Not Junk)", systemImage: "checkmark.shield")
             }
         }
 
-        if !row.fromDomain.isEmpty {
+        if !isBulk && !row.fromDomain.isEmpty {
             Button(role: .destructive) {
                 Task {
                     try? await engine.addBlockingRule(ruleType: "domain", pattern: row.fromDomain)
@@ -246,12 +320,14 @@ struct MessageListView: View {
             }
         }
 
-        Divider()
+        if !isBulk {
+            Divider()
 
-        Button {
-            copyToClipboard(row.fromAddress)
-        } label: {
-            Label("Copy Sender Address", systemImage: "doc.on.doc")
+            Button {
+                copyToClipboard(row.fromAddress)
+            } label: {
+                Label("Copy Sender Address", systemImage: "doc.on.doc")
+            }
         }
     }
 
@@ -265,9 +341,15 @@ struct MessageListView: View {
     }
 
     private var currentTitle: String {
-        if engine.showPriorityOnly { return "Urgent & Priority" }
-        guard let slug = engine.selectedCategorySlug else { return "All Non-Junk" }
-        return engine.categories.first(where: { $0.slug == slug })?.name ?? slug.capitalized
+        switch engine.selectedMailboxScope {
+        case .sent: return "Sent"
+        case .archive: return "Archive"
+        case .trash: return "Trash"
+        case .inbox:
+            if engine.showPriorityOnly { return "Urgent & Priority" }
+            guard let slug = engine.selectedCategorySlug else { return "All Non-Junk" }
+            return engine.categories.first(where: { $0.slug == slug })?.name ?? slug.capitalized
+        }
     }
 }
 
@@ -557,6 +639,19 @@ private struct MessageRowView: View, Equatable {
                 }
 
                 Spacer(minLength: 6)
+
+                if row.threadCount > 1 {
+                    HStack(spacing: 2) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("\(row.threadCount)")
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.quaternary.opacity(0.7), in: Capsule())
+                }
 
                 if row.isFlagged {
                     Image(systemName: "flag.fill")

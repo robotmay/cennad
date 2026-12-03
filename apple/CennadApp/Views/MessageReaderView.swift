@@ -19,13 +19,27 @@ struct MessageReaderView: View {
     @State private var showProvenanceDetails: Bool = false
     @State private var unsubscribeStatus: String?
     @State private var quickLookURL: URL?
+    @State private var selectedThreadMemberId: String?
+
+    private var threadMessages: [StoredMessage] {
+        guard engine.groupByThread else { return [message] }
+        return engine.messagesInThread(for: message)
+    }
+
+    private var displayedMessage: StoredMessage {
+        if let memberId = selectedThreadMemberId,
+           let match = threadMessages.first(where: { $0.id == memberId }) {
+            return match
+        }
+        return message
+    }
 
     private var hasHTMLBody: Bool {
-        !(message.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !(displayedMessage.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var senderPrefersPlainText: Bool {
-        engine.prefersPlainText(forSender: message.fromAddress)
+        engine.prefersPlainText(forSender: displayedMessage.fromAddress)
     }
 
     private var showingPlainText: Bool {
@@ -36,34 +50,51 @@ struct MessageReaderView: View {
         Binding(
             get: { showingPlainText },
             set: { newValue in
-                engine.setPrefersPlainText(newValue, forSender: message.fromAddress)
+                engine.setPrefersPlainText(newValue, forSender: displayedMessage.fromAddress)
             }
         )
     }
 
     private var resolvedImages: [String: String] {
-        engine.loadedRemoteImages[message.id] ?? [:]
+        engine.loadedRemoteImages[displayedMessage.id] ?? [:]
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if threadMessages.count > 1 {
+                ThreadConversationStripView(
+                    messages: threadMessages,
+                    activeMessageId: displayedMessage.id,
+                    onSelect: { member in
+                        selectedThreadMemberId = member.id
+                        Task {
+                            await engine.ensureMessageHydrated(member.id)
+                            if member.isUnread {
+                                await engine.setRead(member.id, read: true)
+                            }
+                        }
+                    }
+                )
+                Divider()
+            }
+
             MessageHeaderView(
                 engine: engine,
-                message: message,
+                message: displayedMessage,
                 hasHTMLBody: hasHTMLBody,
                 showingPlainText: showingPlainText,
-                hasUnloadedRemoteImages: message.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
+                hasUnloadedRemoteImages: displayedMessage.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
                 preferPlainText: effectivePlainTextBinding,
                 showDetails: $showProvenanceDetails,
                 unsubscribeStatus: $unsubscribeStatus,
-                onReclassify: { onReclassify(message) }
+                onReclassify: { onReclassify(displayedMessage) }
             )
 
             Divider()
 
             // Body + Non-Blocking Inline Attachments Reader
             Group {
-                if !message.isHydrated {
+                if !displayedMessage.isHydrated {
                     ProgressView("Fetching message over IMAP…")
                         .font(.system(size: 14))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -77,31 +108,34 @@ struct MessageReaderView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                            if !message.attachments.isEmpty {
+                            if !displayedMessage.attachments.isEmpty {
                                 Divider()
                                 InlineAttachmentDeckView(
                                     engine: engine,
-                                    messageId: message.id,
-                                    attachments: message.attachments,
+                                    messageId: displayedMessage.id,
+                                    attachments: displayedMessage.attachments,
                                     onQuickLook: openQuickLook
                                 )
                             }
                         }
                         .padding(20)
                     }
-                } else if let html = message.htmlSanitized {
+                } else if let html = displayedMessage.htmlSanitized {
                     htmlReaderWithAttachments(html: html)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .quickLookPreview($quickLookURL)
-        .task(id: "\(message.id)-\(engine.remoteImagePolicy)-\(message.isHydrated)-\(showingPlainText)") {
+        .onChange(of: message.id) { _, _ in
+            selectedThreadMemberId = nil
+        }
+        .task(id: "\(displayedMessage.id)-\(engine.remoteImagePolicy)-\(displayedMessage.isHydrated)-\(showingPlainText)") {
             guard engine.remoteImagePolicy == "auto_proxy",
-                  message.isHydrated,
-                  message.remoteImageCount > 0,
+                  displayedMessage.isHydrated,
+                  displayedMessage.remoteImageCount > 0,
                   !showingPlainText else { return }
-            await engine.loadRemoteImages(for: message.id)
+            await engine.loadRemoteImages(for: displayedMessage.id)
         }
         .onDisappear {
             quickLookURL = nil
@@ -110,7 +144,7 @@ struct MessageReaderView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    onReply(message)
+                    onReply(displayedMessage)
                 } label: {
                     Label(
                         engine.defaultReplyMode == "all" ? "Reply All" : "Reply",
@@ -120,29 +154,65 @@ struct MessageReaderView: View {
                 .help(engine.defaultReplyMode == "all" ? "Reply All (⌘R)" : "Reply to Sender (⌘R)")
                 .keyboardShortcut("r", modifiers: [.command])
 
-                Button {
-                    Task { await engine.setRead(message.id, read: message.isUnread) }
-                } label: {
-                    Label(
-                        message.isUnread ? "Mark as Read" : "Mark as Unread",
-                        systemImage: message.isUnread ? "envelope.open" : "envelope.badge"
-                    )
+                if displayedMessage.mailbox != "Archive" {
+                    Button {
+                        Task { await engine.moveMessages([displayedMessage.id], to: "archive") }
+                    } label: {
+                        Label("Archive", systemImage: "archivebox")
+                    }
+                    .help("Archive Message (⌃⌘A)")
+                    .keyboardShortcut("a", modifiers: [.command, .control])
+                } else {
+                    Button {
+                        Task { await engine.moveMessages([displayedMessage.id], to: "inbox") }
+                    } label: {
+                        Label("Move to Inbox", systemImage: "tray.and.arrow.down")
+                    }
+                    .help("Move Back to Inbox")
                 }
-                .help(message.isUnread ? "Mark Message as Read" : "Mark Message as Unread")
+
+                if displayedMessage.mailbox != "Trash" {
+                    Button(role: .destructive) {
+                        Task { await engine.moveMessages([displayedMessage.id], to: "trash") }
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                    .help("Move Message to Trash (⌘⌫)")
+                    .keyboardShortcut(.delete, modifiers: [.command])
+                } else {
+                    Button(role: .destructive) {
+                        Task { await engine.moveMessages([displayedMessage.id], to: "delete_permanent") }
+                    } label: {
+                        Label("Delete Permanently", systemImage: "trash.slash")
+                    }
+                    .help("Delete Message Permanently")
+                }
 
                 Button {
-                    Task { await engine.toggleFlagged(message.id) }
+                    Task { await engine.setRead(displayedMessage.id, read: displayedMessage.isUnread) }
                 } label: {
                     Label(
-                        message.isFlagged ? "Unflag" : "Flag",
-                        systemImage: message.isFlagged ? "flag.fill" : "flag"
+                        displayedMessage.isUnread ? "Mark as Read" : "Mark as Unread",
+                        systemImage: displayedMessage.isUnread ? "envelope.open" : "envelope.badge"
                     )
                 }
-                .help(message.isFlagged ? "Remove Flag" : "Flag Message")
+                .help(displayedMessage.isUnread ? "Mark Message as Read (⇧⌘U)" : "Mark Message as Unread (⇧⌘U)")
+                .keyboardShortcut("u", modifiers: [.command, .shift])
+
+                Button {
+                    Task { await engine.toggleFlagged(displayedMessage.id) }
+                } label: {
+                    Label(
+                        displayedMessage.isFlagged ? "Unflag" : "Flag",
+                        systemImage: displayedMessage.isFlagged ? "flag.fill" : "flag"
+                    )
+                }
+                .help(displayedMessage.isFlagged ? "Remove Flag (⇧⌘L)" : "Flag Message (⇧⌘L)")
+                .keyboardShortcut("l", modifiers: [.command, .shift])
 
                 Menu {
                     Button {
-                        onReclassify(message)
+                        onReclassify(displayedMessage)
                     } label: {
                         Label("Reclassify Message…", systemImage: "arrow.triangle.branch")
                     }
@@ -154,7 +224,7 @@ struct MessageReaderView: View {
                             Task {
                                 let verdict = cat.moveToJunk ? "junk" : "keep"
                                 await engine.markVerdict(
-                                    messageId: message.id,
+                                    messageId: displayedMessage.id,
                                     verdict: verdict,
                                     categorySlug: cat.slug
                                 )
@@ -171,7 +241,7 @@ struct MessageReaderView: View {
                 Button(role: .destructive) {
                     Task {
                         await engine.markVerdict(
-                            messageId: message.id,
+                            messageId: displayedMessage.id,
                             verdict: "junk",
                             categorySlug: "quarantine"
                         )
@@ -179,7 +249,8 @@ struct MessageReaderView: View {
                 } label: {
                     Label("Junk", systemImage: "shield.slash")
                 }
-                .help("Mark as Junk & Move to Quarantine")
+                .help("Mark as Junk & Move to Quarantine (⇧⌘J)")
+                .keyboardShortcut("j", modifiers: [.command, .shift])
             }
         }
     }
@@ -192,7 +263,7 @@ struct MessageReaderView: View {
             fontSizePx: engine.readerTextSize
         )
 
-        if message.attachments.isEmpty {
+        if displayedMessage.attachments.isEmpty {
             webView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -204,8 +275,8 @@ struct MessageReaderView: View {
                 ScrollView {
                     InlineAttachmentDeckView(
                         engine: engine,
-                        messageId: message.id,
-                        attachments: message.attachments,
+                        messageId: displayedMessage.id,
+                        attachments: displayedMessage.attachments,
                         onQuickLook: openQuickLook
                     )
                     .padding(18)
@@ -220,8 +291,8 @@ struct MessageReaderView: View {
                 ScrollView {
                     InlineAttachmentDeckView(
                         engine: engine,
-                        messageId: message.id,
-                        attachments: message.attachments,
+                        messageId: displayedMessage.id,
+                        attachments: displayedMessage.attachments,
                         onQuickLook: openQuickLook
                     )
                     .padding(16)
@@ -233,7 +304,7 @@ struct MessageReaderView: View {
     }
 
     private var plainBodyDisplayText: String {
-        let full = message.readablePlainTextBody
+        let full = displayedMessage.readablePlainTextBody
         return full.isEmpty ? "(Empty message body)" : full
     }
 
@@ -242,9 +313,71 @@ struct MessageReaderView: View {
             .appendingPathComponent("CennadInlinePreview", isDirectory: true)
         try? FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
         let safeName = (attachment.filename as NSString).lastPathComponent
-        let fileURL = previewDir.appendingPathComponent("\(message.id)-\(attachment.partId)-\(safeName)")
+        let fileURL = previewDir.appendingPathComponent("\(displayedMessage.id)-\(attachment.partId)-\(safeName)")
         try? data.write(to: fileURL, options: .atomic)
         quickLookURL = fileURL
+    }
+}
+
+// MARK: - Conversation Thread Selector Strip
+
+private struct ThreadConversationStripView: View {
+    let messages: [StoredMessage]
+    let activeMessageId: String
+    let onSelect: (StoredMessage) -> Void
+
+    private static let shortDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .short
+        f.timeStyle = .short
+        return f
+    }()
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Label("\(messages.count) in Thread", systemImage: "bubble.left.and.bubble.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.trailing, 4)
+
+                ForEach(Array(messages.enumerated()), id: \.element.id) { idx, item in
+                    let isSelected = item.id == activeMessageId
+                    let sender = (item.fromName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? item.fromAddress
+
+                    Button {
+                        onSelect(item)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if item.isUnread {
+                                Circle().fill(.blue).frame(width: 6, height: 6)
+                            }
+                            Text("\(idx + 1). \(sender)")
+                                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                            Text("· \(Self.shortDateFormatter.string(from: item.receivedAt))")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08),
+                            in: Capsule()
+                        )
+                        .overlay {
+                            if isSelected {
+                                Capsule().strokeBorder(Color.accentColor, lineWidth: 1)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 8)
+        }
+        .background(.bar.opacity(0.6))
     }
 }
 

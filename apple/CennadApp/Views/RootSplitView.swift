@@ -9,6 +9,10 @@ public enum SidebarDestination: Hashable {
     case priority
     case allInbox
     case category(String)
+    case drafts
+    case sent
+    case archive
+    case trash
     case triageStudio
     case privacyDashboard
 }
@@ -71,6 +75,11 @@ public struct RootSplitView: View {
                             TriageStudioListView(engine: engine, selectedItem: $studioSelection)
                         case .privacyDashboard:
                             PrivacyDashboardView(engine: engine)
+                        case .drafts:
+                            DraftsListView(
+                                engine: engine,
+                                onOpenDraft: { draft in triggerCompose(draft) }
+                            )
                         default:
                             MessageListView(
                                 engine: engine,
@@ -87,8 +96,16 @@ public struct RootSplitView: View {
                             TriageStudioDetailView(engine: engine, selectedItem: $studioSelection)
                         case .privacyDashboard:
                             PrivacyRulesDetailView(engine: engine)
+                        case .drafts:
+                            ContentUnavailableView(
+                                engine.drafts.isEmpty ? "No Saved Drafts" : "Select a Draft to Resume",
+                                systemImage: "doc.text",
+                                description: Text("Unsent messages are saved automatically and sync encrypted across your Mac and iOS devices.")
+                            )
                         default:
-                            if let selected = engine.selectedMessage {
+                            if engine.selectedMessageIds.count > 1 {
+                                BulkSelectionDetailView(engine: engine)
+                            } else if let selected = engine.selectedMessage {
                                 MessageReaderView(
                                     engine: engine,
                                     message: selected,
@@ -135,9 +152,15 @@ public struct RootSplitView: View {
                         engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
                     case .category(let slug):
                         engine.selectMailboxFilter(categorySlug: slug, priorityOnly: false)
+                    case .sent:
+                        engine.selectSpecialMailbox(.sent)
+                    case .archive:
+                        engine.selectSpecialMailbox(.archive)
+                    case .trash:
+                        engine.selectSpecialMailbox(.trash)
                     case .privacyDashboard:
                         Task { await engine.refreshPrivacyDashboard() }
-                    case .triageStudio, .none:
+                    case .drafts, .triageStudio, .none:
                         break
                     }
                 }
@@ -183,6 +206,181 @@ public struct RootSplitView: View {
         #elseif os(iOS)
         UNUserNotificationCenter.current().setBadgeCount(displayedCount)
         #endif
+    }
+}
+
+// MARK: - Saved Drafts List & Multi-Select Bulk Actions Inspector
+
+private struct DraftsListView: View {
+    @Bindable var engine: SyncEngine
+    let onOpenDraft: (ComposeDraft) -> Void
+
+    var body: some View {
+        Group {
+            if engine.drafts.isEmpty {
+                ContentUnavailableView(
+                    "No Drafts",
+                    systemImage: "doc.text",
+                    description: Text("Drafts you start composing will appear here automatically.")
+                )
+            } else {
+                List {
+                    ForEach(engine.drafts) { draft in
+                        Button {
+                            onOpenDraft(draft)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(draft.toRecipients.isEmpty ? "(No Recipients)" : draft.toRecipients.joined(separator: ", "))
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("Draft")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.orange.opacity(0.14), in: Capsule())
+                                }
+                                Text(draft.subject.trimmingCharacters(in: .whitespaces).isEmpty ? "(No Subject)" : draft.subject)
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if !draft.bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Text(draft.bodyText.trimmingCharacters(in: .whitespacesAndNewlines))
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Resume Draft") {
+                                onOpenDraft(draft)
+                            }
+                            Divider()
+                            Button("Discard Draft", role: .destructive) {
+                                engine.deleteDraft(id: draft.id)
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button("Discard", role: .destructive) {
+                                engine.deleteDraft(id: draft.id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Drafts")
+    }
+}
+
+private struct BulkSelectionDetailView: View {
+    @Bindable var engine: SyncEngine
+
+    private var ids: [String] {
+        Array(engine.selectedMessageIds)
+    }
+
+    var body: some View {
+        VStack(spacing: 22) {
+            Spacer()
+
+            Image(systemName: "checkmark.circle.badge.questionmark")
+                .font(.system(size: 40, weight: .light))
+                .foregroundStyle(Color.accentColor)
+
+            VStack(spacing: 4) {
+                Text("\(ids.count) Messages Selected")
+                    .font(.system(size: 20, weight: .semibold))
+                Text("Choose an action to apply to all selected messages at once.")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await engine.setReadBulk(ids, read: true) }
+                } label: {
+                    Label("Mark Read", systemImage: "envelope.open")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    Task { await engine.setReadBulk(ids, read: false) }
+                } label: {
+                    Label("Mark Unread", systemImage: "envelope.badge")
+                }
+                .buttonStyle(.bordered)
+
+                if engine.selectedMailboxScope != .archive {
+                    Button {
+                        Task { await engine.moveMessages(ids, to: "archive") }
+                    } label: {
+                        Label("Archive", systemImage: "archivebox")
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if engine.selectedMailboxScope == .archive || engine.selectedMailboxScope == .trash {
+                    Button {
+                        Task { await engine.moveMessages(ids, to: "inbox") }
+                    } label: {
+                        Label("Move to Inbox", systemImage: "tray.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Menu {
+                    ForEach(engine.categories) { cat in
+                        Button {
+                            Task {
+                                let verdict = cat.moveToJunk ? "junk" : "keep"
+                                await engine.markVerdictBulk(ids, verdict: verdict, categorySlug: cat.slug)
+                            }
+                        } label: {
+                            Label(cat.name, systemImage: cat.icon)
+                        }
+                    }
+                } label: {
+                    Label("Move to Category", systemImage: "folder")
+                }
+                .buttonStyle(.bordered)
+
+                if engine.selectedMailboxScope != .trash {
+                    Button(role: .destructive) {
+                        Task { await engine.moveMessages(ids, to: "trash") }
+                    } label: {
+                        Label("Move to Trash", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    Button(role: .destructive) {
+                        Task { await engine.moveMessages(ids, to: "delete_permanent") }
+                    } label: {
+                        Label("Delete Permanently", systemImage: "trash.slash")
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Button(role: .destructive) {
+                    Task { await engine.markVerdictBulk(ids, verdict: "junk", categorySlug: "quarantine") }
+                } label: {
+                    Label("Mark as Junk", systemImage: "shield.slash")
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Spacer()
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

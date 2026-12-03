@@ -198,6 +198,17 @@ defmodule Cennad.Runtime do
     )
   end
 
+  @spec expunge_messages(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), [pos_integer()]) ::
+          {:ok, :ok} | {:error, term()}
+  def expunge_messages(user_id, account_id, mailbox, uids) do
+    call_cmd_worker(
+      user_id,
+      account_id,
+      {:expunge_uids, user_id, {mailbox, uids}},
+      15_000
+    )
+  end
+
   @spec append_message(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), [String.t()], binary()) ::
           :ok | {:error, term()}
   def append_message(user_id, account_id, mailbox, flags, raw_rfc5322) do

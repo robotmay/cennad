@@ -6,7 +6,7 @@ defmodule Cennad.Mail do
   import Ecto.Query
 
   alias Cennad.Accounts
-  alias Cennad.Mail.{Category, MailAccount, Message}
+  alias Cennad.Mail.{Category, ComposeDraft, MailAccount, Message}
   alias Cennad.Privacy.{BlockingRule, TrackerDetection}
   alias Cennad.Repo
   alias Cennad.Triage.{TriageExample, TriagePlaybook, TrustedContact}
@@ -283,6 +283,115 @@ defmodule Cennad.Mail do
   def latest_playbook(user_id) do
     from(p in TriagePlaybook, order_by: [desc: p.version], limit: 1)
     |> Repo.one(user_id: user_id)
+  end
+
+  @spec move_message_mailbox(Ecto.UUID.t(), Message.t(), String.t()) ::
+          {:ok, Message.t()} | {:error, Ecto.Changeset.t()}
+  def move_message_mailbox(user_id, %Message{} = msg, dest_mailbox)
+      when is_binary(dest_mailbox) do
+    Repo.transaction(fn ->
+      seq = Accounts.next_sync_seq!(user_id)
+
+      # Clear any pre-existing collision on (account_id, dest_mailbox, uid_validity, uid)
+      from(m in Message,
+        where:
+          m.id != ^msg.id and m.account_id == ^msg.account_id and
+            m.mailbox == ^dest_mailbox and m.uid_validity == ^msg.uid_validity and
+            m.uid == ^msg.uid
+      )
+      |> Repo.delete_all(user_id: user_id)
+
+      case msg
+           |> Message.changeset(%{mailbox: dest_mailbox, sync_seq: seq})
+           |> Repo.update(user_id: user_id) do
+        {:ok, updated} -> updated
+        {:error, cs} -> Repo.rollback(cs)
+      end
+    end)
+  end
+
+  @spec soft_delete_message(Ecto.UUID.t(), Message.t()) ::
+          {:ok, Message.t()} | {:error, Ecto.Changeset.t()}
+  def soft_delete_message(user_id, %Message{} = msg) do
+    Repo.transaction(fn ->
+      seq = Accounts.next_sync_seq!(user_id)
+
+      case msg
+           |> Message.changeset(%{deleted_at: DateTime.utc_now(), sync_seq: seq})
+           |> Repo.update(user_id: user_id) do
+        {:ok, updated} -> updated
+        {:error, cs} -> Repo.rollback(cs)
+      end
+    end)
+  end
+
+  # --- Encrypted Cross-Device Compose Drafts ---
+
+  @spec list_compose_drafts(Ecto.UUID.t()) :: [ComposeDraft.t()]
+  def list_compose_drafts(user_id) when is_binary(user_id) do
+    from(d in ComposeDraft,
+      where: is_nil(d.deleted_at),
+      order_by: [desc: d.updated_at]
+    )
+    |> Repo.all(user_id: user_id)
+  end
+
+  @spec upsert_compose_draft(Ecto.UUID.t(), Ecto.UUID.t(), Ecto.UUID.t() | nil, map()) ::
+          {:ok, ComposeDraft.t()} | {:error, Ecto.Changeset.t()}
+  def upsert_compose_draft(user_id, draft_id, account_id, payload)
+      when is_binary(user_id) and is_binary(draft_id) and is_map(payload) do
+    Repo.transaction(fn ->
+      seq = Accounts.next_sync_seq!(user_id)
+      existing = Repo.get(ComposeDraft, draft_id, user_id: user_id) || %ComposeDraft{id: draft_id}
+
+      valid_acct_id =
+        case account_id && Ecto.UUID.cast(account_id) do
+          {:ok, uuid} ->
+            if get_mail_account(user_id, uuid), do: uuid, else: nil
+
+          _ ->
+            nil
+        end
+
+      attrs = %{
+        id: draft_id,
+        user_id: user_id,
+        account_id: valid_acct_id,
+        encrypted_payload: payload,
+        sync_seq: seq,
+        deleted_at: nil
+      }
+
+      case existing |> ComposeDraft.changeset(attrs) |> Repo.insert_or_update(user_id: user_id) do
+        {:ok, saved} -> saved
+        {:error, cs} -> Repo.rollback(cs)
+      end
+    end)
+  end
+
+  @spec delete_compose_draft(Ecto.UUID.t(), Ecto.UUID.t()) :: :ok
+  def delete_compose_draft(user_id, draft_id) when is_binary(user_id) and is_binary(draft_id) do
+    if existing = Repo.get(ComposeDraft, draft_id, user_id: user_id) do
+      seq = Accounts.next_sync_seq!(user_id)
+
+      existing
+      |> ComposeDraft.changeset(%{deleted_at: DateTime.utc_now(), sync_seq: seq})
+      |> Repo.update!(user_id: user_id)
+    end
+
+    :ok
+  end
+
+  @spec list_trusted_contact_addresses(Ecto.UUID.t(), pos_integer()) :: [String.t()]
+  def list_trusted_contact_addresses(user_id, limit \\ 200) when is_binary(user_id) do
+    from(tc in TrustedContact,
+      order_by: [desc: tc.last_seen_at],
+      limit: ^limit
+    )
+    |> Repo.all(user_id: user_id)
+    |> Enum.map(& &1.encrypted_email)
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
   end
 
   defp fetch_attr!(map, key) do

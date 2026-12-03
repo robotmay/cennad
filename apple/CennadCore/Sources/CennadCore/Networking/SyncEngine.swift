@@ -22,10 +22,37 @@ public final class SyncEngine {
     public var unreadCategoryCounts: [String: Int] = [:]
     public var unreadNonJunkCount: Int = 0
     public var unreadUrgentCount: Int = 0
+    public var selectedMailboxScope: MailboxScope = .inbox
     public var selectedCategorySlug: String? = nil
     public var showPriorityOnly: Bool = false
     public var searchQuery: String = ""
-    public var selectedMessageId: String?
+    public var selectedMessageIds: Set<String> = [] {
+        didSet {
+            if selectedMessageIds.count == 1 {
+                _singleSelectedId = selectedMessageIds.first
+            } else if selectedMessageIds.isEmpty {
+                _singleSelectedId = nil
+            }
+        }
+    }
+    private var _singleSelectedId: String?
+    public var selectedMessageId: String? {
+        get {
+            if selectedMessageIds.count == 1 { return selectedMessageIds.first }
+            return selectedMessageIds.isEmpty ? _singleSelectedId : nil
+        }
+        set {
+            _singleSelectedId = newValue
+            if let newValue {
+                selectedMessageIds = [newValue]
+            } else {
+                selectedMessageIds = []
+            }
+        }
+    }
+    public var drafts: [ComposeDraft] = []
+    public var activeSessions: [ActiveSessionDTO] = []
+    public var pendingAPNsTokenHex: String?
     public var privacyStats = PrivacyStatsResponse()
     public var blockingRules: [BlockingRuleDTO] = []
     public var playbook: TriagePlaybookDTO?
@@ -99,12 +126,21 @@ public final class SyncEngine {
             playbook = boot.playbook
             try store.saveAccounts(boot.accounts)
             try store.saveCategories(boot.categories)
+            if let serverDrafts = boot.drafts {
+                try? store.applyServerDrafts(serverDrafts)
+            }
+            if let serverContacts = boot.contacts {
+                try? store.saveKnownContacts(serverContacts)
+            }
             if let prefs = boot.preferences {
                 await reconcilePreferencesOnSync(prefs, client: client, token: token)
             }
             reloadFromLocalStore()
             isRestoringSession = false
 
+            if let apnsHex = pendingAPNsTokenHex {
+                registerAPNsDeviceToken(apnsHex)
+            }
             startLiveSocket()
             try await performFullSync()
         } catch CennadAPIError.unauthorized {
@@ -145,6 +181,9 @@ public final class SyncEngine {
         self.currentUser = auth.user
         self.lastErrorMessage = nil
 
+        if let apnsHex = pendingAPNsTokenHex {
+            registerAPNsDeviceToken(apnsHex, deviceName: deviceName)
+        }
         try await performFullSync()
         startLiveSocket()
     }
@@ -172,7 +211,10 @@ public final class SyncEngine {
         unreadCategoryCounts = [:]
         unreadNonJunkCount = 0
         unreadUrgentCount = 0
+        selectedMailboxScope = .inbox
         selectedMessageId = nil
+        drafts = []
+        activeSessions = []
         loadedRemoteImages = [:]
         let cache = attachmentCache
         Task { await cache.clear() }
@@ -201,6 +243,12 @@ public final class SyncEngine {
         playbook = boot.playbook
         try store.saveAccounts(boot.accounts)
         try store.saveCategories(boot.categories)
+        if let serverDrafts = boot.drafts {
+            try? store.applyServerDrafts(serverDrafts)
+        }
+        if let serverContacts = boot.contacts {
+            try? store.saveKnownContacts(serverContacts)
+        }
         if let prefs = boot.preferences {
             await reconcilePreferencesOnSync(prefs, client: client, token: token)
         }
@@ -541,6 +589,14 @@ public final class SyncEngine {
         set { setGeneralPreference(newValue ? "true" : "false", forKey: "show_unread_counts") }
     }
 
+    public var groupByThread: Bool {
+        get { (generalPreference(forKey: "group_by_thread") ?? "true") != "false" }
+        set {
+            setGeneralPreference(newValue ? "true" : "false", forKey: "group_by_thread")
+            reloadMessageWindowOnly()
+        }
+    }
+
     public var attachmentAutoLoadLimitMB: Int {
         get {
             if let raw = generalPreference(forKey: "attachment_autoload_limit_mb"),
@@ -766,9 +822,164 @@ public final class SyncEngine {
 
     public func selectMailboxFilter(categorySlug: String?, priorityOnly: Bool) {
         currentListLimit = Self.pageSize
+        selectedMailboxScope = .inbox
         showPriorityOnly = priorityOnly
         selectedCategorySlug = categorySlug
+        selectedMessageIds = []
         reloadFromLocalStore()
+    }
+
+    public func selectSpecialMailbox(_ scope: MailboxScope) {
+        currentListLimit = Self.pageSize
+        selectedMailboxScope = scope
+        showPriorityOnly = false
+        selectedCategorySlug = nil
+        selectedMessageIds = []
+        reloadFromLocalStore()
+
+        if scope != .inbox {
+            Task {
+                await syncSpecialMailbox(scope.rawValue)
+            }
+        }
+    }
+
+    public func syncSpecialMailbox(_ folder: String) async {
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        do {
+            try await client.syncMailboxFolder(token: token, folder: folder)
+            try await performFullSync()
+        } catch {
+            // Keep cached folder contents visible if offline
+        }
+    }
+
+    // MARK: - Archive, Trash, Restore, Permanent Delete, Bulk Actions, Drafts, Contacts & Security
+
+    public func moveMessages(_ messageIds: [String], to destination: String) async {
+        let ids = Array(Set(messageIds)).filter { !$0.isEmpty }
+        guard !ids.isEmpty else { return }
+
+        // Clear selection for moved items immediately for crisp UI response
+        selectedMessageIds.subtract(ids)
+        if let single = _singleSelectedId, ids.contains(single) {
+            _singleSelectedId = nil
+        }
+
+        if let token = currentToken, let client = try? makeClient() {
+            try? store.applyLocalMailboxMove(messageIds: ids, destination: destination, queueOffline: false)
+            reloadFromLocalStore()
+            do {
+                let updated = try await client.moveMessages(token: token, messageIds: ids, destination: destination)
+                let maxSeq = updated.map(\.syncSeq).max()
+                try? store.upsertMessagesFromWire(updated, newSyncSeq: maxSeq)
+                reloadFromLocalStore()
+            } catch {
+                try? store.applyLocalMailboxMove(messageIds: ids, destination: destination, queueOffline: true)
+            }
+        } else {
+            try? store.applyLocalMailboxMove(messageIds: ids, destination: destination, queueOffline: true)
+            reloadFromLocalStore()
+        }
+    }
+
+    public func setReadBulk(_ messageIds: [String], read: Bool) async {
+        let ids = Array(Set(messageIds)).filter { !$0.isEmpty }
+        guard !ids.isEmpty else { return }
+        let mode = read ? "add" : "remove"
+        await mutateFlagsBulk(messageIds: ids, mode: mode, flags: ["\\Seen"])
+    }
+
+    public func setFlaggedBulk(_ messageIds: [String], flagged: Bool) async {
+        let ids = Array(Set(messageIds)).filter { !$0.isEmpty }
+        guard !ids.isEmpty else { return }
+        let mode = flagged ? "add" : "remove"
+        await mutateFlagsBulk(messageIds: ids, mode: mode, flags: ["\\Flagged"])
+    }
+
+    private func mutateFlagsBulk(messageIds: [String], mode: String, flags: [String]) async {
+        if let token = currentToken, let client = try? makeClient() {
+            try? store.applyLocalBulkFlagUpdate(messageIds: messageIds, mode: mode, flags: flags, queueOffline: false)
+            reloadFromLocalStore()
+            do {
+                let updated = try await client.bulkUpdateFlags(token: token, messageIds: messageIds, mode: mode, flags: flags)
+                let maxSeq = updated.map(\.syncSeq).max()
+                try? store.upsertMessagesFromWire(updated, newSyncSeq: maxSeq)
+                reloadFromLocalStore()
+            } catch {
+                try? store.applyLocalBulkFlagUpdate(messageIds: messageIds, mode: mode, flags: flags, queueOffline: true)
+            }
+        } else {
+            try? store.applyLocalBulkFlagUpdate(messageIds: messageIds, mode: mode, flags: flags, queueOffline: true)
+            reloadFromLocalStore()
+        }
+    }
+
+    public func markVerdictBulk(_ messageIds: [String], verdict: String, categorySlug: String) async {
+        let ids = Array(Set(messageIds)).filter { !$0.isEmpty }
+        for id in ids {
+            await markVerdict(messageId: id, verdict: verdict, categorySlug: categorySlug)
+        }
+        if verdict == "junk" {
+            selectedMessageIds.subtract(ids)
+        }
+    }
+
+    public func saveDraft(_ draft: ComposeDraft) {
+        try? store.saveLocalDraft(draft)
+        drafts = (try? store.listLocalDrafts()) ?? []
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        Task {
+            _ = try? await client.upsertDraft(token: token, draft: draft)
+        }
+    }
+
+    public func deleteDraft(id: UUID) {
+        try? store.deleteLocalDraft(id: id)
+        drafts = (try? store.listLocalDrafts()) ?? []
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        Task {
+            try? await client.deleteDraft(token: token, draftId: id)
+        }
+    }
+
+    public func suggestContacts(for query: String, limit: Int = 6) -> [ContactSuggestion] {
+        (try? store.suggestContacts(query: query, limit: limit)) ?? []
+    }
+
+    public func messagesInThread(for message: StoredMessage) -> [StoredMessage] {
+        (try? store.messagesInThread(for: message)) ?? [message]
+    }
+
+    public func registerAPNsDeviceToken(_ hexToken: String, deviceName: String = "Cennad iOS") {
+        let clean = hexToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        pendingAPNsTokenHex = clean
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        Task {
+            try? await client.registerPushToken(token: token, apnsToken: clean, deviceName: deviceName)
+        }
+    }
+
+    public func refreshSessions() async {
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        if let list = try? await client.listSessions(token: token) {
+            activeSessions = list
+        }
+    }
+
+    public func revokeSession(id: String) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        try await client.revokeSession(token: token, sessionId: id)
+        activeSessions.removeAll { $0.id == id }
+    }
+
+    public func changePassword(currentPassword: String, newPassword: String) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        try await client.changePassword(token: token, currentPassword: currentPassword, newPassword: newPassword)
+        await refreshSessions()
     }
 
     public func resetPaginationAndReload() {
@@ -795,6 +1006,7 @@ public final class SyncEngine {
         categories = (try? store.listCategories()) ?? []
         senderPlainTextPreferences = (try? store.allSenderViewPreferences()) ?? [:]
         generalPreferences = (try? store.allGeneralPreferences()) ?? [:]
+        drafts = (try? store.listLocalDrafts()) ?? []
         if let counts = try? store.sidebarCounts() {
             categoryCounts = counts.byCategory
             totalNonJunkCount = counts.nonJunk
@@ -811,9 +1023,17 @@ public final class SyncEngine {
 
     private func reloadMessageWindowOnly() {
         let limit = max(Self.pageSize, currentListLimit)
+        let threaded = groupByThread
+        let scope = selectedMailboxScope
         let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSearch.isEmpty {
-            if let page = try? store.searchMessageRowsPage(query: trimmedSearch, categorySlug: selectedCategorySlug, limit: limit) {
+            if let page = try? store.searchMessageRowsPage(
+                query: trimmedSearch,
+                mailboxScope: scope,
+                categorySlug: selectedCategorySlug,
+                groupByThread: threaded,
+                limit: limit
+            ) {
                 messageRows = page.rows
                 hasMoreMessages = page.hasMore
             } else {
@@ -822,7 +1042,13 @@ public final class SyncEngine {
             }
             messages = (try? store.searchMessages(query: trimmedSearch, categorySlug: selectedCategorySlug, limit: min(limit, Self.pageSize))) ?? []
         } else {
-            if let page = try? store.listMessageRowsPage(categorySlug: selectedCategorySlug, priorityOnly: showPriorityOnly, limit: limit) {
+            if let page = try? store.listMessageRowsPage(
+                mailboxScope: scope,
+                categorySlug: selectedCategorySlug,
+                priorityOnly: showPriorityOnly,
+                groupByThread: threaded,
+                limit: limit
+            ) {
                 messageRows = page.rows
                 hasMoreMessages = page.hasMore
             } else {
@@ -845,6 +1071,21 @@ public final class SyncEngine {
                        let flags = dict["flags"] as? [String] {
                         let updated = try await client.updateFlags(token: token, messageId: item.messageId, mode: mode, flags: flags)
                         try store.upsertMessagesFromWire([updated], newSyncSeq: updated.syncSeq)
+                    }
+                case "bulk_flags":
+                    if let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let ids = dict["message_ids"] as? [String],
+                       let mode = dict["mode"] as? String,
+                       let flags = dict["flags"] as? [String] {
+                        let updated = try await client.bulkUpdateFlags(token: token, messageIds: ids, mode: mode, flags: flags)
+                        try store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                    }
+                case "move":
+                    if let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let ids = dict["message_ids"] as? [String],
+                       let dest = dict["destination"] as? String {
+                        let updated = try await client.moveMessages(token: token, messageIds: ids, destination: dest)
+                        try store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
                     }
                 case "feedback":
                     if let dict = try JSONSerialization.jsonObject(with: data) as? [String: String],

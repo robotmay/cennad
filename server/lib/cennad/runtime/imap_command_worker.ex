@@ -116,6 +116,15 @@ defmodule Cennad.Runtime.ImapCommandWorker do
     end)
   end
 
+  def handle_call({:expunge_uids, _user_id, {mailbox, uids}}, _from, state) do
+    run_with_mailbox(state, mailbox, fn client ->
+      case Client.uid_expunge(client, uids) do
+        {:ok, client} -> {:ok, client, :ok}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
   def handle_call({:append, _user_id, {mailbox, flags, raw_rfc5322}}, _from, state) do
     with {:ok, client, state} <- ensure_connected(state),
          {:ok, client} <- Client.append(client, mailbox, flags, raw_rfc5322) do

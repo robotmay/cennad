@@ -29,6 +29,8 @@ public struct BootstrapResponse: Codable, Sendable {
     public let accounts: [MailAccountRecord]
     public let playbook: TriagePlaybookDTO?
     public let preferences: SyncedPreferencesDTO?
+    public let drafts: [ServerDraftDTO]?
+    public let contacts: [String]?
 }
 
 public struct SyncDeltaResponse: Codable, Sendable {
@@ -95,6 +97,116 @@ public final class CennadAPIClient: Sendable {
             path: "/api/v1/auth/logout",
             token: token,
             bodyData: Data("{}".utf8)
+        )
+    }
+
+    public func listSessions(token: String) async throws -> [ActiveSessionDTO] {
+        struct Wrapper: Decodable { let sessions: [ActiveSessionDTO] }
+        let res: Wrapper = try await requestJSON(method: "GET", path: "/api/v1/auth/sessions", token: token)
+        return res.sessions
+    }
+
+    public func revokeSession(token: String, sessionId: String) async throws {
+        _ = try await rawRequest(method: "DELETE", path: "/api/v1/auth/sessions/\(sessionId)", token: token)
+    }
+
+    public func changePassword(token: String, currentPassword: String, newPassword: String) async throws {
+        let body: [String: String] = [
+            "current_password": currentPassword,
+            "new_password": newPassword
+        ]
+        _ = try await rawRequest(
+            method: "POST",
+            path: "/api/v1/auth/password",
+            token: token,
+            bodyData: try JSONEncoder().encode(body)
+        )
+    }
+
+    public func registerPushToken(token: String, apnsToken: String, deviceName: String) async throws {
+        let body: [String: String] = [
+            "apns_token": apnsToken,
+            "device_name": deviceName
+        ]
+        _ = try await rawRequest(
+            method: "POST",
+            path: "/api/v1/devices/push_token",
+            token: token,
+            bodyData: try JSONEncoder().encode(body)
+        )
+    }
+
+    public func moveMessages(token: String, messageIds: [String], destination: String) async throws -> [MessageWireDTO] {
+        struct Body: Encodable {
+            let message_ids: [String]
+            let destination: String
+        }
+        struct Wrapper: Decodable { let messages: [MessageWireDTO] }
+        let res: Wrapper = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/messages/move",
+            token: token,
+            body: Body(message_ids: messageIds, destination: destination)
+        )
+        return res.messages
+    }
+
+    public func bulkUpdateFlags(token: String, messageIds: [String], mode: String, flags: [String]) async throws -> [MessageWireDTO] {
+        struct Body: Encodable {
+            let message_ids: [String]
+            let mode: String
+            let flags: [String]
+        }
+        struct Wrapper: Decodable { let messages: [MessageWireDTO] }
+        let res: Wrapper = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/messages/bulk_flags",
+            token: token,
+            body: Body(message_ids: messageIds, mode: mode, flags: flags)
+        )
+        return res.messages
+    }
+
+    public func syncMailboxFolder(token: String, folder: String) async throws {
+        _ = try await rawRequest(
+            method: "POST",
+            path: "/api/v1/mailboxes/sync",
+            token: token,
+            bodyData: try JSONEncoder().encode(["folder": folder])
+        )
+    }
+
+    public func listDrafts(token: String) async throws -> [ServerDraftDTO] {
+        struct Wrapper: Decodable { let drafts: [ServerDraftDTO] }
+        let res: Wrapper = try await requestJSON(method: "GET", path: "/api/v1/drafts", token: token)
+        return res.drafts
+    }
+
+    public func upsertDraft(token: String, draft: ComposeDraft) async throws -> ServerDraftDTO {
+        struct Body: Encodable {
+            let id: String
+            let account_id: String?
+            let payload: DraftPayloadDTO
+        }
+        struct Wrapper: Decodable { let draft: ServerDraftDTO }
+        let res: Wrapper = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/drafts",
+            token: token,
+            body: Body(
+                id: draft.id.uuidString.lowercased(),
+                account_id: draft.accountId,
+                payload: DraftPayloadDTO(from: draft)
+            )
+        )
+        return res.draft
+    }
+
+    public func deleteDraft(token: String, draftId: UUID) async throws {
+        _ = try await rawRequest(
+            method: "DELETE",
+            path: "/api/v1/drafts/\(draftId.uuidString.lowercased())",
+            token: token
         )
     }
 

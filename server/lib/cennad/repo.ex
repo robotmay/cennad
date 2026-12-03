@@ -22,7 +22,8 @@ defmodule Cennad.Repo do
                    "trusted_contacts",
                    "triage_examples",
                    "triage_playbooks",
-                   "user_preferences"
+                   "user_preferences",
+                   "compose_drafts"
                  ])
 
   @tenant_process_key {__MODULE__, :current_tenant_user_id}

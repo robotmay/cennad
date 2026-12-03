@@ -23,6 +23,8 @@ defmodule Cennad.Mail.MailAccount do
     field :inbox_last_uid, :integer
     field :junk_mailbox, :string, default: "Junk"
     field :sent_mailbox, :string, default: "Sent"
+    field :archive_mailbox, :string, default: "Archive"
+    field :trash_mailbox, :string, default: "Trash"
     field :ai_config, :map, default: %{}
 
     belongs_to :user, Cennad.Accounts.User
@@ -47,6 +49,8 @@ defmodule Cennad.Mail.MailAccount do
       :inbox_last_uid,
       :junk_mailbox,
       :sent_mailbox,
+      :archive_mailbox,
+      :trash_mailbox,
       :ai_config
     ])
     |> validate_required([

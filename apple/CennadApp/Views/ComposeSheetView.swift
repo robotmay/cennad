@@ -42,6 +42,8 @@ public struct ComposeMessageView: View {
     @State private var showFileImporter: Bool = false
     @State private var isDropTargeted: Bool = false
     @State private var isSending: Bool = false
+    @State private var didDiscardOrSend: Bool = false
+    @State private var draftSaveTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
     public init(engine: SyncEngine, draft: ComposeDraft) {
@@ -86,6 +88,7 @@ public struct ComposeMessageView: View {
                     focusedField: $focusedField,
                     field: .to,
                     nextField: showCcBcc ? .cc : .subject,
+                    suggestionsProvider: { q in engine.suggestContacts(for: q) },
                     trailingAccessory: {
                         if !showCcBcc {
                             Button("Cc / Bcc") {
@@ -110,6 +113,7 @@ public struct ComposeMessageView: View {
                         focusedField: $focusedField,
                         field: .cc,
                         nextField: .bcc,
+                        suggestionsProvider: { q in engine.suggestContacts(for: q) },
                         trailingAccessory: { EmptyView() }
                     )
 
@@ -122,6 +126,7 @@ public struct ComposeMessageView: View {
                         focusedField: $focusedField,
                         field: .bcc,
                         nextField: .subject,
+                        suggestionsProvider: { q in engine.suggestContacts(for: q) },
                         trailingAccessory: { EmptyView() }
                     )
 
@@ -288,6 +293,13 @@ public struct ComposeMessageView: View {
                 }
                 .help("Attach Files (⌘⇧A)")
                 .keyboardShortcut("a", modifiers: [.command, .shift])
+
+                Button(role: .destructive) {
+                    discardDraft()
+                } label: {
+                    Label("Discard Draft", systemImage: "trash")
+                }
+                .help("Discard Draft")
             }
         }
         .fileImporter(
@@ -300,6 +312,15 @@ public struct ComposeMessageView: View {
             }
         }
         .onAppear(perform: hydrateFromDraft)
+        .onChange(of: subject) { _, _ in scheduleAutoSaveDraft() }
+        .onChange(of: bodyText) { _, _ in scheduleAutoSaveDraft() }
+        .onChange(of: toTokens) { _, _ in scheduleAutoSaveDraft() }
+        .onChange(of: ccTokens) { _, _ in scheduleAutoSaveDraft() }
+        .onChange(of: bccTokens) { _, _ in scheduleAutoSaveDraft() }
+        .onDisappear {
+            draftSaveTask?.cancel()
+            flushAutoSaveDraft()
+        }
     }
 
     private func hydrateFromDraft() {
@@ -311,7 +332,7 @@ public struct ComposeMessageView: View {
         subject = initialDraft.subject
 
         let sig = engine.defaultSignature.trimmingCharacters(in: .whitespacesAndNewlines)
-        if sig.isEmpty {
+        if sig.isEmpty || initialDraft.bodyText.contains("-- \n\(sig)") {
             bodyText = initialDraft.bodyText
         } else if initialDraft.bodyText.isEmpty {
             bodyText = "\n\n-- \n\(sig)"
@@ -322,6 +343,46 @@ public struct ComposeMessageView: View {
         DispatchQueue.main.async {
             focusedField = initialDraft.isReply ? .body : .to
         }
+    }
+
+    private func buildCurrentDraft() -> ComposeDraft {
+        ComposeDraft(
+            id: initialDraft.id,
+            accountId: selectedAccountId.isEmpty ? nil : selectedAccountId,
+            toRecipients: toTokens + ComposeDraft.parseRecipientTokens(toInput),
+            ccRecipients: ccTokens + ComposeDraft.parseRecipientTokens(ccInput),
+            bccRecipients: bccTokens + ComposeDraft.parseRecipientTokens(bccInput),
+            subject: subject,
+            bodyText: bodyText,
+            inReplyTo: initialDraft.inReplyTo,
+            references: initialDraft.references,
+            isReply: initialDraft.isReply
+        )
+    }
+
+    private func scheduleAutoSaveDraft() {
+        guard !didDiscardOrSend else { return }
+        draftSaveTask?.cancel()
+        draftSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(550))
+            guard !Task.isCancelled else { return }
+            flushAutoSaveDraft()
+        }
+    }
+
+    private func flushAutoSaveDraft() {
+        guard !didDiscardOrSend else { return }
+        let snapshot = buildCurrentDraft()
+        if snapshot.isMeaningfullyNonEmpty {
+            engine.saveDraft(snapshot)
+        }
+    }
+
+    private func discardDraft() {
+        didDiscardOrSend = true
+        draftSaveTask?.cancel()
+        engine.deleteDraft(id: initialDraft.id)
+        dismiss()
     }
 
     private func attachURLs(_ urls: [URL]) {
@@ -380,6 +441,9 @@ public struct ComposeMessageView: View {
 
         do {
             try await engine.sendOutboundEmail(payload)
+            didDiscardOrSend = true
+            draftSaveTask?.cancel()
+            engine.deleteDraft(id: initialDraft.id)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -415,65 +479,108 @@ private struct RecipientHeaderRow<Trailing: View>: View {
     var focusedField: FocusState<ComposeFocusField?>.Binding
     let field: ComposeFocusField
     let nextField: ComposeFocusField
+    let suggestionsProvider: (String) -> [ContactSuggestion]
     @ViewBuilder let trailingAccessory: () -> Trailing
 
-    var body: some View {
-        HStack(alignment: .center, spacing: 8) {
-            HeaderFieldLabel(label)
+    private var matchingSuggestions: [ContactSuggestion] {
+        let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let existing = Set(tokens.map { $0.lowercased() })
+        return suggestionsProvider(trimmed).filter { !existing.contains($0.address) }
+    }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(Array(tokens.enumerated()), id: \.offset) { idx, addr in
-                        HStack(spacing: 4) {
-                            Text(addr)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(.primary)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 8) {
+                HeaderFieldLabel(label)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(tokens.enumerated()), id: \.offset) { idx, addr in
+                            HStack(spacing: 4) {
+                                Text(addr)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.primary)
+                                Button {
+                                    tokens.remove(at: idx)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                        }
+
+                        TextField("", text: $inputText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13.5))
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.emailAddress)
+                            #endif
+                            .focused(focusedField, equals: field)
+                            .frame(minWidth: 180)
+                            .onChange(of: inputText) { _, newVal in
+                                if newVal.contains(",") || newVal.contains(";") {
+                                    let parsed = ComposeDraft.parseRecipientTokens(newVal)
+                                    if !parsed.isEmpty {
+                                        tokens.append(contentsOf: parsed)
+                                    }
+                                    inputText = ""
+                                }
+                            }
+                            .onSubmit {
+                                if let topMatch = matchingSuggestions.first, !inputText.contains("@") {
+                                    tokens.append(topMatch.address)
+                                    inputText = ""
+                                } else {
+                                    let parsed = ComposeDraft.parseRecipientTokens(inputText)
+                                    if !parsed.isEmpty {
+                                        tokens.append(contentsOf: parsed)
+                                        inputText = ""
+                                    } else {
+                                        focusedField.wrappedValue = nextField
+                                    }
+                                }
+                            }
+                    }
+                }
+
+                trailingAccessory()
+            }
+
+            if focusedField.wrappedValue == field && !matchingSuggestions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(matchingSuggestions) { item in
                             Button {
-                                tokens.remove(at: idx)
+                                tokens.append(item.address)
+                                inputText = ""
                             } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 4) {
+                                    Image(systemName: "person.crop.circle")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                    Text(item.displayLabel)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.primary)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(.quaternary.opacity(0.55), in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.accentColor.opacity(0.15), in: Capsule())
                     }
-
-                    TextField("", text: $inputText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13.5))
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.emailAddress)
-                        #endif
-                        .focused(focusedField, equals: field)
-                        .frame(minWidth: 180)
-                        .onChange(of: inputText) { _, newVal in
-                            if newVal.contains(",") || newVal.contains(";") {
-                                let parsed = ComposeDraft.parseRecipientTokens(newVal)
-                                if !parsed.isEmpty {
-                                    tokens.append(contentsOf: parsed)
-                                }
-                                inputText = ""
-                            }
-                        }
-                        .onSubmit {
-                            let parsed = ComposeDraft.parseRecipientTokens(inputText)
-                            if !parsed.isEmpty {
-                                tokens.append(contentsOf: parsed)
-                                inputText = ""
-                            } else {
-                                focusedField.wrappedValue = nextField
-                            }
-                        }
+                    .padding(.leading, 64)
+                    .padding(.bottom, 2)
                 }
             }
-
-            trailingAccessory()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 7)

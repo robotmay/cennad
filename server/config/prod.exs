@@ -7,10 +7,15 @@ config :cennad, CennadWeb.Endpoint,
   force_ssl: [
     rewrite_on: [:x_forwarded_proto],
     exclude: [
-      # paths: ["/health"],
+      paths: ["/api/v1/health"],
       hosts: ["localhost", "127.0.0.1"]
     ]
   ]
+
+# Fail-closed registration & trusted reverse-proxy IP extraction in production
+config :cennad,
+  allow_registration_default: false,
+  trust_proxy_headers: true
 
 # Do not print debug messages in production
 config :logger, level: :info

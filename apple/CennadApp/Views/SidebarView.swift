@@ -39,6 +39,21 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
             }
 
+            Section("Mailboxes") {
+                Label("Drafts", systemImage: "doc.text")
+                    .unreadCountBadge(engine.drafts.count)
+                    .tag(SidebarDestination.drafts)
+
+                Label("Sent", systemImage: "paperplane")
+                    .tag(SidebarDestination.sent)
+
+                Label("Archive", systemImage: "archivebox")
+                    .tag(SidebarDestination.archive)
+
+                Label("Trash", systemImage: "trash")
+                    .tag(SidebarDestination.trash)
+            }
+
             Section("Rules & Privacy") {
                 Label("Sorting & Rules", systemImage: "slider.horizontal.3")
                     .tag(SidebarDestination.triageStudio)
@@ -100,8 +115,8 @@ struct SidebarView: View {
                 } label: {
                     Label("Sync", systemImage: "arrow.clockwise")
                 }
-                .help("Sync All Mail Accounts Now (⇧⌘R)")
-                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .help("Sync All Mail Accounts Now (⇧⌘N)")
+                .keyboardShortcut("n", modifiers: [.command, .shift])
             }
         }
         #if os(iOS)

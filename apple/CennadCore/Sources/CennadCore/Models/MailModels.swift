@@ -409,6 +409,7 @@ public struct MessageWireDTO: Codable, Sendable, Equatable {
     public var trackerCount: Int
     public var unsubscribeInfo: UnsubscribeInfo?
     public var syncSeq: Int64
+    public var deletedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -434,6 +435,7 @@ public struct MessageWireDTO: Codable, Sendable, Equatable {
         case trackerCount = "tracker_count"
         case unsubscribeInfo = "unsubscribe_info"
         case syncSeq = "sync_seq"
+        case deletedAt = "deleted_at"
     }
 }
 
@@ -666,19 +668,29 @@ public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, Fetchab
 /// Ultra-lightweight, pre-formatted row projection for `MessageListView` so scrolling through
 /// thousands of emails performs zero HTML regexes, zero JSON decodes, and zero `DateFormatter`
 /// allocations on `@MainActor`.
+public enum MailboxScope: String, Codable, Hashable, Sendable {
+    case inbox
+    case sent
+    case archive
+    case trash
+}
+
 public struct MessageListRow: Equatable, Identifiable, Sendable {
     public let id: String
     public let accountId: String
+    public let mailbox: String
+    public let threadKey: String?
+    public var threadCount: Int
     public let cleanSubject: String
     public let senderPrimaryLabel: String
     public let domainSubtitle: String?
     public let fromAddress: String
     public let fromDomain: String
     public let cleanPreview: String
-    public let isUnread: Bool
-    public let isFlagged: Bool
+    public var isUnread: Bool
+    public var isFlagged: Bool
     public let priority: String
-    public let hasAttachments: Bool
+    public var hasAttachments: Bool
     public let trustLevel: String
     public let categorySlug: String
     public let receivedAt: Date
@@ -687,6 +699,9 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
     public init(
         id: String,
         accountId: String,
+        mailbox: String = "INBOX",
+        threadKey: String? = nil,
+        threadCount: Int = 1,
         cleanSubject: String,
         fromName: String?,
         fromAddress: String,
@@ -703,6 +718,9 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
     ) {
         self.id = id
         self.accountId = accountId
+        self.mailbox = mailbox
+        self.threadKey = threadKey
+        self.threadCount = threadCount
         self.cleanSubject = cleanSubject.isEmpty ? "(No Subject)" : cleanSubject
         let trimmedName = fromName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.senderPrimaryLabel = trimmedName.isEmpty ? fromAddress : trimmedName
@@ -1021,5 +1039,126 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
             .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+    }
+
+    public var isMeaningfullyNonEmpty: Bool {
+        let hasRcpts = !toRecipients.isEmpty || !ccRecipients.isEmpty || !bccRecipients.isEmpty
+        let hasSubj = !subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trimmedBody = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasBody = !trimmedBody.isEmpty && !trimmedBody.hasPrefix("-- ")
+        return hasRcpts || hasSubj || hasBody
+    }
+}
+
+// MARK: - Synced Drafts, Contact Autocomplete & Device Sessions
+
+public struct DraftPayloadDTO: Codable, Sendable, Equatable {
+    public var to: [String]
+    public var cc: [String]
+    public var bcc: [String]
+    public var subject: String
+    public var bodyText: String
+    public var inReplyTo: String?
+    public var references: [String]
+    public var isReply: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case to, cc, bcc, subject
+        case bodyText = "body_text"
+        case inReplyTo = "in_reply_to"
+        case references
+        case isReply = "is_reply"
+    }
+
+    public init(from draft: ComposeDraft) {
+        self.to = draft.toRecipients
+        self.cc = draft.ccRecipients
+        self.bcc = draft.bccRecipients
+        self.subject = draft.subject
+        self.bodyText = draft.bodyText
+        self.inReplyTo = draft.inReplyTo
+        self.references = draft.references
+        self.isReply = draft.isReply
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.to = (try? c.decode([String].self, forKey: .to)) ?? []
+        self.cc = (try? c.decode([String].self, forKey: .cc)) ?? []
+        self.bcc = (try? c.decode([String].self, forKey: .bcc)) ?? []
+        self.subject = (try? c.decode(String.self, forKey: .subject)) ?? ""
+        self.bodyText = (try? c.decode(String.self, forKey: .bodyText)) ?? ""
+        self.inReplyTo = try? c.decodeIfPresent(String.self, forKey: .inReplyTo)
+        self.references = (try? c.decode([String].self, forKey: .references)) ?? []
+        self.isReply = (try? c.decode(Bool.self, forKey: .isReply)) ?? false
+    }
+}
+
+public struct ServerDraftDTO: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let accountId: String?
+    public let payload: DraftPayloadDTO
+    public let syncSeq: Int64?
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case accountId = "account_id"
+        case payload
+        case syncSeq = "sync_seq"
+        case updatedAt = "updated_at"
+    }
+
+    public func toComposeDraft() -> ComposeDraft? {
+        guard let uuid = UUID(uuidString: id) else { return nil }
+        return ComposeDraft(
+            id: uuid,
+            accountId: accountId,
+            toRecipients: payload.to,
+            ccRecipients: payload.cc,
+            bccRecipients: payload.bcc,
+            subject: payload.subject,
+            bodyText: payload.bodyText,
+            inReplyTo: payload.inReplyTo,
+            references: payload.references,
+            isReply: payload.isReply
+        )
+    }
+}
+
+public struct ContactSuggestion: Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { address.lowercased() }
+    public let name: String?
+    public let address: String
+
+    public init(name: String?, address: String) {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.name = trimmed.isEmpty ? nil : trimmed
+        self.address = address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public var displayLabel: String {
+        if let name, !name.isEmpty, name.lowercased() != address {
+            return "\(name) <\(address)>"
+        }
+        return address
+    }
+}
+
+public struct ActiveSessionDTO: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let deviceName: String
+    public let hasPushToken: Bool
+    public let isCurrent: Bool
+    public let lastUsedAt: String?
+    public let insertedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case deviceName = "device_name"
+        case hasPushToken = "has_push_token"
+        case isCurrent = "is_current"
+        case lastUsedAt = "last_used_at"
+        case insertedAt = "inserted_at"
     }
 }
