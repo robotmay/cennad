@@ -101,6 +101,36 @@ struct SidebarView: View {
         .listStyle(.sidebar)
         .navigationTitle("Cennad")
         .toolbar {
+            #if os(iOS)
+            if #available(iOS 26.0, *) {
+                ToolbarItem(placement: .largeTitle) {
+                    HStack(alignment: .center, spacing: 9) {
+                        Text("Cennad")
+                            .font(.largeTitle.bold())
+                            .lineLimit(1)
+                        if engine.isSyncing {
+                            CompactHeaderSyncBadge(text: engine.syncStatusMessage)
+                                .padding(.top, 3)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                ToolbarItem(placement: .title) {
+                    HStack(spacing: 6) {
+                        Text("Cennad")
+                            .font(.headline)
+                            .lineLimit(1)
+                        if engine.isSyncing {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            }
+            #endif
+
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     onComposeNew()
@@ -121,49 +151,52 @@ struct SidebarView: View {
         }
         #if os(iOS)
         .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 6) {
-                if engine.isSyncing {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(engine.syncStatusMessage ?? "Downloading messages…")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
+            HStack(spacing: 12) {
+                Button {
+                    showingSettingsSheet = true
+                } label: {
+                    Label("Settings", systemImage: "gearshape")
+                        .font(.subheadline)
                 }
-
-                HStack(spacing: 12) {
-                    Button {
-                        showingSettingsSheet = true
-                    } label: {
-                        Label("Settings", systemImage: "gearshape")
-                            .font(.subheadline)
-                    }
-                    if let email = engine.currentUser?.email {
-                        Text(email)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button("Sign out", role: .destructive) {
-                        try? engine.logout()
-                    }
-                    .font(.subheadline)
+                if let email = engine.currentUser?.email {
+                    Text(email)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 9)
+                Spacer()
+                Button("Sign out", role: .destructive) {
+                    try? engine.logout()
+                }
+                .font(.subheadline)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
             .background(.bar)
         }
         .sheet(isPresented: $showingSettingsSheet) {
             AppSettingsView(engine: engine)
         }
         #endif
+    }
+}
+
+struct CompactHeaderSyncBadge: View {
+    let text: String?
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ProgressView()
+                .controlSize(.small)
+            if let text, !text.isEmpty {
+                Text(text)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .monospacedDigit()
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 

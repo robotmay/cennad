@@ -126,49 +126,18 @@ struct MessageListView: View {
         }
         .searchable(text: $engine.searchQuery, prompt: "Search subject, sender, or body")
         .overlay {
-            if engine.messageRows.isEmpty {
-                if engine.isSyncing {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .controlSize(.regular)
-                        Text("Downloading Messages…")
-                            .font(.headline)
-                        Text(engine.syncStatusMessage ?? "Syncing and decrypting your mailbox…")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(24)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ContentUnavailableView(
+            if engine.messageRows.isEmpty && !engine.isSyncing {
+                ContentUnavailableView(
+                    engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "No Messages"
+                        : "No Matching Messages",
+                    systemImage: "tray",
+                    description: Text(
                         engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? "No Messages"
-                            : "No Matching Messages",
-                        systemImage: "tray",
-                        description: Text(
-                            engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? "Messages in this mailbox will appear here."
-                                : "Try a different sender, subject, or keyword."
-                        )
+                            ? "Messages in this mailbox will appear here."
+                            : "Try a different sender, subject, or keyword."
                     )
-                }
-            }
-        }
-        .safeAreaInset(edge: .bottom) {
-            if engine.isSyncing && !engine.messageRows.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(engine.syncStatusMessage ?? "Updating mailbox…")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(.bar)
+                )
             }
         }
         .onChange(of: engine.searchQuery) { _, _ in
@@ -191,8 +160,66 @@ struct MessageListView: View {
             }
         }
         .navigationTitle(currentTitle)
-        #if os(iOS)
+        #if os(macOS)
+        .toolbar(removing: .title)
         .toolbar {
+            if #available(macOS 26.0, *) {
+                ToolbarItem(placement: .navigation) {
+                    HStack(spacing: 8) {
+                        Text(currentTitle)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .lineLimit(1)
+                        if engine.isSyncing {
+                            CompactHeaderSyncBadge(text: engine.syncStatusMessage)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .navigation) {
+                    HStack(spacing: 8) {
+                        Text(currentTitle)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .lineLimit(1)
+                        if engine.isSyncing {
+                            CompactHeaderSyncBadge(text: engine.syncStatusMessage)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+            }
+        }
+        #elseif os(iOS)
+        .toolbar {
+            if #available(iOS 26.0, *) {
+                ToolbarItem(placement: .largeTitle) {
+                    HStack(alignment: .center, spacing: 9) {
+                        Text(currentTitle)
+                            .font(.largeTitle.bold())
+                            .lineLimit(1)
+                        if engine.isSyncing {
+                            CompactHeaderSyncBadge(text: engine.syncStatusMessage)
+                                .padding(.top, 3)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                ToolbarItem(placement: .title) {
+                    HStack(spacing: 6) {
+                        Text(currentTitle)
+                            .font(.headline)
+                            .lineLimit(1)
+                        if engine.isSyncing {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
             ToolbarItem(placement: .primaryAction) {
                 EditButton()
             }

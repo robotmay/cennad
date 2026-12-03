@@ -233,7 +233,7 @@ public final class SyncEngine {
         if isSyncing { return }
         let client = try makeClient()
         isSyncing = true
-        syncStatusMessage = "Connecting to server…"
+        syncStatusMessage = "Syncing…"
         defer {
             isSyncing = false
             syncStatusMessage = nil
@@ -267,8 +267,8 @@ public final class SyncEngine {
         var syncedHeadersCount = 0
         while hasMore {
             syncStatusMessage = syncedHeadersCount == 0
-                ? "Downloading message list…"
-                : "Downloading message list (\(syncedHeadersCount) fetched)…"
+                ? "Syncing…"
+                : "Syncing (\(syncedHeadersCount))"
             let delta = try await client.syncDelta(token: token, sinceSeq: cursor)
             let cats = delta.categories
             let prefs = delta.preferences
@@ -300,8 +300,8 @@ public final class SyncEngine {
             }.value
             if missingIds.isEmpty { break }
             syncStatusMessage = hydratedTotal == 0
-                ? "Downloading messages…"
-                : "Downloading messages (\(hydratedTotal) ready)…"
+                ? "Downloading…"
+                : "Downloading (\(hydratedTotal))"
             do {
                 let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
                 if hydrated.isEmpty { break }
