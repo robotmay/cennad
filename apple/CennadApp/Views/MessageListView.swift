@@ -313,9 +313,6 @@ struct MessageListView: View {
                 .padding(.vertical, 8)
             }
             .buttonStyle(.plain)
-            .onAppear {
-                engine.loadMoreMessages()
-            }
         }
     }
 
@@ -634,7 +631,7 @@ struct MessageListView: View {
         case .trash: return "Trash"
         case .inbox:
             if engine.showPriorityOnly { return "Urgent & Priority" }
-            guard let slug = engine.selectedCategorySlug else { return "All Non-Junk" }
+            guard let slug = engine.selectedCategorySlug else { return "Unified Inbox" }
             return engine.categories.first(where: { $0.slug == slug })?.name ?? slug.capitalized
         }
     }

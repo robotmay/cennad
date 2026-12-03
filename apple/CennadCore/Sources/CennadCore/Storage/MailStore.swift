@@ -1747,7 +1747,7 @@ public final class MailStore: Sendable {
     }
 
     /// Fetches recent unread priority (`priority = 'urgent' AND isUnreadFlag = 1`) rows for the
-    /// highlighted top Priority section in `All Non-Junk` or a specific category.
+    /// highlighted top Priority section in `Unified Inbox` or a specific category.
     public func listUnreadPriorityRows(
         categorySlug: String? = nil,
         groupByThread: Bool = false,

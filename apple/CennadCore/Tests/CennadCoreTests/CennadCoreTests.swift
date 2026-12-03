@@ -629,7 +629,7 @@ struct CennadCoreTests {
         try await Task.sleep(for: .milliseconds(600))
         try await aliceEngine.performFullSync()
 
-        // Default view (`All Non-Junk`) shows BOTH personal AND transactional emails immediately, hiding quarantine!
+        // Default view (`Unified Inbox`) shows BOTH personal AND transactional emails immediately, hiding quarantine!
         #expect(aliceEngine.messages.count == 2)
         #expect(aliceEngine.totalNonJunkCount == 2)
         #expect(aliceEngine.categoryCounts["quarantine"] == 1)
@@ -949,8 +949,9 @@ struct CennadCoreTests {
         try store.upsertMessagesFromWire(bulkWire, newSyncSeq: 110)
         try store.saveHydratedBodies(bulkHydrated)
 
+        engine.listPageSize = 80
         engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
-        #expect(engine.messageRows.count == SyncEngine.pageSize)
+        #expect(engine.messageRows.count == engine.listPageSize)
         #expect(engine.hasMoreMessages == true)
 
         engine.loadMoreMessages()
@@ -958,8 +959,8 @@ struct CennadCoreTests {
         #expect(engine.hasMoreMessages == false)
 
         engine.selectMailboxFilter(categorySlug: "personal", priorityOnly: false)
-        #expect(engine.currentListLimit == SyncEngine.pageSize)
-        #expect(engine.messageRows.count == SyncEngine.pageSize)
+        #expect(engine.currentListLimit == engine.listPageSize)
+        #expect(engine.messageRows.count == engine.listPageSize)
     }
 
     @Test("Mailboxes (Archive/Trash/Sent), Conversation Threading, Draft Persistence, Contact Autocomplete, and Bulk Actions")
@@ -1122,7 +1123,7 @@ struct CennadCoreTests {
         try store.saveHydratedBodies([HydratedBodyDTO(messageId: "otp-new-2", textPlain: "Code 112233")])
         engine.reloadFromLocalStore()
 
-        // All Non-Junk surfaces both unread urgent messages in unreadPriorityRows
+        // Unified Inbox surfaces both unread urgent messages in unreadPriorityRows
         engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
         #expect(engine.unreadPriorityRows.map(\.id) == ["otp-new-2", "otp-new-1"])
 

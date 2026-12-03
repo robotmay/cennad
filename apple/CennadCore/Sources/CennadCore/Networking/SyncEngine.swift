@@ -8,7 +8,9 @@ public final class SyncEngine {
     public var currentUser: CennadUser?
     public var isRestoringSession: Bool = false
     public var serverURLString: String
-    public static let pageSize: Int = 80
+    public static let pageSize: Int = 2_000
+    public var listPageSize: Int = SyncEngine.pageSize
+    private var isLoadingMorePage: Bool = false
 
     public var accounts: [MailAccountRecord] = []
     public var categories: [CategoryRecord] = []
@@ -19,14 +21,14 @@ public final class SyncEngine {
     /// Lazy compatibility accessor for full `StoredMessage` records (never evaluated by `MessageListView`,
     /// keeping category switching strictly to a single `< 0.3 ms` scalar SQLite query).
     public var messages: [StoredMessage] {
-        let limit = min(max(Self.pageSize, currentListLimit), Self.pageSize)
+        let limit = min(max(listPageSize, currentListLimit), listPageSize)
         let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSearch.isEmpty {
             return (try? store.searchMessages(query: trimmedSearch, categorySlug: selectedCategorySlug, limit: limit)) ?? []
         }
         return (try? store.listMessages(categorySlug: selectedCategorySlug, priorityOnly: showPriorityOnly, limit: limit)) ?? []
     }
-    public var currentListLimit: Int = 80
+    public var currentListLimit: Int = SyncEngine.pageSize
     public var hasMoreMessages: Bool = false
     public var categoryCounts: [String: Int] = [:]
     public var totalNonJunkCount: Int = 0
@@ -251,7 +253,7 @@ public final class SyncEngine {
         messageRows = []
         unreadPriorityRows = []
         otherCategoriesNewSummaries = []
-        currentListLimit = Self.pageSize
+        currentListLimit = listPageSize
         hasMoreMessages = false
         categoryCounts = [:]
         totalNonJunkCount = 0
@@ -1046,7 +1048,7 @@ public final class SyncEngine {
     }
 
     public func selectMailboxFilter(categorySlug: String?, priorityOnly: Bool) {
-        currentListLimit = Self.pageSize
+        currentListLimit = listPageSize
         selectedMailboxScope = .inbox
         showPriorityOnly = priorityOnly
         selectedCategorySlug = categorySlug
@@ -1058,7 +1060,7 @@ public final class SyncEngine {
     }
 
     public func selectSpecialMailbox(_ scope: MailboxScope) {
-        currentListLimit = Self.pageSize
+        currentListLimit = listPageSize
         selectedMailboxScope = scope
         showPriorityOnly = false
         selectedCategorySlug = nil
@@ -1294,21 +1296,26 @@ public final class SyncEngine {
     }
 
     public func resetPaginationAndReload() {
-        currentListLimit = Self.pageSize
+        currentListLimit = listPageSize
         reloadFromLocalStore()
     }
 
     public func loadMoreMessages() {
         guard hasMoreMessages else { return }
-        currentListLimit += Self.pageSize
+        currentListLimit += listPageSize
         reloadMessageWindowOnly()
     }
 
     public func loadMoreMessagesIfNearEnd(appearingRowId: String) {
-        guard hasMoreMessages else { return }
-        let thresholdIndex = max(0, messageRows.count - 15)
+        guard hasMoreMessages && !isLoadingMorePage else { return }
+        let thresholdIndex = max(0, messageRows.count - 40)
         if let idx = messageRows.firstIndex(where: { $0.id == appearingRowId }), idx >= thresholdIndex {
-            loadMoreMessages()
+            isLoadingMorePage = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.isLoadingMorePage = false }
+                self.loadMoreMessages()
+            }
         }
     }
 
@@ -1470,7 +1477,7 @@ public final class SyncEngine {
     }
 
     private func reloadMessageWindowOnly() {
-        let limit = max(Self.pageSize, currentListLimit)
+        let limit = max(listPageSize, currentListLimit)
         let threaded = groupByThread
         let scope = selectedMailboxScope
         let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)

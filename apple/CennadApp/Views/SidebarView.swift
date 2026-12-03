@@ -16,7 +16,7 @@ struct SidebarView: View {
         List(selection: $selection) {
             Section("Inbox") {
                 SidebarMailboxRow(
-                    title: "All Non-Junk",
+                    title: "Unified Inbox",
                     systemImage: "tray.full",
                     hasNewSinceLastViewed: engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.allInboxBucketKey),
                     unreadCount: engine.showUnreadCounts ? engine.unreadNonJunkCount : 0
