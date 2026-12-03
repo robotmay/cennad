@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 import ImageIO
 import PDFKit
 import QuickLook
@@ -376,10 +377,36 @@ struct MessageReaderView: View {
         let previewDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("CennadInlinePreview", isDirectory: true)
         try? FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
-        let safeName = (attachment.filename as NSString).lastPathComponent
-        let fileURL = previewDir.appendingPathComponent("\(displayedMessage.id)-\(attachment.partId)-\(safeName)")
+        let safeName = Self.sanitizeAttachmentFilename(attachment.filename)
+        let idHash = SHA256.hash(data: Data("\(displayedMessage.id):\(attachment.partId)".utf8))
+            .prefix(12)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let fileURL = previewDir.appendingPathComponent("\(idHash)-\(safeName)")
+        let parentPath = previewDir.standardizedFileURL.path
+        let targetPath = fileURL.standardizedFileURL.path
+        guard targetPath.hasPrefix(parentPath + "/") else { return }
+        #if os(iOS)
+        try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+        #else
         try? data.write(to: fileURL, options: .atomic)
+        #endif
         quickLookURL = fileURL
+    }
+
+    static func sanitizeAttachmentFilename(_ raw: String) -> String {
+        let base = (raw as NSString).lastPathComponent
+        let filteredScalars = base.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F { return false }
+            if scalar == "/" || scalar == "\\" { return false }
+            // Strip BiDi override/isolate codepoints to prevent Right-to-Left filename extension spoofing
+            if (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) { return false }
+            return true
+        }
+        let cleaned = String(String.UnicodeScalarView(filteredScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "attachment.bin" : cleaned
     }
 }
 
@@ -629,7 +656,11 @@ private struct MessageHeaderView: View {
             }
 
             // Tier 5 (Conditional): Slim Apple Mail-Style Action Bar for Blocked Remote Images / Unsubscribe
-            if hasUnloadedRemoteImages || message.unsubscribeInfo?.oneClick == true {
+            let hasUnsubscribeAction = (message.unsubscribeInfo?.oneClick == true)
+                || !(message.unsubscribeInfo?.url ?? "").isEmpty
+                || !(message.unsubscribeInfo?.mailto ?? "").isEmpty
+
+            if hasUnloadedRemoteImages || hasUnsubscribeAction {
                 HStack(spacing: 12) {
                     if hasUnloadedRemoteImages {
                         HStack(spacing: 6) {
@@ -652,13 +683,13 @@ private struct MessageHeaderView: View {
 
                     Spacer(minLength: 4)
 
-                    if let unsub = message.unsubscribeInfo, unsub.oneClick == true {
+                    if let unsub = message.unsubscribeInfo, hasUnsubscribeAction {
                         if let status = unsubscribeStatus {
                             Text(status)
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(.secondary)
                                 .fixedSize()
-                        } else {
+                        } else if unsub.oneClick == true {
                             Button("Unsubscribe") {
                                 Task {
                                     do {
@@ -674,6 +705,38 @@ private struct MessageHeaderView: View {
                             .foregroundStyle(Color.accentColor)
                             .fixedSize()
                             .help("Send RFC 8058 One-Click List-Unsubscribe request via server")
+                        } else if let mailto = unsub.mailto, !mailto.isEmpty,
+                                  let url = URL(string: "mailto:\(mailto)"),
+                                  let scheme = url.scheme?.lowercased(), scheme == "mailto" {
+                            Button("Unsubscribe via Email") {
+                                #if os(macOS)
+                                NSWorkspace.shared.open(url)
+                                #elseif os(iOS)
+                                UIApplication.shared.open(url)
+                                #endif
+                                unsubscribeStatus = "Unsubscribe draft opened"
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
+                            .help("Open a pre-addressed unsubscribe message for \(mailto)")
+                        } else if let rawUrl = unsub.url,
+                                  let url = URL(string: rawUrl),
+                                  url.scheme?.lowercased() == "https" {
+                            Button("Unsubscribe in Browser") {
+                                #if os(macOS)
+                                NSWorkspace.shared.open(url)
+                                #elseif os(iOS)
+                                UIApplication.shared.open(url)
+                                #endif
+                                unsubscribeStatus = "Opened unsubscribe page"
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
+                            .help("Open sender's HTTPS unsubscribe link")
                         }
                     }
                 }
@@ -1249,7 +1312,7 @@ private struct AttachmentSaveButton: View {
     private func saveExplicitly() {
         #if os(macOS)
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = attachment.filename
+        panel.nameFieldStringValue = MessageReaderView.sanitizeAttachmentFilename(attachment.filename)
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let destURL = panel.url {
             try? data.write(to: destURL, options: .atomic)

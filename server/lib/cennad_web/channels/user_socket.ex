@@ -7,9 +7,9 @@ defmodule CennadWeb.UserSocket do
 
   @impl true
   def connect(%{"token" => token}, socket, _connect_info) when is_binary(token) do
-    case Accounts.verify_api_token(token) do
-      {:ok, user} ->
-        {:ok, assign(socket, :user_id, user.id)}
+    case Accounts.verify_api_token_session(token) do
+      {:ok, user, token_id} ->
+        {:ok, socket |> assign(:user_id, user.id) |> assign(:token_id, token_id)}
 
       :error ->
         :error
@@ -19,5 +19,5 @@ defmodule CennadWeb.UserSocket do
   def connect(_params, _socket, _connect_info), do: :error
 
   @impl true
-  def id(socket), do: "user_socket:#{socket.assigns.user_id}"
+  def id(socket), do: "user_socket:#{socket.assigns.token_id}"
 end

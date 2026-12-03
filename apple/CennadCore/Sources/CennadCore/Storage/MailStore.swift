@@ -25,6 +25,9 @@ public final class MailStore: Sendable {
                 [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
                 ofItemAtPath: path
             )
+            #elseif os(macOS)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
             #endif
         } else {
             self.dbWriter = try DatabaseQueue()
@@ -1428,8 +1431,9 @@ public final class MailStore: Sendable {
         }
     }
 
-    public func saveLocalDraft(_ draft: ComposeDraft) throws {
+    public func saveLocalDraft(_ draft: ComposeDraft, queueOffline: Bool = false) throws {
         let json = String(data: try JSONEncoder().encode(draft), encoding: .utf8) ?? "{}"
+        let draftId = draft.id.uuidString.lowercased()
         try dbWriter.write { db in
             try db.execute(
                 sql: """
@@ -1437,17 +1441,32 @@ public final class MailStore: Sendable {
                     VALUES (?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET draftJSON = excluded.draftJSON, updatedAt = excluded.updatedAt
                     """,
-                arguments: [draft.id.uuidString.lowercased(), json, Date()]
+                arguments: [draftId, json, Date()]
             )
+            if queueOffline {
+                try PendingMutation
+                    .filter(Column("messageId") == draftId && (Column("kind") == "draft_upsert" || Column("kind") == "draft_delete"))
+                    .deleteAll(db)
+                let mut = PendingMutation(kind: "draft_upsert", messageId: draftId, payloadJSON: json)
+                try mut.insert(db)
+            }
         }
     }
 
-    public func deleteLocalDraft(id: UUID) throws {
+    public func deleteLocalDraft(id: UUID, queueOffline: Bool = false) throws {
+        let draftId = id.uuidString.lowercased()
         try dbWriter.write { db in
             try db.execute(
                 sql: "DELETE FROM compose_drafts_local WHERE id = ?",
-                arguments: [id.uuidString.lowercased()]
+                arguments: [draftId]
             )
+            if queueOffline {
+                try PendingMutation
+                    .filter(Column("messageId") == draftId && (Column("kind") == "draft_upsert" || Column("kind") == "draft_delete"))
+                    .deleteAll(db)
+                let mut = PendingMutation(kind: "draft_delete", messageId: draftId, payloadJSON: "{}")
+                try mut.insert(db)
+            }
         }
     }
 
@@ -1467,15 +1486,51 @@ public final class MailStore: Sendable {
 
     public func applyServerDrafts(_ serverDrafts: [ServerDraftDTO]) throws {
         let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
         try dbWriter.write { db in
+            let pendingRows = try PendingMutation
+                .filter(Column("kind") == "draft_upsert" || Column("kind") == "draft_delete")
+                .order(Column("id").asc)
+                .fetchAll(db)
+
+            var pendingDeletedIds = Set<String>()
+            var pendingUpserts: [String: (String, Date)] = [:]
+            for mut in pendingRows {
+                if mut.kind == "draft_delete" {
+                    pendingDeletedIds.insert(mut.messageId)
+                    pendingUpserts.removeValue(forKey: mut.messageId)
+                } else if mut.kind == "draft_upsert",
+                          let data = mut.payloadJSON.data(using: .utf8),
+                          let draft = try? decoder.decode(ComposeDraft.self, from: data) {
+                    let draftId = draft.id.uuidString.lowercased()
+                    pendingDeletedIds.remove(draftId)
+                    pendingUpserts[draftId] = (mut.payloadJSON, mut.createdAt)
+                }
+            }
+
             try db.execute(sql: "DELETE FROM compose_drafts_local")
             for item in serverDrafts {
-                guard let draft = item.toComposeDraft(),
-                      let data = try? encoder.encode(draft),
+                guard let draft = item.toComposeDraft() else { continue }
+                let draftId = draft.id.uuidString.lowercased()
+                if pendingDeletedIds.contains(draftId) || pendingUpserts[draftId] != nil {
+                    continue
+                }
+                guard let data = try? encoder.encode(draft),
                       let json = String(data: data, encoding: .utf8) else { continue }
                 try db.execute(
                     sql: "INSERT INTO compose_drafts_local (id, draftJSON, updatedAt) VALUES (?, ?, ?)",
-                    arguments: [draft.id.uuidString.lowercased(), json, Date()]
+                    arguments: [draftId, json, Date()]
+                )
+            }
+
+            for (draftId, (json, updatedAt)) in pendingUpserts {
+                try db.execute(
+                    sql: """
+                        INSERT INTO compose_drafts_local (id, draftJSON, updatedAt)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET draftJSON = excluded.draftJSON, updatedAt = excluded.updatedAt
+                        """,
+                    arguments: [draftId, json, updatedAt]
                 )
             }
         }

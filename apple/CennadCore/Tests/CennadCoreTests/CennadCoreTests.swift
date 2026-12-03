@@ -301,6 +301,10 @@ struct CennadCoreTests {
         final class ServerState: @unchecked Sendable {
             var isOffline = false
             var replayedFlagCalls: [String] = []
+            var replayedMoves: [String] = []
+            var replayedBulkFlags: [[String]] = []
+            var replayedDraftUpserts: [String] = []
+            var replayedDraftDeletes: [String] = []
             var hydratedRequestedIds: [[String]] = []
         }
         let serverState = ServerState()
@@ -387,6 +391,37 @@ struct CennadCoreTests {
                 let uJSON = String(data: try! JSONEncoder().encode(updated), encoding: .utf8)!
                 return jsonResp(200, #"{"message":\#(uJSON)}"#)
 
+            case ("POST", "/api/v1/messages/move"):
+                serverState.replayedMoves.append("archive")
+                let updated = sampleWireMessage(id: "m-1", uid: 1, subject: "Server Alert", mailbox: "Archive", flags: ["\\Seen"], syncSeq: 13)
+                let uJSON = String(data: try! JSONEncoder().encode(updated), encoding: .utf8)!
+                return jsonResp(200, #"{"messages":[\#(uJSON)]}"#)
+
+            case ("POST", "/api/v1/messages/bulk_flags"):
+                serverState.replayedBulkFlags.append(["m-1"])
+                let updated = sampleWireMessage(id: "m-1", uid: 1, subject: "Server Alert", mailbox: "Archive", flags: ["\\Seen"], syncSeq: 14)
+                let uJSON = String(data: try! JSONEncoder().encode(updated), encoding: .utf8)!
+                return jsonResp(200, #"{"messages":[\#(uJSON)]}"#)
+
+            case ("POST", "/api/v1/drafts"):
+                serverState.replayedDraftUpserts.append(path)
+                return jsonResp(200, """
+                {
+                  "draft": {
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "account_id": null,
+                    "payload": {"to":["a@b.c"],"cc":[],"bcc":[],"subject":"Offline Draft","body_text":"Body","references":[],"is_reply":false},
+                    "sync_seq": 15,
+                    "updated_at": "2026-12-03T12:00:00Z"
+                  }
+                }
+                """)
+
+            case ("DELETE", let p) where p.hasPrefix("/api/v1/drafts/"):
+                serverState.replayedDraftDeletes.append(p)
+                let r = HTTPURLResponse(url: url, statusCode: 204, httpVersion: "HTTP/1.1", headerFields: [:])!
+                return (r, Data())
+
             case ("GET", "/api/v1/proxy/image"):
                 let r = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "image/png"])!
                 return (r, Data([0x89, 0x50, 0x4E, 0x47]))
@@ -429,14 +464,27 @@ struct CennadCoreTests {
         #expect(serverState.hydratedRequestedIds == [["m-1"]]) // m-junk was NEVER auto-hydrated!
         #expect(engine.messages.first?.isHydrated == true)
 
-        // 2. Go offline, mark m-1 read -> queued in pending_mutations -> reconnect & replay!
+        // 2. Go offline, queue flag/move/bulk/draft mutations -> reconnect & replay FIFO!
+        let toDeleteDraft = ComposeDraft(toRecipients: ["del@b.c"], subject: "Delete Offline Draft", bodyText: "Bye")
+        try store.saveLocalDraft(toDeleteDraft, queueOffline: false)
+
         serverState.isOffline = true
         await engine.setRead("m-1", read: true)
-        #expect(try store.listPendingMutations().count == 1)
+        await engine.moveMessages(["m-1"], to: "archive")
+        await engine.setReadBulk(["m-1"], read: true)
+        let offlineDraft = ComposeDraft(toRecipients: ["a@b.c"], subject: "Offline Draft", bodyText: "Body")
+        engine.saveDraft(offlineDraft)
+        engine.deleteDraft(id: toDeleteDraft.id)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(try store.listPendingMutations().count == 5)
 
         serverState.isOffline = false
         try await engine.performFullSync()
         #expect(serverState.replayedFlagCalls == ["m-1"])
+        #expect(serverState.replayedMoves == ["archive"])
+        #expect(serverState.replayedBulkFlags == [["m-1"]])
+        #expect(serverState.replayedDraftUpserts.count == 1)
+        #expect(serverState.replayedDraftDeletes.count == 1)
         #expect(try store.listPendingMutations().isEmpty)
 
         // 3. Load proxied remote image via authenticated blind proxy
@@ -647,6 +695,40 @@ struct CennadCoreTests {
         try await aliceEngine.removeBlockingRule(id: ruleId)
         #expect(aliceEngine.blockingRules.isEmpty)
 
+        // Flow 5b: Attachment streaming + memory cache, RFC 8058 One-Click Unsubscribe, Archive/Restore, & Outbound SMTP Sent dedup
+        let attData = try await aliceEngine.downloadAttachment(messageId: syncedMsg.id, partId: "2")
+        #expect(String(decoding: attData, as: UTF8.self) == "PDF-CONTRACT-SECRET")
+        let cachedAtt = await aliceEngine.cachedAttachmentBytes(messageId: syncedMsg.id, partId: "2")
+        #expect(cachedAtt == attData)
+
+        let receiptMsg = try #require(aliceEngine.messages.first(where: { $0.subject == "Order #1042 Confirmed" }))
+        try await aliceEngine.triggerOneClickUnsubscribe(messageId: receiptMsg.id)
+
+        await aliceEngine.moveMessages([receiptMsg.id], to: "archive")
+        #expect(!aliceEngine.messageRows.contains(where: { $0.id == receiptMsg.id }))
+        aliceEngine.selectedMailboxScope = .archive
+        aliceEngine.reloadFromLocalStore()
+        #expect(aliceEngine.messageRows.contains(where: { $0.id == receiptMsg.id }))
+        await aliceEngine.moveMessages([receiptMsg.id], to: "restore")
+        aliceEngine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+        #expect(aliceEngine.messageRows.contains(where: { $0.id == receiptMsg.id }))
+
+        let accIdForSend = aliceEngine.accounts[0].id
+        try await aliceEngine.sendOutboundEmail(
+            CennadAPIClient.SendEmailPayload(
+                accountId: accIdForSend,
+                to: ["elen@cymru.wales"],
+                subject: "E2E Outbound Reply",
+                textBody: "Diolch yn fawr!"
+            )
+        )
+        await aliceEngine.syncSpecialMailbox("sent")
+        aliceEngine.selectedMailboxScope = .sent
+        aliceEngine.reloadFromLocalStore()
+        let sentMatches = aliceEngine.messageRows.filter { $0.cleanSubject == "E2E Outbound Reply" }
+        #expect(sentMatches.count == 1)
+        aliceEngine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+
         // Flow 6: Cross-tenant safety over live HTTP
         try await bobEngine.performFullSync()
         #expect(bobEngine.messages.isEmpty)
@@ -714,6 +796,63 @@ struct CennadCoreTests {
         #expect((aliceiOSEngine.llmSettings.apiKeyHint ?? "").contains("7890"))
         #expect(bobEngine.prefersPlainText(forSender: "digest@cymru.wales") == false)
         #expect(bobEngine.llmSettings.hasApiKey == false)
+
+        // Flow 9: Cross-device Compose Drafts, Category Delete + Guard, Playbook Redistill, Test LLM, Session Revocation & Password Rotation
+        let crossDraft = ComposeDraft(
+            toRecipients: ["elen@cymru.wales"],
+            subject: "Synced Draft Subject",
+            bodyText: "Draft body from Mac"
+        )
+        aliceEngine.saveDraft(crossDraft)
+        try await Task.sleep(for: .milliseconds(150))
+        try await aliceiOSEngine.performFullSync()
+        #expect(aliceiOSEngine.drafts.contains(where: { $0.id == crossDraft.id && $0.subject == "Synced Draft Subject" }))
+        aliceEngine.deleteDraft(id: crossDraft.id)
+        try await Task.sleep(for: .milliseconds(150))
+        try await aliceiOSEngine.performFullSync()
+        #expect(!aliceiOSEngine.drafts.contains(where: { $0.id == crossDraft.id }))
+
+        let catToDelete = try #require(aliceEngine.categories.first(where: { $0.slug == "welsh-projects" }))
+        try await aliceEngine.removeCategory(categoryId: catToDelete.id)
+        #expect(!aliceEngine.categories.contains(where: { $0.slug == "welsh-projects" }))
+        let sysCat = try #require(aliceEngine.categories.first(where: { $0.isSystem }))
+        do {
+            try await aliceEngine.removeCategory(categoryId: sysCat.id)
+            Issue.record("Expected deleting a system category to fail")
+        } catch {
+            #expect(!error.localizedDescription.isEmpty)
+        }
+
+        // Switch Alice back to server_default so redistill uses the local AI test plug
+        try await aliceEngine.updateLLMSettings(UpdateLLMSettingsPayload(mode: "server_default"))
+        try await aliceEngine.redistillPlaybook()
+        let distilledMD = aliceEngine.playbook?.markdown ?? ""
+        #expect(distilledMD.contains("Distilled live E2E rule"))
+
+        let llmProbe = try await aliceEngine.testLLMConnection(
+            provider: "openai_compatible",
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-4o-mini",
+            apiKey: "sk-e2e-probe"
+        )
+        #expect(llmProbe.status == "ok")
+
+        await aliceEngine.refreshSessions()
+        #expect(aliceEngine.activeSessions.count >= 2)
+        let iosSession = try #require(aliceEngine.activeSessions.first(where: { !$0.isCurrent }))
+        try await aliceEngine.revokeSession(id: iosSession.id)
+        #expect(!aliceEngine.activeSessions.contains(where: { $0.id == iosSession.id }))
+        do {
+            try await aliceiOSEngine.performFullSync()
+            Issue.record("Expected revoked iOS session to fail with unauthorized")
+        } catch CennadAPIError.unauthorized {
+            // Expected 401 on revoked session
+        }
+
+        try await aliceEngine.changePassword(
+            currentPassword: "swift-alice-password-123",
+            newPassword: "swift-alice-rotated-456"
+        )
     }
 
     @Test("Typed general client settings: default format fallback, sender override reset, HTML font size, and reply quote option")

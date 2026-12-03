@@ -124,33 +124,64 @@ defmodule Cennad.AI.OpenAICompatible do
 
     extra_req_opts = Map.get(config, :req_options, [])
     has_test_plug? = Keyword.get(extra_req_opts, :plug) != nil
-    enforce_ssrf? = Map.get(config, :enforce_ssrf, false) and not has_test_plug?
+
+    enforce_ssrf? =
+      Map.get(
+        config,
+        :enforce_ssrf,
+        not Application.get_env(:cennad, :allow_local_mail_endpoints, false)
+      ) and
+        not has_test_plug?
+
+    resolver_opts =
+      if enforce_ssrf? do
+        ImageProxy.resolve_validated_public_target(base_url <> path, disallow_query: true)
+      else
+        :skip
+      end
 
     cond do
       is_nil(api_key) and not has_test_plug? ->
         {:error, :missing_ai_api_key}
 
-      enforce_ssrf? and ImageProxy.validate_public_url(base_url <> path) != :ok ->
+      match?({:error, _}, resolver_opts) ->
         {:error, :unsafe_llm_endpoint}
 
       true ->
-        headers =
-          if is_binary(api_key) and api_key != "" do
-            [{"authorization", "Bearer #{api_key}"}]
-          else
-            []
+        {target_url, connect_opts, host_headers} =
+          case resolver_opts do
+            {:ok, %{uri: uri, host: host, pinned_ip: pinned_ip}} ->
+              ip_host = format_pinned_ip(pinned_ip)
+              {URI.to_string(%{uri | host: ip_host}), [hostname: host], [{"host", host}]}
+
+            :skip ->
+              {base_url <> path, [], []}
           end
+
+        headers =
+          host_headers ++
+            if is_binary(api_key) and api_key != "" do
+              [{"authorization", "Bearer #{api_key}"}]
+            else
+              []
+            end
 
         req_opts =
           [
-            url: base_url <> path,
+            url: target_url,
             json: payload,
             headers: headers,
             redirect: false,
             receive_timeout: 25_000,
             retry: if(has_test_plug?, do: false, else: :transient),
             max_retries: if(has_test_plug?, do: 0, else: 3)
-          ] ++ extra_req_opts
+          ]
+          |> then(fn opts ->
+            if connect_opts != [],
+              do: Keyword.put(opts, :connect_options, connect_opts),
+              else: opts
+          end)
+          |> Kernel.++(extra_req_opts)
 
         case Req.post(req_opts) do
           {:ok, %Req.Response{status: status, body: body}}
@@ -180,6 +211,9 @@ defmodule Cennad.AI.OpenAICompatible do
       payload
     end
   end
+
+  defp format_pinned_ip({_, _, _, _} = v4), do: :inet.ntoa(v4) |> to_string()
+  defp format_pinned_ip(v6), do: "[#{:inet.ntoa(v6)}]"
 
   defp non_empty(val) when is_binary(val) do
     trimmed = String.trim(val)

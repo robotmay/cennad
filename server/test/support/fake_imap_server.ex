@@ -15,6 +15,11 @@ defmodule Cennad.FakeImapServer do
   def recorded_commands(server), do: GenServer.call(server, :recorded_commands)
   def mailbox_messages(server, mailbox), do: GenServer.call(server, {:mailbox_messages, mailbox})
 
+  def set_password(server, new_password),
+    do: GenServer.call(server, {:set_password, new_password})
+
+  def drop_idle_clients(server), do: GenServer.call(server, :drop_idle_clients)
+
   def push_new_message(server, mailbox, uid, raw_rfc5322, flags \\ []) do
     GenServer.call(server, {:push_message, mailbox, uid, raw_rfc5322, flags})
   end
@@ -78,6 +83,18 @@ defmodule Cennad.FakeImapServer do
 
   def handle_call(:get_config, _from, state) do
     {:reply, state, state}
+  end
+
+  def handle_call({:set_password, new_pass}, _from, state) do
+    {:reply, :ok, %{state | expected_pass: new_pass}}
+  end
+
+  def handle_call(:drop_idle_clients, _from, state) do
+    for sock <- state.idle_sockets do
+      _ = :gen_tcp.close(sock)
+    end
+
+    {:reply, :ok, %{state | idle_sockets: MapSet.new()}}
   end
 
   def handle_call({:push_message, mailbox, uid, raw, flags}, _from, state) do
@@ -268,11 +285,37 @@ defmodule Cennad.FakeImapServer do
           cond do
             part_match = Regex.run(~r/BODY\.PEEK\[([0-9.]+)\]/i, items_str) ->
               [_, part_num] = part_match
-              payload = Map.get(m.parts || %{}, part_num, "")
+              parts_map = m.parts || %{}
+              payload = Map.get(parts_map, part_num, "")
+              mime_hdr = Map.get(parts_map, "#{part_num}.MIME")
+
+              mime_chunk =
+                if is_binary(mime_hdr) and
+                     String.contains?(
+                       String.upcase(items_str),
+                       "BODY.PEEK[#{String.upcase(part_num)}.MIME]"
+                     ) do
+                  " BODY[#{part_num}.MIME] {#{byte_size(mime_hdr)}}\r\n#{mime_hdr}"
+                else
+                  ""
+                end
+
               head = "* #{seq} FETCH (UID #{m.uid} BODY[#{part_num}] {#{byte_size(payload)}}\r\n"
               # Deliberately split literal across two writes to exercise streaming framing!
               :ok = :gen_tcp.send(sock, head)
-              :ok = :gen_tcp.send(sock, [payload, ")\r\n"])
+              :ok = :gen_tcp.send(sock, [payload, mime_chunk, ")\r\n"])
+
+            String.contains?(String.upcase(items_str), "BODY.PEEK[HEADER]") ->
+              hdr =
+                case :binary.split(m.raw, "\r\n\r\n") do
+                  [h, _] -> h <> "\r\n\r\n"
+                  [h] -> h <> "\r\n\r\n"
+                end
+
+              head =
+                "* #{seq} FETCH (UID #{m.uid} FLAGS (#{flags}) BODY[HEADER] {#{byte_size(hdr)}}\r\n"
+
+              :ok = :gen_tcp.send(sock, [head, hdr, ")\r\n"])
 
             String.contains?(String.upcase(items_str), "BODY.PEEK[]") ->
               payload = m.raw

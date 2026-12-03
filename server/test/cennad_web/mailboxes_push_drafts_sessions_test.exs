@@ -251,16 +251,16 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
 
     assert ios_conn |> get("/api/v1/bootstrap") |> response(401)
 
-    # TrustedProxyIp extracts X-Forwarded-For when enabled
+    # TrustedProxyIp extracts rightmost public client IP from X-Forwarded-For when enabled
     Application.put_env(:cennad, :trust_proxy_headers, true)
 
     try do
       proxied =
         base_conn
-        |> put_req_header("x-forwarded-for", "203.0.113.42, 10.0.0.2")
+        |> put_req_header("x-forwarded-for", "8.8.8.8, 93.184.216.34, 10.0.0.2")
         |> CennadWeb.Plugs.TrustedProxyIp.call([])
 
-      assert proxied.remote_ip == {203, 0, 113, 42}
+      assert proxied.remote_ip == {93, 184, 216, 34}
     after
       Application.put_env(:cennad, :trust_proxy_headers, false)
     end

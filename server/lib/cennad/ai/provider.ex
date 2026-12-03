@@ -61,9 +61,10 @@ defmodule Cennad.AI.Provider do
   """
   @spec resolve_for_user(Ecto.UUID.t(), map()) :: {module(), map()}
   def resolve_for_user(user_id, overrides \\ %{}) when is_binary(user_id) do
+    has_atom_override? = is_map(overrides) and Enum.any?(Map.keys(overrides), &is_atom/1)
     norm_overrides = normalize_overrides(overrides)
 
-    if explicit_override?(norm_overrides) do
+    if has_atom_override? and explicit_override?(norm_overrides) do
       resolve(norm_overrides)
     else
       user_llm = Accounts.get_raw_llm_settings(user_id)
@@ -105,7 +106,7 @@ defmodule Cennad.AI.Provider do
           end
 
         _ ->
-          resolve(norm_overrides)
+          resolve(%{})
       end
     end
   end

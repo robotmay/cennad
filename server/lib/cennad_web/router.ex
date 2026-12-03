@@ -14,6 +14,10 @@ defmodule CennadWeb.Router do
     plug CennadWeb.Plugs.RequireAuth
   end
 
+  pipeline :sensitive_rate_limited do
+    plug CennadWeb.Plugs.AuthRateLimiter, scope: :sensitive_mutation
+  end
+
   scope "/api/v1", CennadWeb do
     pipe_through :api
 
@@ -28,20 +32,28 @@ defmodule CennadWeb.Router do
   end
 
   scope "/api/v1", CennadWeb do
+    pipe_through [:api, :authenticated, :sensitive_rate_limited]
+
+    post "/auth/password", ApiController, :change_password
+    post "/accounts", ApiController, :create_account
+    put "/accounts/:id", ApiController, :update_account
+    post "/messages/send", ApiController, :send_message
+    post "/triage/playbook/distill", ApiController, :distill_playbook
+    post "/preferences/test_llm", ApiController, :test_llm
+  end
+
+  scope "/api/v1", CennadWeb do
     pipe_through [:api, :authenticated]
 
     post "/auth/logout", ApiController, :logout
     get "/auth/sessions", ApiController, :list_sessions
     delete "/auth/sessions/:id", ApiController, :revoke_session
-    post "/auth/password", ApiController, :change_password
     post "/devices/push_token", ApiController, :register_push_token
 
     get "/bootstrap", ApiController, :bootstrap
     get "/sync", ApiController, :sync
 
     get "/accounts", ApiController, :list_accounts
-    post "/accounts", ApiController, :create_account
-    put "/accounts/:id", ApiController, :update_account
     delete "/accounts/:id", ApiController, :delete_account
     post "/accounts/:id/backfill", ApiController, :backfill_account
     post "/accounts/:id/dismiss_backfill", ApiController, :dismiss_account_backfill
@@ -55,7 +67,6 @@ defmodule CennadWeb.Router do
     post "/messages/hydrate", ApiController, :hydrate_messages
     post "/messages/move", ApiController, :move_messages
     post "/messages/bulk_flags", ApiController, :bulk_update_flags
-    post "/messages/send", ApiController, :send_message
     get "/messages/:id/attachments/:part_id", ApiController, :download_attachment
     post "/messages/:id/flags", ApiController, :update_flags
     post "/messages/:id/feedback", ApiController, :submit_feedback
@@ -75,12 +86,10 @@ defmodule CennadWeb.Router do
 
     get "/triage/playbook", ApiController, :get_playbook
     put "/triage/playbook", ApiController, :update_playbook
-    post "/triage/playbook/distill", ApiController, :distill_playbook
 
     get "/preferences", ApiController, :get_preferences
     patch "/preferences", ApiController, :update_preferences
     put "/preferences", ApiController, :update_preferences
-    post "/preferences/test_llm", ApiController, :test_llm
   end
 
   if Application.compile_env(:cennad, :dev_routes) do

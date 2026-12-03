@@ -780,27 +780,61 @@ defmodule Cennad.Ingest do
         mime.envelope.date_raw
       )
 
-    attrs = %{
-      account_id: account.id,
-      mailbox: mailbox_name,
-      uid: uid,
-      uid_validity: uid_val,
-      message_id_header: mime.envelope.message_id,
-      thread_key: mime.envelope.thread_key,
-      flags: Map.get(fetched, :flags, ["\\Seen"]),
-      internal_date: true_date,
-      size_bytes: Map.get(fetched, :size_bytes, byte_size(raw)),
-      has_attachments: mime.has_attachments,
-      encrypted_envelope: stringify_envelope(mime.envelope),
-      provenance: stringify_map(prov),
-      tracker_count: length(privacy.detections),
-      unsubscribe_info: stringify_map(prov.unsubscribe),
-      priority: "normal",
-      spam_score: 0.0,
-      triage_status: "triaged",
-      ai_model: "folder_sync"
-    }
+    msg_id_hdr = mime.envelope.message_id
 
-    match?({:ok, _}, Mail.upsert_message_metadata(user_id, attrs))
+    existing_synthetic =
+      if is_binary(msg_id_hdr) and msg_id_hdr != "" do
+        from(m in Message,
+          where:
+            m.account_id == ^account.id and m.mailbox == ^mailbox_name and m.uid < 0 and
+              m.message_id_header == ^msg_id_hdr,
+          limit: 1
+        )
+        |> Repo.one(user_id: user_id)
+      else
+        nil
+      end
+
+    if existing_synthetic do
+      seq = Cennad.Accounts.next_sync_seq!(user_id)
+
+      existing_synthetic
+      |> Message.changeset(%{
+        uid: uid,
+        uid_validity: uid_val,
+        flags: Map.get(fetched, :flags, ["\\Seen"]),
+        internal_date: true_date,
+        size_bytes: Map.get(fetched, :size_bytes, byte_size(raw)),
+        sync_seq: seq
+      })
+      |> Repo.update(user_id: user_id)
+      |> case do
+        {:ok, _} -> true
+        _ -> false
+      end
+    else
+      attrs = %{
+        account_id: account.id,
+        mailbox: mailbox_name,
+        uid: uid,
+        uid_validity: uid_val,
+        message_id_header: msg_id_hdr,
+        thread_key: mime.envelope.thread_key,
+        flags: Map.get(fetched, :flags, ["\\Seen"]),
+        internal_date: true_date,
+        size_bytes: Map.get(fetched, :size_bytes, byte_size(raw)),
+        has_attachments: mime.has_attachments,
+        encrypted_envelope: stringify_envelope(mime.envelope),
+        provenance: stringify_map(prov),
+        tracker_count: length(privacy.detections),
+        unsubscribe_info: stringify_map(prov.unsubscribe),
+        priority: "normal",
+        spam_score: 0.0,
+        triage_status: "triaged",
+        ai_model: "folder_sync"
+      }
+
+      match?({:ok, _}, Mail.upsert_message_metadata(user_id, attrs))
+    end
   end
 end

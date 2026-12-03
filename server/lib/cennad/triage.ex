@@ -295,6 +295,16 @@ defmodule Cennad.Triage do
         tracker_count: message.tracker_count
       })
 
+    target_mailbox = Keyword.get(opts, :mailbox, updated_msg.mailbox)
+
+    {:ok, updated_msg} =
+      if is_binary(target_mailbox) and target_mailbox != "" and
+           target_mailbox != updated_msg.mailbox do
+        Mail.move_message_mailbox(user_id, updated_msg, target_mailbox)
+      else
+        {:ok, updated_msg}
+      end
+
     if record_in_guide? do
       append_contextual_rule_to_playbook(
         user_id,

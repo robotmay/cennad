@@ -1154,20 +1154,36 @@ public final class SyncEngine {
     }
 
     public func saveDraft(_ draft: ComposeDraft) {
-        try? store.saveLocalDraft(draft)
+        guard let token = currentToken, let client = try? makeClient() else {
+            try? store.saveLocalDraft(draft, queueOffline: true)
+            drafts = (try? store.listLocalDrafts()) ?? []
+            return
+        }
+        try? store.saveLocalDraft(draft, queueOffline: false)
         drafts = (try? store.listLocalDrafts()) ?? []
-        guard let token = currentToken, let client = try? makeClient() else { return }
         Task {
-            _ = try? await client.upsertDraft(token: token, draft: draft)
+            do {
+                _ = try await client.upsertDraft(token: token, draft: draft)
+            } catch {
+                try? self.store.saveLocalDraft(draft, queueOffline: true)
+            }
         }
     }
 
     public func deleteDraft(id: UUID) {
-        try? store.deleteLocalDraft(id: id)
+        guard let token = currentToken, let client = try? makeClient() else {
+            try? store.deleteLocalDraft(id: id, queueOffline: true)
+            drafts = (try? store.listLocalDrafts()) ?? []
+            return
+        }
+        try? store.deleteLocalDraft(id: id, queueOffline: false)
         drafts = (try? store.listLocalDrafts()) ?? []
-        guard let token = currentToken, let client = try? makeClient() else { return }
         Task {
-            try? await client.deleteDraft(token: token, draftId: id)
+            do {
+                try await client.deleteDraft(token: token, draftId: id)
+            } catch {
+                try? self.store.deleteLocalDraft(id: id, queueOffline: true)
+            }
         }
     }
 
@@ -1552,6 +1568,14 @@ public final class SyncEngine {
                     try store.removePendingMutation(id: id)
                     try store.applySyncedPreferences(synced)
                     continue
+                case "draft_upsert":
+                    if let draft = try? JSONDecoder().decode(ComposeDraft.self, from: data) {
+                        _ = try await client.upsertDraft(token: token, draft: draft)
+                    }
+                case "draft_delete":
+                    if let draftId = UUID(uuidString: item.messageId) {
+                        try await client.deleteDraft(token: token, draftId: draftId)
+                    }
                 default:
                     break
                 }

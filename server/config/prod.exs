@@ -12,10 +12,9 @@ config :cennad, CennadWeb.Endpoint,
     ]
   ]
 
-# Fail-closed registration & trusted reverse-proxy IP extraction in production
+# Fail-closed registration in production; control reverse-proxy IP extraction via runtime TRUST_PROXY_HEADERS
 config :cennad,
-  allow_registration_default: false,
-  trust_proxy_headers: true
+  allow_registration_default: false
 
 # Do not print debug messages in production
 config :logger, level: :info

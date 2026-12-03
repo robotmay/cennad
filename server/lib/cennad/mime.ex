@@ -541,7 +541,8 @@ defmodule Cennad.MIME do
         part.media_type == "text/html" and not part.is_attachment ->
           {texts, htmls ++ [to_utf8(part.bytes || <<>>, part.charset)], cids, atts}
 
-        not is_nil(part.content_id) and String.starts_with?(part.media_type, "image/") and
+        not is_nil(part.content_id) and
+          part.media_type in ~w(image/png image/jpeg image/gif image/webp image/bmp image/avif) and
           part.size_bytes <= @max_inline_cid_bytes and is_binary(part.bytes) ->
           data_uri = "data:#{part.media_type};base64,#{Base.encode64(part.bytes)}"
           {texts, htmls, Map.put(cids, part.content_id, data_uri), atts}
@@ -1181,12 +1182,24 @@ defmodule Cennad.MIME do
       Enum.map(attachments, fn att ->
         fname =
           sanitize_header_line(Map.get(att, :filename) || Map.get(att, "filename") || "file.bin")
+          |> String.replace(["\\", "\""], "")
+          |> case do
+            "" -> "file.bin"
+            cleaned -> cleaned
+          end
 
-        ctype =
+        raw_ctype =
           sanitize_header_line(
             Map.get(att, :content_type) || Map.get(att, "content_type") ||
               "application/octet-stream"
           )
+
+        ctype =
+          if Regex.match?(~r/\A[a-z0-9!#$&\-\^_.+]+\/[a-z0-9!#$&\-\^_.+]+\z/i, raw_ctype) do
+            raw_ctype
+          else
+            "application/octet-stream"
+          end
 
         raw_bytes = Map.get(att, :bytes) || Map.get(att, "bytes") || <<>>
 

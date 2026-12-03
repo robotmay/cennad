@@ -69,6 +69,8 @@ defmodule Cennad.Mail.MailAccount do
       :encrypted_credentials
     ])
     |> update_change(:email_address, &(String.trim(&1) |> String.downcase()))
+    |> validate_format(:email_address, ~r/\A[^\s<>@\r\n\x00]+@[^\s<>@\r\n\x00]+\z/)
+    |> validate_no_control_chars([:junk_mailbox, :sent_mailbox, :archive_mailbox, :trash_mailbox])
     |> validate_inclusion(:status, @statuses)
     |> validate_inclusion(:backfill_status, @backfill_statuses)
     |> validate_number(:backfill_pending_count, greater_than_or_equal_to: 0)
@@ -91,5 +93,17 @@ defmodule Cennad.Mail.MailAccount do
           "must include non-empty username and password"
         )
     end
+  end
+
+  defp validate_no_control_chars(changeset, fields) do
+    Enum.reduce(fields, changeset, fn field, cs ->
+      validate_change(cs, field, fn _, value ->
+        if is_binary(value) and Regex.match?(~r/[\r\n\x00]/, value) do
+          [{field, "cannot contain newline or null bytes"}]
+        else
+          []
+        end
+      end)
+    end)
   end
 end

@@ -7,6 +7,8 @@ defmodule CennadWeb.Plugs.AuthRateLimiter do
 
   @table :cennad_auth_rate_limits
   @default_max_requests 20
+  @default_sensitive_max 45
+  @max_ets_entries 50_000
   @window_seconds 60
 
   def init(opts), do: opts
@@ -14,15 +16,30 @@ defmodule CennadWeb.Plugs.AuthRateLimiter do
   def call(conn, opts) do
     ensure_table!()
 
+    scope = Keyword.get(opts, :scope, :auth)
+
     limit =
-      Keyword.get(opts, :max_requests) ||
-        Application.get_env(:cennad, :auth_rate_limit_per_min, @default_max_requests)
+      case scope do
+        :auth ->
+          Keyword.get(opts, :max_requests) ||
+            Application.get_env(:cennad, :auth_rate_limit_per_min, @default_max_requests)
+
+        _ ->
+          Keyword.get(opts, :max_requests) ||
+            Application.get_env(:cennad, :sensitive_rate_limit_per_min, @default_sensitive_max)
+      end
 
     now_bucket = div(System.system_time(:second), @window_seconds)
-    ip_key = conn.remote_ip
-    bucket_key = {ip_key, now_bucket}
 
-    # Opportunistically prune expired minute buckets when bucket rolls over
+    actor_key =
+      case conn.assigns[:user_id] do
+        uid when is_binary(uid) -> {:user, uid}
+        _ -> {:ip, conn.remote_ip}
+      end
+
+    bucket_key = {{scope, actor_key}, now_bucket}
+
+    # Opportunistically prune expired minute buckets and bound table cardinality
     maybe_prune_old_buckets(now_bucket)
 
     count = :ets.update_counter(@table, bucket_key, {2, 1}, {bucket_key, 0})
@@ -34,7 +51,11 @@ defmodule CennadWeb.Plugs.AuthRateLimiter do
       |> send_resp(
         429,
         Jason.encode!(%{
-          error: "Too many authentication attempts. Please wait a minute and try again."
+          error:
+            if(scope == :auth,
+              do: "Too many authentication attempts. Please wait a minute and try again.",
+              else: "Rate limit exceeded for sensitive operation. Please try again shortly."
+            )
         })
       )
       |> halt()
@@ -85,6 +106,16 @@ defmodule CennadWeb.Plugs.AuthRateLimiter do
       :ets.select_delete(@table, [
         {{{:_, :"$1"}, :_}, [{:<, :"$1", min_keep}], [true]}
       ])
+    end
+
+    case :ets.info(@table, :size) do
+      sz when is_integer(sz) and sz > @max_ets_entries ->
+        :ets.select_delete(@table, [
+          {{{:_, :"$1"}, :_}, [{:<, :"$1", now_bucket}], [true]}
+        ])
+
+      _ ->
+        :ok
     end
   end
 end

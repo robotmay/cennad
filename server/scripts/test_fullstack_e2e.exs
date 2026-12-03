@@ -14,41 +14,53 @@ ai_plug = fn conn ->
         %{data: [%{embedding: [0.1, 0.9, 0.2]}], model: "bge-m3"}
 
       "/v1/chat/completions" ->
+        sys = hd(payload["messages"])["content"]
         usr = List.last(payload["messages"])["content"]
-        [_, blk] =
-          Regex.run(
-            ~r/<untrusted_email(?:_[a-f0-9]+)?>(.*)<\/untrusted_email(?:_[a-f0-9]+)?>/s,
-            usr
-          )
 
-        verdict =
-          cond do
-            String.contains?(String.downcase(blk), "app developer") ->
-              %{
-                category_slug: "quarantine",
-                priority: "low",
-                spam_score: 0.99,
-                reasoning: "Cold app-developer outreach"
-              }
+        content =
+          if String.contains?(sys, "STRICT GROUNDING") do
+            "- Print lab supplier invoices belong in Transactional\n- Distilled live E2E rule"
+          else
+            blk =
+              case Regex.run(
+                     ~r/<untrusted_email(?:_[a-f0-9]+)?>(.*)<\/untrusted_email(?:_[a-f0-9]+)?>/s,
+                     usr
+                   ) do
+                [_, inner] -> inner
+                _ -> usr
+              end
 
-            String.contains?(String.downcase(blk), "order #") ->
-              %{
-                category_slug: "transactional",
-                priority: "normal",
-                spam_score: 0.01,
-                reasoning: "Order confirmation receipt"
-              }
+            verdict =
+              cond do
+                String.contains?(String.downcase(blk), "app developer") ->
+                  %{
+                    category_slug: "quarantine",
+                    priority: "low",
+                    spam_score: 0.99,
+                    reasoning: "Cold app-developer outreach"
+                  }
 
-            true ->
-              %{
-                category_slug: "personal",
-                priority: "urgent",
-                spam_score: 0.01,
-                reasoning: "Genuine human correspondence"
-              }
+                String.contains?(String.downcase(blk), "order #") ->
+                  %{
+                    category_slug: "transactional",
+                    priority: "normal",
+                    spam_score: 0.01,
+                    reasoning: "Order confirmation receipt"
+                  }
+
+                true ->
+                  %{
+                    category_slug: "personal",
+                    priority: "urgent",
+                    spam_score: 0.01,
+                    reasoning: "Genuine human correspondence"
+                  }
+              end
+
+            Jason.encode!(verdict)
           end
 
-        %{model: "glm-5.3-flash", choices: [%{message: %{content: Jason.encode!(verdict)}}]}
+        %{model: "glm-5.3-flash", choices: [%{message: %{content: content}}]}
     end
 
   conn
@@ -68,14 +80,58 @@ Application.put_env(:cennad, :ai,
   req_options: [plug: ai_plug]
 )
 
+unsub_plug = fn conn ->
+  {:ok, _body, conn} = Plug.Conn.read_body(conn)
+  conn |> Plug.Conn.put_resp_content_type("text/plain") |> Plug.Conn.send_resp(200, "unsubscribed")
+end
+
+Application.put_env(:cennad, :smtp_sender, fn _acc, _from, _rcpts, _raw -> :ok end)
+
+Application.put_env(:cennad, :unsubscribe_options,
+  resolver: fn _ -> {:ok, [{93, 184, 216, 34}]} end,
+  req_options: [plug: unsub_plug]
+)
+
+Application.put_env(:cennad, :test_llm_options,
+  enforce_ssrf: false,
+  req_options: [plug: ai_plug]
+)
+
 {:ok, bandit_pid} = Bandit.start_link(plug: CennadWeb.Endpoint, ip: {127, 0, 0, 1}, port: 0)
 {:ok, {_ip, http_port}} = ThousandIsland.listener_info(bandit_pid)
 
+att_b64 = Base.encode64("PDF-CONTRACT-SECRET")
+
 legit = %{
   uid: 1,
-  raw: "From: Elen <elen@cymru.wales>\r\nSubject: Croeso o Gymru\r\n\r\nLive end-to-end Swift-Elixir body!\r\n",
+  raw:
+    Enum.join(
+      [
+        "From: Elen <elen@cymru.wales>",
+        "Subject: Croeso o Gymru",
+        "MIME-Version: 1.0",
+        "Content-Type: multipart/mixed; boundary=\"e2e-b\"",
+        "",
+        "--e2e-b",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "Live end-to-end Swift-Elixir body!",
+        "--e2e-b",
+        "Content-Type: application/pdf; name=\"contract.pdf\"",
+        "Content-Disposition: attachment; filename=\"contract.pdf\"",
+        "Content-Transfer-Encoding: base64",
+        "",
+        att_b64,
+        "--e2e-b--"
+      ],
+      "\r\n"
+    ),
   flags: [],
-  parts: %{}
+  parts: %{
+    "2" => att_b64,
+    "2.MIME" =>
+      "Content-Type: application/pdf; name=\"contract.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+  }
 }
 
 spam = %{
@@ -89,7 +145,18 @@ spam = %{
 receipt = %{
   uid: 3,
   raw:
-    "From: Shop <orders@retaildemo.example>\r\nSubject: Order #1042 Confirmed\r\n\r\nThank you for Order #1042!\r\n",
+    Enum.join(
+      [
+        "Authentication-Results: mx; spf=pass; dkim=pass header.d=retaildemo.example; dmarc=pass",
+        "From: Shop <orders@retaildemo.example>",
+        "Subject: Order #1042 Confirmed",
+        "List-Unsubscribe: <https://unsub.retaildemo.example/one-click/1042>",
+        "List-Unsubscribe-Post: List-Unsubscribe=One-Click",
+        "",
+        "Thank you for Order #1042!"
+      ],
+      "\r\n"
+    ),
   flags: [],
   parts: %{}
 }

@@ -22,5 +22,6 @@ defmodule Cennad.Mail.ComposeDraft do
     draft
     |> cast(attrs, [:id, :user_id, :account_id, :encrypted_payload, :sync_seq, :deleted_at])
     |> validate_required([:id, :user_id, :encrypted_payload, :sync_seq])
+    |> unique_constraint(:id, name: :compose_drafts_pkey)
   end
 end

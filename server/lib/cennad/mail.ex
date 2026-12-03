@@ -561,10 +561,22 @@ defmodule Cennad.Mail do
         if from_addr != "" and trust_level != "suspicious" and
              not Cennad.Triage.automated_sender_address?(from_addr) and
              MapSet.member?(digest_set, Vault.device_contact_digest(user_id, from_addr)) do
+          if msg.mailbox != "INBOX" and msg.uid > 0 do
+            _ =
+              Cennad.Runtime.move_messages(
+                user_id,
+                msg.account_id,
+                msg.mailbox,
+                [msg.uid],
+                "INBOX"
+              )
+          end
+
           seq = Accounts.next_sync_seq!(user_id)
 
           msg
           |> Message.changeset(%{
+            mailbox: "INBOX",
             category_id: personal_cat.id,
             spam_score: 0.0,
             triage_status: "classified",

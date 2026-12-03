@@ -579,7 +579,8 @@ defmodule Cennad.Privacy.TrackerInspector do
       |> String.replace(~r/@import[^;]+;?/i, "")
       |> String.replace(~r/url\(\s*['"]?(?!data:image\/(?:png|jpeg|gif|webp))[^)]*\)/i, "none")
       |> String.replace(~r/expression\s*\([^)]*\)/i, "none")
-      |> String.replace(~r/position\s*:\s*fixed/i, "position: static")
+      |> String.replace(~r/position\s*\:\s*fixed/i, "position: static")
+      |> String.replace(["<", ">"], "")
 
     {clean, acc}
   end

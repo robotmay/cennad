@@ -11,14 +11,22 @@ defmodule Cennad.SMTP do
           {:ok, %{message_id: String.t()}} | {:error, term()}
   def send_email(user_id, account_id, attrs, opts \\ []) do
     Process.flag(:sensitive, true)
-    smtp_sender = Keyword.get(opts, :smtp_sender, &default_smtp_send/4)
+
+    smtp_sender =
+      Keyword.get(opts, :smtp_sender) ||
+        Application.get_env(:cennad, :smtp_sender) ||
+        (&default_smtp_send/4)
 
     with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, account_id),
+         :ok <- validate_addr_spec(account.email_address),
          :ok <-
            ImageProxy.validate_mail_endpoint(account.smtp_host, account.smtp_port, [465, 587]),
-         to_addrs when to_addrs != [] <- normalize_recipients(attrs[:to] || attrs["to"]),
-         cc_addrs <- normalize_recipients(attrs[:cc] || attrs["cc"]),
-         bcc_addrs <- normalize_recipients(attrs[:bcc] || attrs["bcc"]),
+         {:ok, to_addrs} when to_addrs != [] <-
+           normalize_and_validate_recipients(attrs[:to] || attrs["to"], :required),
+         {:ok, cc_addrs} <-
+           normalize_and_validate_recipients(attrs[:cc] || attrs["cc"], :optional),
+         {:ok, bcc_addrs} <-
+           normalize_and_validate_recipients(attrs[:bcc] || attrs["bcc"], :optional),
          {:ok, decoded_atts} <-
            decode_outbound_attachments(attrs[:attachments] || attrs["attachments"] || []),
          {:ok, raw_rfc5322, msg_id} <-
@@ -54,19 +62,71 @@ defmodule Cennad.SMTP do
       {:ok, %{message_id: msg_id}}
     else
       nil -> {:error, :account_not_found}
+      {:ok, []} -> {:error, :recipients_required}
       [] -> {:error, :recipients_required}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp normalize_recipients(nil), do: []
+  defp normalize_and_validate_recipients(nil, _mode), do: {:ok, []}
 
-  defp normalize_recipients(str) when is_binary(str),
-    do: [String.trim(str)] |> Enum.reject(&(&1 == ""))
+  defp normalize_and_validate_recipients(raw, mode) do
+    raw_items =
+      case raw do
+        str when is_binary(str) -> [str]
+        list when is_list(list) -> Enum.map(list, &to_string/1)
+        _ -> [:invalid]
+      end
 
-  defp normalize_recipients(list) when is_list(list) do
-    list |> Enum.map(&to_string/1) |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+    Enum.reduce_while(raw_items, {:ok, []}, fn entry, {:ok, acc} ->
+      cond do
+        not is_binary(entry) ->
+          {:halt, {:error, :invalid_recipient_address}}
+
+        Regex.match?(~r/[\r\n\x00]/, entry) ->
+          {:halt, {:error, :invalid_recipient_address}}
+
+        String.trim(entry) == "" ->
+          {:cont, {:ok, acc}}
+
+        true ->
+          case extract_valid_addr_spec(entry) do
+            {:ok, clean_addr} -> {:cont, {:ok, [clean_addr | acc]}}
+            :error -> {:halt, {:error, :invalid_recipient_address}}
+          end
+      end
+    end)
+    |> case do
+      {:ok, []} when mode == :required -> {:error, :recipients_required}
+      {:ok, rev} -> {:ok, Enum.reverse(rev)}
+      err -> err
+    end
   end
+
+  defp extract_valid_addr_spec(raw) do
+    trimmed = String.trim(raw)
+
+    addr =
+      case MIME.parse_address_list(trimmed) do
+        [%{address: parsed} | _] when is_binary(parsed) and parsed != "" -> parsed
+        _ -> trimmed
+      end
+
+    case validate_addr_spec(addr) do
+      :ok -> {:ok, addr}
+      {:error, _} -> :error
+    end
+  end
+
+  defp validate_addr_spec(addr) when is_binary(addr) do
+    if Regex.match?(~r/\A[^\s<>@\r\n\x00]+@[^\s<>@\r\n\x00]+\z/, addr) do
+      :ok
+    else
+      {:error, :invalid_recipient_address}
+    end
+  end
+
+  defp validate_addr_spec(_), do: {:error, :invalid_recipient_address}
 
   defp decode_outbound_attachments(list) when is_list(list) do
     Enum.reduce_while(list, {:ok, []}, fn item, {:ok, acc} ->
@@ -109,6 +169,7 @@ defmodule Cennad.SMTP do
     smtp_opts = [
       relay: String.to_charlist(account.smtp_host),
       port: account.smtp_port,
+      no_mx_lookups: true,
       username: String.to_charlist(creds["username"]),
       password: String.to_charlist(creds["password"]),
       ssl: ssl?,
@@ -174,6 +235,13 @@ defmodule Cennad.SMTP do
     with {:ok, msg} <- Mail.upsert_message_metadata(user_id, attrs) do
       categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
 
+      sanitized_html =
+        if is_binary(mime.html_raw) and String.trim(mime.html_raw) != "" do
+          Cennad.Privacy.TrackerInspector.inspect_and_sanitize(mime.html_raw, user_id: user_id).html_sanitized
+        else
+          nil
+        end
+
       live_payload = %{
         user_id: user_id,
         notify_policy: "none",
@@ -181,7 +249,7 @@ defmodule Cennad.SMTP do
         hydrated: %{
           message_id: msg.id,
           text_plain: mime.text_plain,
-          html_sanitized: mime.html_raw,
+          html_sanitized: sanitized_html,
           remote_image_count: 0,
           blocked_beacon_count: 0,
           unwrapped_link_count: 0,

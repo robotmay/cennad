@@ -122,7 +122,7 @@ public final class CennadAPIClient: Sendable {
     }
 
     public func revokeSession(token: String, sessionId: String) async throws {
-        _ = try await rawRequest(method: "DELETE", path: "/api/v1/auth/sessions/\(sessionId)", token: token)
+        _ = try await rawRequest(method: "DELETE", path: "/api/v1/auth/sessions/\(Self.encodePathSegment(sessionId))", token: token)
     }
 
     public func changePassword(token: String, currentPassword: String, newPassword: String) async throws {
@@ -220,7 +220,7 @@ public final class CennadAPIClient: Sendable {
     public func deleteDraft(token: String, draftId: UUID) async throws {
         _ = try await rawRequest(
             method: "DELETE",
-            path: "/api/v1/drafts/\(draftId.uuidString.lowercased())",
+            path: "/api/v1/drafts/\(Self.encodePathSegment(draftId.uuidString.lowercased()))",
             token: token
         )
     }
@@ -279,7 +279,7 @@ public final class CennadAPIClient: Sendable {
     public func downloadAttachment(token: String, messageId: String, partId: String) async throws -> Data {
         let (data, _) = try await rawRequest(
             method: "GET",
-            path: "/api/v1/messages/\(messageId)/attachments/\(partId)",
+            path: "/api/v1/messages/\(Self.encodePathSegment(messageId))/attachments/\(Self.encodePathSegment(partId))",
             token: token
         )
         return data
@@ -339,7 +339,7 @@ public final class CennadAPIClient: Sendable {
         struct Wrapper: Decodable { let account: MailAccountRecord }
         let res: Wrapper = try await requestJSON(
             method: "PUT",
-            path: "/api/v1/accounts/\(accountId)",
+            path: "/api/v1/accounts/\(Self.encodePathSegment(accountId))",
             token: token,
             body: payload
         )
@@ -347,7 +347,7 @@ public final class CennadAPIClient: Sendable {
     }
 
     public func deleteAccount(token: String, accountId: String) async throws {
-        _ = try await rawRequest(method: "DELETE", path: "/api/v1/accounts/\(accountId)", token: token)
+        _ = try await rawRequest(method: "DELETE", path: "/api/v1/accounts/\(Self.encodePathSegment(accountId))", token: token)
     }
 
     @discardableResult
@@ -358,7 +358,7 @@ public final class CennadAPIClient: Sendable {
         }
         let (data, _) = try await rawRequest(
             method: "POST",
-            path: "/api/v1/accounts/\(accountId)/backfill",
+            path: "/api/v1/accounts/\(Self.encodePathSegment(accountId))/backfill",
             token: token,
             bodyData: Data("{}".utf8)
         )
@@ -370,7 +370,7 @@ public final class CennadAPIClient: Sendable {
         struct Wrapper: Decodable { let account: MailAccountRecord? }
         let (data, _) = try await rawRequest(
             method: "POST",
-            path: "/api/v1/accounts/\(accountId)/dismiss_backfill",
+            path: "/api/v1/accounts/\(Self.encodePathSegment(accountId))/dismiss_backfill",
             token: token,
             bodyData: Data("{}".utf8)
         )
@@ -411,7 +411,7 @@ public final class CennadAPIClient: Sendable {
         struct Wrapper: Decodable { let category: CategoryRecord }
         let res: Wrapper = try await requestJSON(
             method: "PUT",
-            path: "/api/v1/categories/\(categoryId)",
+            path: "/api/v1/categories/\(Self.encodePathSegment(categoryId))",
             token: token,
             body: payload
         )
@@ -419,7 +419,7 @@ public final class CennadAPIClient: Sendable {
     }
 
     public func deleteCategory(token: String, categoryId: String) async throws {
-        _ = try await rawRequest(method: "DELETE", path: "/api/v1/categories/\(categoryId)", token: token)
+        _ = try await rawRequest(method: "DELETE", path: "/api/v1/categories/\(Self.encodePathSegment(categoryId))", token: token)
     }
 
     // MARK: - Mutations, Feedback, Unsubscribe & Outbound Send
@@ -429,7 +429,7 @@ public final class CennadAPIClient: Sendable {
         struct Wrapper: Decodable { let message: MessageWireDTO }
         let res: Wrapper = try await requestJSON(
             method: "POST",
-            path: "/api/v1/messages/\(messageId)/flags",
+            path: "/api/v1/messages/\(Self.encodePathSegment(messageId))/flags",
             token: token,
             body: Body(mode: mode, flags: flags)
         )
@@ -469,7 +469,7 @@ public final class CennadAPIClient: Sendable {
         }
         return try await requestJSON(
             method: "POST",
-            path: "/api/v1/messages/\(messageId)/feedback",
+            path: "/api/v1/messages/\(Self.encodePathSegment(messageId))/feedback",
             token: token,
             body: Body(
                 verdict: verdict,
@@ -483,7 +483,7 @@ public final class CennadAPIClient: Sendable {
     }
 
     public func oneClickUnsubscribe(token: String, messageId: String) async throws {
-        _ = try await rawRequest(method: "POST", path: "/api/v1/messages/\(messageId)/unsubscribe", token: token)
+        _ = try await rawRequest(method: "POST", path: "/api/v1/messages/\(Self.encodePathSegment(messageId))/unsubscribe", token: token)
     }
 
     public struct OutboundAttachmentPayload: Encodable, Sendable {
@@ -585,7 +585,7 @@ public final class CennadAPIClient: Sendable {
     }
 
     public func deleteBlockingRule(token: String, ruleId: String) async throws {
-        _ = try await rawRequest(method: "DELETE", path: "/api/v1/privacy/rules/\(ruleId)", token: token)
+        _ = try await rawRequest(method: "DELETE", path: "/api/v1/privacy/rules/\(Self.encodePathSegment(ruleId))", token: token)
     }
 
     public func fetchProxiedImageAsDataURI(token: String, proxyToken: String) async throws -> String {
@@ -887,6 +887,12 @@ public final class CennadAPIClient: Sendable {
             let detail = Self.extractHumanError(from: data, fallback: "Request failed (HTTP \(http.statusCode))")
             throw CennadAPIError.serverError(http.statusCode, detail)
         }
+    }
+
+    private static func encodePathSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?&#")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
 
     public static func extractHumanError(from data: Data, fallback: String) -> String {

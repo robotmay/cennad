@@ -87,7 +87,7 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
     ) {
         if navigationAction.navigationType == .other {
             if let scheme = navigationAction.request.url?.scheme?.lowercased(),
-               scheme == "about" || scheme == "data" {
+               scheme == "about" {
                 decisionHandler(.allow)
                 return
             }

@@ -81,16 +81,21 @@ defmodule Cennad.Privacy.ImageProxy do
           | {:error, atom()}
   def resolve_validated_public_target(url, opts \\ []) when is_binary(url) do
     resolver = Keyword.get(opts, :resolver, &resolve_all_ips/1)
+    disallow_query? = Keyword.get(opts, :disallow_query, false)
 
     case URI.parse(url) do
-      %URI{scheme: "https", host: host, port: port} = uri
+      %URI{scheme: "https", host: host, port: port, userinfo: nil, fragment: nil} = uri
       when is_binary(host) and host != "" and port in [nil, 443] ->
-        case resolve_and_check_public_ips(host, resolver) do
-          {:ok, [first_ip | _]} ->
-            {:ok, %{uri: uri, host: host, pinned_ip: first_ip}}
+        if disallow_query? and is_binary(uri.query) do
+          {:error, :invalid_url}
+        else
+          case resolve_and_check_public_ips(host, resolver) do
+            {:ok, [first_ip | _]} ->
+              {:ok, %{uri: uri, host: host, pinned_ip: first_ip}}
 
-          {:error, reason} ->
-            {:error, reason}
+            {:error, reason} ->
+              {:error, reason}
+          end
         end
 
       %URI{scheme: scheme} when scheme != "https" ->
@@ -156,19 +161,40 @@ defmodule Cennad.Privacy.ImageProxy do
 
   def public_ip?({w1, w2, w3, w4, w5, w6, w7, w8}) do
     cond do
-      {w1, w2, w3, w4, w5, w6, w7} == {0, 0, 0, 0, 0, 0, 0} and w8 in [0, 1] ->
+      # Unspecified ::, Loopback ::1, and deprecated IPv4-compatible ::/96
+      {w1, w2, w3, w4, w5, w6} == {0, 0, 0, 0, 0, 0} ->
         false
 
+      # IPv4-mapped ::ffff:0:0/96
       {w1, w2, w3, w4, w5, w6} == {0, 0, 0, 0, 0, 0xFFFF} ->
         public_ip?({w7 >>> 8, w7 &&& 0xFF, w8 >>> 8, w8 &&& 0xFF})
 
+      # Discard prefix 100::/64
+      {w1, w2, w3, w4} == {0x0100, 0, 0, 0} ->
+        false
+
+      # NAT64 64:ff9b::/96 & 64:ff9b:1::/48
+      w1 == 0x0064 and w2 == 0xFF9B ->
+        false
+
+      # Unique Local Addresses fc00::/7
       (w1 &&& 0xFE00) == 0xFC00 ->
         false
 
+      # Link-local fe80::/10
       (w1 &&& 0xFFC0) == 0xFE80 ->
         false
 
+      # Multicast ff00::/8
       (w1 &&& 0xFF00) == 0xFF00 ->
+        false
+
+      # 6to4 2002::/16 (embeds IPv4 address)
+      w1 == 0x2002 ->
+        false
+
+      # IETF protocol assignments / Teredo 2001::/23 (includes Documentation 2001:db8::/32? check both)
+      w1 == 0x2001 and (w2 &&& 0xFE00) == 0x0000 ->
         false
 
       w1 == 0x2001 and w2 == 0x0DB8 ->

@@ -73,6 +73,14 @@ defmodule Cennad.Accounts do
 
   @spec verify_api_token(String.t()) :: {:ok, User.t()} | :error
   def verify_api_token(encoded_token) when is_binary(encoded_token) do
+    case verify_api_token_session(encoded_token) do
+      {:ok, user, _token_id} -> {:ok, user}
+      :error -> :error
+    end
+  end
+
+  @spec verify_api_token_session(String.t()) :: {:ok, User.t(), Ecto.UUID.t()} | :error
+  def verify_api_token_session(encoded_token) when is_binary(encoded_token) do
     with {:ok, raw_bytes} <- Base.url_decode64(encoded_token, padding: false) do
       token_hash = :crypto.hash(:sha256, raw_bytes)
 
@@ -82,10 +90,10 @@ defmodule Cennad.Accounts do
           where:
             t.context == ^@api_context and t.token_hash == ^token_hash and
               t.inserted_at > ago(@token_max_age_days, "day"),
-          select: u
+          select: {u, t.id}
 
       case Repo.one(query) do
-        %User{} = user -> {:ok, user}
+        {%User{} = user, token_id} -> {:ok, user, token_id}
         nil -> :error
       end
     else
@@ -97,9 +105,12 @@ defmodule Cennad.Accounts do
   def revoke_api_token(encoded_token) when is_binary(encoded_token) do
     case decode_token_hash(encoded_token) do
       {:ok, token_hash} ->
-        from(t in UserToken, where: t.context == ^@api_context and t.token_hash == ^token_hash)
-        |> Repo.delete_all()
+        query =
+          from(t in UserToken, where: t.context == ^@api_context and t.token_hash == ^token_hash)
 
+        revoked_ids = Repo.all(from(t in query, select: t.id))
+        _ = Repo.delete_all(query)
+        disconnect_revoked_sockets(revoked_ids)
         :ok
 
       :error ->
@@ -198,11 +209,14 @@ defmodule Cennad.Accounts do
   @spec revoke_session_by_id(Ecto.UUID.t(), Ecto.UUID.t()) :: :ok | {:error, :not_found}
   def revoke_session_by_id(user_id, session_id)
       when is_binary(user_id) and is_binary(session_id) do
-    {deleted, _} =
+    query =
       from(t in UserToken,
         where: t.user_id == ^user_id and t.id == ^session_id and t.context == ^@api_context
       )
-      |> Repo.delete_all()
+
+    revoked_ids = Repo.all(from(t in query, select: t.id))
+    {deleted, _} = Repo.delete_all(query)
+    disconnect_revoked_sockets(revoked_ids)
 
     if deleted > 0, do: :ok, else: {:error, :not_found}
   end
@@ -221,17 +235,20 @@ defmodule Cennad.Accounts do
     else
       case user |> User.password_changeset(%{password: new_password}) |> Repo.update() do
         {:ok, updated_user} ->
-          case keep_encoded_token && decode_token_hash(keep_encoded_token) do
-            {:ok, keep_hash} ->
-              from(t in UserToken,
-                where: t.user_id == ^user.id and t.token_hash != ^keep_hash
-              )
-              |> Repo.delete_all()
+          query =
+            case keep_encoded_token && decode_token_hash(keep_encoded_token) do
+              {:ok, keep_hash} ->
+                from(t in UserToken,
+                  where: t.user_id == ^user.id and t.token_hash != ^keep_hash
+                )
 
-            _ ->
-              from(t in UserToken, where: t.user_id == ^user.id)
-              |> Repo.delete_all()
-          end
+              _ ->
+                from(t in UserToken, where: t.user_id == ^user.id)
+            end
+
+          revoked_ids = Repo.all(from(t in query, select: t.id))
+          _ = Repo.delete_all(query)
+          disconnect_revoked_sockets(revoked_ids)
 
           {:ok, updated_user}
 
@@ -239,6 +256,16 @@ defmodule Cennad.Accounts do
           {:error, cs}
       end
     end
+  end
+
+  defp disconnect_revoked_sockets([]), do: :ok
+
+  defp disconnect_revoked_sockets(token_ids) do
+    for tid <- token_ids do
+      _ = CennadWeb.Endpoint.broadcast("user_socket:#{tid}", "disconnect", %{})
+    end
+
+    :ok
   end
 
   defp decode_token_hash(encoded_token) when is_binary(encoded_token) do
