@@ -609,6 +609,122 @@ defmodule CennadWeb.ApiController do
     json(conn, %{hydrated: hydrated})
   end
 
+  def apply_device_triage(conn, %{"verdicts" => verdicts}) when is_list(verdicts) do
+    user_id = conn.assigns.user_id
+    categories_list = Mail.list_categories(user_id)
+    categories_by_slug = Map.new(categories_list, &{&1.slug, &1})
+    categories_by_id = Map.new(categories_list, &{&1.id, &1})
+    fallback_cat = Map.get(categories_by_slug, "personal") || List.first(categories_list)
+    accounts_by_id = Mail.list_mail_accounts(user_id) |> Map.new(&{&1.id, &1})
+
+    updated_msgs =
+      verdicts
+      |> Enum.take(50)
+      |> Enum.flat_map(fn item ->
+        with true <- is_map(item),
+             msg_id when is_binary(msg_id) <- item["message_id"],
+             {:ok, _} <- Ecto.UUID.cast(msg_id),
+             %Message{} = msg when msg.triage_status != "manual" <-
+               Repo.get(Message, msg_id, user_id: user_id) do
+          slug =
+            item["category_slug"]
+            |> to_string()
+            |> String.trim()
+            |> String.downcase()
+
+          target_cat = Map.get(categories_by_slug, slug) || fallback_cat
+          trust_level = get_in(msg.provenance || %{}, ["trust_level"]) || "neutral"
+
+          raw_prio = to_string(item["priority"] || "normal")
+
+          clamped_prio =
+            cond do
+              raw_prio not in ["urgent", "normal", "low"] -> "normal"
+              trust_level == "suspicious" and raw_prio == "urgent" -> "normal"
+              true -> raw_prio
+            end
+
+          spam_score =
+            case item["spam_score"] do
+              s when is_float(s) -> s |> max(0.0) |> min(1.0)
+              s when is_integer(s) -> (s * 1.0) |> max(0.0) |> min(1.0)
+              _ -> if(target_cat && target_cat.slug == "quarantine", do: 0.9, else: 0.05)
+            end
+
+          reasoning =
+            (item["reasoning"] || "Sorted on-device with Apple Intelligence")
+            |> to_string()
+            |> String.trim()
+            |> String.slice(0, 500)
+
+          model_used =
+            case item["model_used"] do
+              m when is_binary(m) and m != "" -> String.slice(String.trim(m), 0, 64)
+              _ -> "apple_foundation_models"
+            end
+
+          {:ok, updated} =
+            Mail.upsert_message_metadata(user_id, %{
+              account_id: msg.account_id,
+              mailbox: msg.mailbox,
+              uid: msg.uid,
+              uid_validity: msg.uid_validity,
+              category_id: target_cat && target_cat.id,
+              flags: msg.flags,
+              encrypted_envelope: msg.encrypted_envelope,
+              priority: clamped_prio,
+              spam_score: spam_score,
+              triage_status: "triaged",
+              ai_model: model_used,
+              ai_reasoning_encrypted: reasoning,
+              provenance: msg.provenance,
+              tracker_count: msg.tracker_count
+            })
+
+          acct = Map.get(accounts_by_id, msg.account_id)
+          junk_box = (acct && acct.junk_mailbox) || "Junk"
+
+          final_msg =
+            if (target_cat && target_cat.move_to_junk) and updated.mailbox == "INBOX" do
+              if acct && updated.uid > 0 do
+                _ = Runtime.move_messages(user_id, acct.id, "INBOX", [updated.uid], junk_box)
+              end
+
+              case Mail.move_message_mailbox(user_id, updated, junk_box) do
+                {:ok, moved} -> moved
+                _ -> updated
+              end
+            else
+              updated
+            end
+
+          serialized = Ingest.serialize_message_metadata(final_msg, categories_by_id)
+
+          Phoenix.PubSub.broadcast(
+            Cennad.PubSub,
+            Runtime.user_topic(user_id),
+            {:mail_synced,
+             %{
+               user_id: user_id,
+               notify_policy: "none",
+               message: serialized,
+               hydrated: nil
+             }}
+          )
+
+          [serialized]
+        else
+          _ -> []
+        end
+      end)
+
+    json(conn, %{messages: updated_msgs})
+  end
+
+  def apply_device_triage(conn, _params) do
+    conn |> put_status(:bad_request) |> json(%{error: "verdicts_required"})
+  end
+
   def download_attachment(conn, %{"id" => msg_id, "part_id" => part_id}) do
     user_id = conn.assigns.user_id
 

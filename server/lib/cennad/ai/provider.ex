@@ -73,6 +73,9 @@ defmodule Cennad.AI.Provider do
         "disabled" ->
           {Cennad.AI.OpenAICompatible, %{disabled: true}}
 
+        "on_device" ->
+          {Cennad.AI.OpenAICompatible, %{on_device: true}}
+
         "custom" ->
           provider_name = Map.get(user_llm, "provider", "openai_compatible")
           mod = provider_module(provider_name)

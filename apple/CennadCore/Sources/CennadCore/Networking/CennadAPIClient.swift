@@ -343,6 +343,60 @@ public final class CennadAPIClient: Sendable {
         return resp.hydrated
     }
 
+    public struct DeviceTriageVerdictPayload: Encodable, Sendable {
+        public let messageId: String
+        public let categorySlug: String
+        public let priority: String
+        public let spamScore: Double
+        public let reasoning: String
+        public let modelUsed: String
+
+        enum CodingKeys: String, CodingKey {
+            case messageId = "message_id"
+            case categorySlug = "category_slug"
+            case priority
+            case spamScore = "spam_score"
+            case reasoning
+            case modelUsed = "model_used"
+        }
+
+        public init(
+            messageId: String,
+            categorySlug: String,
+            priority: String,
+            spamScore: Double,
+            reasoning: String,
+            modelUsed: String = "apple_foundation_models"
+        ) {
+            self.messageId = messageId
+            self.categorySlug = categorySlug
+            self.priority = priority
+            self.spamScore = spamScore
+            self.reasoning = reasoning
+            self.modelUsed = modelUsed
+        }
+    }
+
+    public func submitDeviceTriageVerdicts(
+        token: String,
+        verdicts: [DeviceTriageVerdictPayload]
+    ) async throws -> [MessageWireDTO] {
+        guard !verdicts.isEmpty else { return [] }
+        struct Body: Encodable {
+            let verdicts: [DeviceTriageVerdictPayload]
+        }
+        struct Wrapper: Decodable {
+            let messages: [MessageWireDTO]
+        }
+        let resp: Wrapper = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/messages/device_triage",
+            token: token,
+            body: Body(verdicts: verdicts)
+        )
+        return resp.messages
+    }
+
     public func downloadAttachment(token: String, messageId: String, partId: String) async throws -> Data {
         let (data, _) = try await rawRequest(
             method: "GET",

@@ -1038,6 +1038,26 @@ public final class MailStore: Sendable {
         }
     }
 
+    public func messagesAwaitingOnDeviceTriage(limit: Int = 15) throws -> [StoredMessage] {
+        let safeLimit = max(1, limit)
+        return try dbWriter.read { db in
+            var list = try StoredMessage.fetchAll(
+                db,
+                sql: """
+                    SELECT \(Self.messageWithoutHTMLColumns) FROM messages
+                    WHERE triageStatus = 'awaiting_device_ai' AND isHydrated = 1
+                    ORDER BY receivedAt DESC, syncSeq DESC
+                    LIMIT ?
+                    """,
+                arguments: [safeLimit]
+            )
+            for idx in list.indices {
+                try Self.attachDecompressedBody(db: db, message: &list[idx])
+            }
+            return list
+        }
+    }
+
     /// Atomically persists both a live WebSocket message envelope and its hydrated body
     /// in a single SQLite write transaction so UI observers never see a half-hydrated row.
     public func upsertLiveMessage(_ dto: MessageWireDTO, hydrated: HydratedBodyDTO?) throws {

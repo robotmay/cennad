@@ -1206,6 +1206,111 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
 
         assert Mail.get_mail_account(user_id, acc_id).backfill_status == "completed"
         refute {user_id, acc_id} in Mail.interrupted_backfill_accounts()
+
+        # Verify "on_device" AI mode: local rules apply immediately as awaiting_device_ai,
+        # and POST /messages/device_triage applies verdicts, clamps suspicious priority, moves junk, and preserves manual overrides
+        base_conn
+        |> auth_conn(token)
+        |> patch("/api/v1/preferences", %{"llm" => %{"mode" => "on_device"}})
+        |> json_response(200)
+
+        FakeImapServer.push_new_message(
+          imap,
+          "INBOX",
+          101,
+          "From: Vendor <sales@pitch.co>\r\nSubject: Partnership Opportunity\r\n\r\nWant to buy our service?"
+        )
+
+        assert_push "mail_synced",
+                    %{message: %{uid: 101, triage_status: "awaiting_device_ai"}},
+                    3_000
+
+        msg101 =
+          Repo.one!(
+            from(m in Cennad.Mail.Message, where: m.account_id == ^acc_id and m.uid == 101),
+            user_id: user_id
+          )
+
+        assert msg101.triage_status == "awaiting_device_ai"
+        assert msg101.ai_model == "pending_on_device"
+
+        # Mark another message suspicious to verify server-side priority clamp on device_triage
+        {:ok, _} =
+          Mail.upsert_message_metadata(user_id, %{
+            account_id: acc_id,
+            mailbox: "INBOX",
+            uid: 102,
+            uid_validity: 424_242,
+            flags: [],
+            triage_status: "awaiting_device_ai",
+            provenance: %{"trust_level" => "suspicious"},
+            encrypted_envelope: %{"subject" => "Urgent Spoof", "from_address" => "x@evil.test"}
+          })
+
+        {:ok, _} =
+          Mail.upsert_message_metadata(user_id, %{
+            account_id: acc_id,
+            mailbox: "INBOX",
+            uid: 103,
+            uid_validity: 424_242,
+            flags: [],
+            triage_status: "manual",
+            priority: "normal",
+            encrypted_envelope: %{"subject" => "Manual Protected", "from_address" => "a@b.org"}
+          })
+
+        msg102 =
+          Repo.one!(
+            from(m in Cennad.Mail.Message, where: m.account_id == ^acc_id and m.uid == 102),
+            user_id: user_id
+          )
+
+        msg103 =
+          Repo.one!(
+            from(m in Cennad.Mail.Message, where: m.account_id == ^acc_id and m.uid == 103),
+            user_id: user_id
+          )
+
+        dt_resp =
+          base_conn
+          |> auth_conn(token)
+          |> post("/api/v1/messages/device_triage", %{
+            "verdicts" => [
+              %{
+                "message_id" => msg101.id,
+                "category_slug" => "quarantine",
+                "priority" => "low",
+                "spam_score" => 0.97,
+                "reasoning" => "Cold sales pitch classified on-device",
+                "model_used" => "apple_foundation_models"
+              },
+              %{
+                "message_id" => msg102.id,
+                "category_slug" => "personal",
+                "priority" => "urgent",
+                "spam_score" => 0.1
+              },
+              %{
+                "message_id" => msg103.id,
+                "category_slug" => "quarantine",
+                "priority" => "low",
+                "spam_score" => 0.99
+              }
+            ]
+          })
+          |> json_response(200)
+
+        # Manual message 103 MUST be skipped; 101 moved to Junk; 102 urgent clamped to normal!
+        assert length(dt_resp["messages"]) == 2
+        updated101 = Repo.get!(Cennad.Mail.Message, msg101.id, user_id: user_id)
+        updated102 = Repo.get!(Cennad.Mail.Message, msg102.id, user_id: user_id)
+        updated103 = Repo.get!(Cennad.Mail.Message, msg103.id, user_id: user_id)
+
+        assert updated101.triage_status == "triaged"
+        assert updated101.mailbox == "Junk"
+        assert Enum.any?(FakeImapServer.mailbox_messages(imap, "Junk"), &(&1.uid == 101))
+        assert updated102.priority == "normal"
+        assert updated103.triage_status == "manual"
       after
         if prev_tr,
           do: Application.put_env(:cennad, :imap_transport, prev_tr),

@@ -525,7 +525,7 @@ defmodule Cennad.Accounts do
 
     mode =
       case Map.get(incoming, "mode") || Map.get(incoming, :mode) do
-        m when m in ["server_default", "custom", "disabled"] -> m
+        m when m in ["server_default", "custom", "disabled", "on_device"] -> m
         nil -> Map.get(base, "mode", "server_default")
         _ -> Map.get(base, "mode", "server_default")
       end

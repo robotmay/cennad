@@ -76,6 +76,8 @@ public final class SyncEngine {
     public var isSearchingServer: Bool = false
     public var isLoadingOlderFromServer: Bool = false
     public var hasOlderMessagesOnServer: Bool = false
+    public var isRunningOnDeviceTriage: Bool = false
+    public var onDeviceTriagePendingCount: Int = 0
     public var localStorageStats = MailStore.LocalStorageStats(
         databaseBytes: 0,
         cachedBodyCount: 0,
@@ -125,6 +127,14 @@ public final class SyncEngine {
     private var lastServerSearchQuery: String = ""
     @ObservationIgnored
     private var serverSearchMatchedRows: [MessageListRow] = []
+
+    public typealias OnDeviceClassifierHandler = @Sendable (StoredMessage, [CategoryRecord], String?) async throws -> OnDeviceTriageResult
+    @ObservationIgnored
+    public var onDeviceClassifierOverride: OnDeviceClassifierHandler? = nil
+
+    public var onDeviceAIAvailability: OnDeviceAIAvailability {
+        OnDeviceTriageClassifier.currentAvailability()
+    }
 
     public static var defaultLocalSyncWindowLimit: Int {
         #if os(iOS)
@@ -536,6 +546,9 @@ public final class SyncEngine {
         }
         refreshLocalStorageStats()
 
+        // 7. Run on-device Apple Intelligence classification if enabled and pending
+        await runOnDeviceTriageIfNeeded()
+
         // Seed initial "last viewed" baseline after a brand-new sign-in finishes downloading initial history
         if let state = try? store.bucketWatermarksState(), !state.seeded {
             let latest = (try? store.bucketLatestTimestamps()) ?? [:]
@@ -739,6 +752,70 @@ public final class SyncEngine {
         return await Task.detached(priority: .utility) {
             storeRef.loadCachedAttachment(messageId: messageId, partId: partId)
         }.value
+    }
+
+    public func runOnDeviceTriageIfNeeded() async {
+        guard isAuthenticated,
+              llmSettings.mode == "on_device",
+              !isRunningOnDeviceTriage,
+              let token = currentToken,
+              let client = try? makeClient() else { return }
+
+        let canRun = (onDeviceClassifierOverride != nil) || onDeviceAIAvailability.isAvailable
+        guard canRun else { return }
+
+        guard let pending = try? store.messagesAwaitingOnDeviceTriage(limit: 15), !pending.isEmpty else {
+            onDeviceTriagePendingCount = 0
+            return
+        }
+
+        isRunningOnDeviceTriage = true
+        onDeviceTriagePendingCount = pending.count
+        defer {
+            isRunningOnDeviceTriage = false
+            onDeviceTriagePendingCount = (try? store.messagesAwaitingOnDeviceTriage(limit: 15).count) ?? 0
+        }
+
+        let cats = self.categories
+        let pbMarkdown = self.playbook?.markdown
+        let classifier = self.onDeviceClassifierOverride ?? { msg, cats, pb in
+            try await OnDeviceTriageClassifier.classify(message: msg, categories: cats, playbookMarkdown: pb)
+        }
+
+        var batch: [CennadAPIClient.DeviceTriageVerdictPayload] = []
+        for msg in pending {
+            guard !Task.isCancelled, isAuthenticated else { break }
+            do {
+                let res = try await classifier(msg, cats, pbMarkdown)
+                batch.append(
+                    CennadAPIClient.DeviceTriageVerdictPayload(
+                        messageId: msg.id,
+                        categorySlug: res.categorySlug,
+                        priority: res.priority,
+                        spamScore: res.spamScore,
+                        reasoning: res.reasoning,
+                        modelUsed: res.modelUsed
+                    )
+                )
+            } catch {
+                continue
+            }
+
+            if batch.count >= 5 {
+                if let updated = try? await client.submitDeviceTriageVerdicts(token: token, verdicts: batch) {
+                    try? store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                    reloadFromLocalStore()
+                }
+                batch.removeAll()
+            }
+        }
+
+        if !batch.isEmpty {
+            if let updated = try? await client.submitDeviceTriageVerdicts(token: token, verdicts: batch) {
+                try? store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                reloadFromLocalStore()
+            }
+        }
     }
 
     private func prefetchAttachmentsIfConfigured(client: CennadAPIClient, token: String) async {
@@ -1239,6 +1316,9 @@ public final class SyncEngine {
                         await self.ensureMessageHydrated(frame.message.id)
                     } else {
                         self.reloadFromLocalStore()
+                    }
+                    if frame.message.triageStatus == "awaiting_device_ai" {
+                        await self.runOnDeviceTriageIfNeeded()
                     }
                 }
 

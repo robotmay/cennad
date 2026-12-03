@@ -563,6 +563,30 @@ defmodule Cennad.Triage do
     env = mime.envelope
 
     cond do
+      Map.get(config, :on_device, false) ->
+        cat =
+          resolve_local_heuristic_category(
+            user_id,
+            categories,
+            env,
+            provenance,
+            privacy_scan,
+            manipulation_signals
+          )
+
+        {:ok,
+         %{
+           category_id: cat.id,
+           category_slug: cat.slug,
+           move_to_junk: cat.move_to_junk,
+           notify_policy: cat.notify_policy,
+           priority: "normal",
+           spam_score: if(cat.slug == "quarantine", do: 0.9, else: 0.0),
+           triage_status: "awaiting_device_ai",
+           ai_model: "pending_on_device",
+           reasoning: "Awaiting on-device Apple Intelligence classification (local rules applied)"
+         }}
+
       Map.get(config, :disabled, false) ->
         cat =
           resolve_local_heuristic_category(

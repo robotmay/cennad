@@ -476,6 +476,7 @@ private struct AISortingSettingsSections: View {
                 )
                 .tag("server_default")
 
+                Text("On-Device (Apple Intelligence)").tag("on_device")
                 Text("Custom Provider (Synced)").tag("custom")
                 Text("Off (Local Rules Only)").tag("disabled")
             }
@@ -487,9 +488,34 @@ private struct AISortingSettingsSections: View {
                 }
             }
 
+            if mode == "on_device" {
+                let availability = engine.onDeviceAIAvailability
+                Label(
+                    availability.statusSummary,
+                    systemImage: availability.isAvailable ? "apple.intelligence" : "info.circle"
+                )
+                .font(.footnote)
+                .foregroundStyle(availability.isAvailable ? .green : .orange)
+
+                if availability.isAvailable {
+                    Button {
+                        Task { await engine.runOnDeviceTriageIfNeeded() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if engine.isRunningOnDeviceTriage {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Text(engine.isRunningOnDeviceTriage ? "Sorting Pending Mail…" : "Sort Pending Mail Now")
+                        }
+                    }
+                    .disabled(engine.isRunningOnDeviceTriage)
+                }
+            }
+
             if mode == "server_default" && !engine.llmSettings.serverLlmAvailable {
                 Label(
-                    "This server does not provide a shared AI key. Choose Custom Provider below to connect your own OpenAI-compatible or Anthropic account.",
+                    "This server does not provide a shared AI key. Choose On-Device or Custom Provider below to enable AI sorting.",
                     systemImage: "info.circle"
                 )
                 .font(.footnote)
@@ -498,7 +524,7 @@ private struct AISortingSettingsSections: View {
         } header: {
             Text("AI Sorting")
         } footer: {
-            Text("Your sorting provider settings and API key are encrypted with AES-256-GCM in your Cennad vault and synced across your Mac and iOS devices so incoming mail can be sorted continuously in the background.")
+            Text("Server Default and Custom Provider encrypt your configuration in your Cennad vault to sort incoming mail continuously. On-Device uses Apple Intelligence locally on this Mac or iPhone with zero external AI calls.")
         }
         .onAppear {
             loadFromEngine()
