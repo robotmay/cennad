@@ -105,6 +105,8 @@ public final class SyncEngine {
     public let credentials: any CredentialStore
     private let urlSession: URLSession
     private var wsTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var backfillPollTask: Task<Void, Never>?
 
     public var isAuthenticated: Bool {
         authToken != nil && currentUser != nil
@@ -231,6 +233,8 @@ public final class SyncEngine {
     public func logout() throws {
         wsTask?.cancel()
         wsTask = nil
+        backfillPollTask?.cancel()
+        backfillPollTask = nil
         watermarkSyncTask?.cancel()
         watermarkSyncTask = nil
         pendingWatermarkUpdates = [:]
@@ -875,6 +879,18 @@ public final class SyncEngine {
 
     public func triggerAccountBackfill(accountId: String) async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let existingPending = accounts.first(where: { $0.id == accountId })?.backfillPendingCount ?? 0
+        try? store.applyAccountStatusEvent(
+            AccountStatusEventDTO(
+                accountId: accountId,
+                status: nil,
+                lastError: nil,
+                backfillStatus: "running",
+                backfillPendingCount: existingPending
+            )
+        )
+        reloadFromLocalStore()
+
         let client = try makeClient()
         if let updated = try await client.backfillAccount(token: token, accountId: accountId) {
             try? store.upsertAccount(updated)
@@ -903,10 +919,19 @@ public final class SyncEngine {
     }
 
     private func scheduleInitialBackfillRefreshes() {
-        Task { @MainActor [weak self] in
-            for delaySeconds in [1, 3, 6] {
+        backfillPollTask?.cancel()
+        backfillPollTask = Task { @MainActor [weak self] in
+            defer { self?.backfillPollTask = nil }
+            for delaySeconds in [1, 2, 3] {
                 try? await Task.sleep(for: .seconds(delaySeconds))
-                guard let self, self.isAuthenticated else { return }
+                guard let self, !Task.isCancelled, self.isAuthenticated else { return }
+                try? await self.performFullSync()
+            }
+            var ticks = 0
+            while !Task.isCancelled, let self, self.isAuthenticated, !self.accountsActivelyBackfilling.isEmpty, ticks < 240 {
+                ticks += 1
+                try? await Task.sleep(for: .milliseconds(2500))
+                guard !Task.isCancelled, self.isAuthenticated else { return }
                 try? await self.performFullSync()
             }
         }
@@ -984,7 +1009,15 @@ public final class SyncEngine {
               let client = try? makeClient() else { return }
 
         let storeRef = self.store
-        wsTask = client.connectLiveChannel(token: token, userId: userId) { [weak self] event in
+        wsTask = client.connectLiveChannel(
+            token: token,
+            userId: userId,
+            onReconnect: { [weak self] in
+                Task { @MainActor [weak self] in
+                    try? await self?.performFullSync()
+                }
+            }
+        ) { [weak self] event in
             switch event {
             case .mailSynced(let frame):
                 try? storeRef.upsertLiveMessage(frame.message, hydrated: frame.hydrated)
@@ -1283,6 +1316,10 @@ public final class SyncEngine {
 
         refreshNewMessageBuckets()
         reloadMessageWindowOnly()
+
+        if isAuthenticated, !accountsActivelyBackfilling.isEmpty, backfillPollTask == nil {
+            scheduleInitialBackfillRefreshes()
+        }
     }
 
     public var currentMailboxBucketKey: String? {

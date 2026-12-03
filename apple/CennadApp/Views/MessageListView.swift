@@ -50,6 +50,7 @@ struct MessageListView: View {
                             Task { await engine.dismissAccountBackfill(accountId: account.id) }
                         }
                     )
+                    .id("backfill-prompt-\(account.id)")
                     .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
                     .listRowBackground(Color.accentColor.opacity(0.06))
                 }
@@ -67,6 +68,7 @@ struct MessageListView: View {
                         .foregroundStyle(.secondary)
                         Spacer()
                     }
+                    .id("backfill-running-\(account.id)")
                     .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                     .listRowBackground(Color.secondary.opacity(0.05))
                 }
@@ -176,35 +178,18 @@ struct MessageListView: View {
                 }
             }
 
-            Section {
-                ForEach(regularChronologicalRows) { row in
-                    configuredMessageRow(row, isHighlightedPriority: false)
-                }
-
-                if engine.hasMoreMessages {
-                    Button {
-                        engine.loadMoreMessages()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Spacer()
-                            Text("Load More Messages")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                        }
-                        .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.plain)
-                    .onAppear {
-                        engine.loadMoreMessages()
-                    }
-                }
-            } header: {
-                if !engine.unreadPriorityRows.isEmpty && !regularChronologicalRows.isEmpty {
+            if !engine.unreadPriorityRows.isEmpty && !regularChronologicalRows.isEmpty {
+                Section {
+                    regularMessagesSectionContent
+                } header: {
                     Text("Messages")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .textCase(nil)
+                }
+            } else {
+                Section {
+                    regularMessagesSectionContent
                 }
             }
         }
@@ -278,6 +263,7 @@ struct MessageListView: View {
         }
         #elseif os(iOS)
         .listStyle(.plain)
+        .listSectionSpacing(0)
         .environment(\.defaultMinListRowHeight, 28)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -303,6 +289,32 @@ struct MessageListView: View {
             isPrioritySectionExpanded = false
             if engine.isMessageListVisible {
                 engine.markCurrentBucketViewed()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var regularMessagesSectionContent: some View {
+        ForEach(regularChronologicalRows) { row in
+            configuredMessageRow(row, isHighlightedPriority: false)
+        }
+
+        if engine.hasMoreMessages {
+            Button {
+                engine.loadMoreMessages()
+            } label: {
+                HStack(spacing: 8) {
+                    Spacer()
+                    Text("Load More Messages")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+            .onAppear {
+                engine.loadMoreMessages()
             }
         }
     }

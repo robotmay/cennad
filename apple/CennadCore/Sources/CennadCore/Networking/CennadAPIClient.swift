@@ -704,6 +704,7 @@ public final class CennadAPIClient: Sendable {
     public func connectLiveChannel(
         token: String,
         userId: String,
+        onReconnect: (@Sendable () -> Void)? = nil,
         onEvent: @escaping @Sendable (LiveChannelEvent) -> Void
     ) -> Task<Void, Never> {
         Task {
@@ -716,33 +717,47 @@ public final class CennadAPIClient: Sendable {
             ]
             guard let wsURL = comps.url else { return }
 
-            let wsTask = session.webSocketTask(with: wsURL)
-            wsTask.resume()
+            var attempt = 0
+            while !Task.isCancelled {
+                let wsTask = session.webSocketTask(with: wsURL)
+                wsTask.maximumMessageSize = 16 * 1024 * 1024
+                wsTask.resume()
 
-            let topic = "user:\(userId)"
-            let joinPayload = #"["1","1","\#(topic)","phx_join",{}]"#
-            try? await wsTask.send(.string(joinPayload))
+                let topic = "user:\(userId)"
+                let joinPayload = #"["1","1","\#(topic)","phx_join",{}]"#
+                try? await wsTask.send(.string(joinPayload))
 
-            let heartbeat = Task {
-                var hbRef = 2
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(25))
-                    let hb = #"[null,"\#(hbRef)","phoenix","heartbeat",{}]"#
-                    hbRef += 1
-                    try? await wsTask.send(.string(hb))
+                if attempt > 0 {
+                    onReconnect?()
                 }
-            }
-            defer {
+
+                let heartbeat = Task {
+                    var hbRef = 2
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(25))
+                        let hb = #"[null,"\#(hbRef)","phoenix","heartbeat",{}]"#
+                        hbRef += 1
+                        try? await wsTask.send(.string(hb))
+                    }
+                }
+
+                var receivedAny = false
+                while !Task.isCancelled {
+                    guard let msg = try? await wsTask.receive() else { break }
+                    receivedAny = true
+                    if case .string(let text) = msg,
+                       let event = Self.decodePhoenixV2Event(text) {
+                        onEvent(event)
+                    }
+                }
+
                 heartbeat.cancel()
                 wsTask.cancel(with: .goingAway, reason: nil)
-            }
 
-            while !Task.isCancelled {
-                guard let msg = try? await wsTask.receive() else { break }
-                if case .string(let text) = msg,
-                   let event = Self.decodePhoenixV2Event(text) {
-                    onEvent(event)
-                }
+                if Task.isCancelled { break }
+                attempt = receivedAny ? 1 : min(attempt + 1, 4)
+                let delay = min(1.5 * pow(2.0, Double(attempt - 1)), 15.0)
+                try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
             }
         }
     }
