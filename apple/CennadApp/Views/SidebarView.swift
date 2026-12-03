@@ -117,18 +117,23 @@ struct SidebarView: View {
                 .help("Compose New Message (⌘N)")
                 .keyboardShortcut("n", modifiers: [.command])
 
-                if engine.isSyncing {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Button {
-                        Task { try? await engine.performFullSync() }
-                    } label: {
-                        Label("Sync", systemImage: "arrow.clockwise")
+                Button {
+                    guard !engine.isSyncing else { return }
+                    Task { try? await engine.performFullSync() }
+                } label: {
+                    Label {
+                        Text("Sync")
+                    } icon: {
+                        Image(systemName: "arrow.clockwise")
+                            .symbolEffect(.rotate, isActive: engine.isSyncing)
                     }
-                    .help("Sync All Mail Accounts Now (⇧⌘N)")
-                    .keyboardShortcut("n", modifiers: [.command, .shift])
                 }
+                .help(
+                    engine.isSyncing
+                        ? (engine.syncStatusMessage ?? "Syncing…")
+                        : "Sync All Mail Accounts Now (⇧⌘N)"
+                )
+                .keyboardShortcut("n", modifiers: [.command, .shift])
             }
         }
         #if os(iOS)
@@ -160,25 +165,6 @@ struct SidebarView: View {
             AppSettingsView(engine: engine)
         }
         #endif
-    }
-}
-
-struct CompactHeaderSyncBadge: View {
-    let text: String?
-
-    var body: some View {
-        HStack(spacing: 5) {
-            ProgressView()
-                .controlSize(.small)
-            if let text, !text.isEmpty {
-                Text(text)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .monospacedDigit()
-            }
-        }
-        .fixedSize(horizontal: true, vertical: false)
     }
 }
 

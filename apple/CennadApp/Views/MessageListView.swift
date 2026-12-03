@@ -237,30 +237,20 @@ struct MessageListView: View {
         .toolbar {
             if #available(macOS 26.0, *) {
                 ToolbarItem(placement: .navigation) {
-                    HStack(spacing: 8) {
-                        Text(currentTitle)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .lineLimit(1)
-                        if engine.isSyncing {
-                            CompactHeaderSyncBadge(text: engine.syncStatusMessage)
-                        }
-                    }
-                    .padding(.leading, 14)
-                    .padding(.trailing, 4)
+                    Text(currentTitle)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .lineLimit(1)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
                 }
                 .sharedBackgroundVisibility(.hidden)
             } else {
                 ToolbarItem(placement: .navigation) {
-                    HStack(spacing: 8) {
-                        Text(currentTitle)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .lineLimit(1)
-                        if engine.isSyncing {
-                            CompactHeaderSyncBadge(text: engine.syncStatusMessage)
-                        }
-                    }
-                    .padding(.leading, 14)
-                    .padding(.trailing, 4)
+                    Text(currentTitle)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .lineLimit(1)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
                 }
             }
         }
@@ -270,13 +260,6 @@ struct MessageListView: View {
         .environment(\.defaultMinListRowHeight, 28)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if engine.isSyncing {
-                ToolbarItem(placement: .topBarTrailing) {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-            }
-
             ToolbarItem(placement: .primaryAction) {
                 EditButton()
             }
