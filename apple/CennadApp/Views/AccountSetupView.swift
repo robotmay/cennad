@@ -58,6 +58,7 @@ struct AccountSetupView: View {
                         Label(errorText, systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.red)
                             .font(.subheadline)
+                            .textSelection(.enabled)
                     }
                 }
 
@@ -197,6 +198,7 @@ struct MailAccountFormSheet: View {
                                 .foregroundStyle(.red)
                                 .font(.subheadline)
                                 .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
                         }
                     }
                 }

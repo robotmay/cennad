@@ -444,6 +444,7 @@ private struct AccountErrorBannerStrip: View {
                     Text(err)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                 }
             }
             .padding(12)

@@ -329,6 +329,7 @@ private struct CategoryEditorDetailPane: View {
                         Text(banner.text)
                             .font(.system(size: 13))
                             .foregroundStyle(banner.isError ? .red : .secondary)
+                            .textSelection(.enabled)
                     }
                 }
 

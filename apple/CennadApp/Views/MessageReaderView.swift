@@ -772,6 +772,7 @@ private struct MessageHeaderView: View {
                                 .foregroundStyle(prov.trustLevel == "suspicious" ? .red : .orange)
                             Text(warning)
                                 .font(.system(size: 13, weight: .medium))
+                                .textSelection(.enabled)
                         }
                     }
                 }

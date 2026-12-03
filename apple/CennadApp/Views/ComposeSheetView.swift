@@ -190,6 +190,8 @@ public struct ComposeMessageView: View {
                     Text(errorMessage)
                         .font(.system(size: 12.5))
                         .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                     Spacer()
                     Button {
                         self.errorMessage = nil
@@ -382,13 +384,14 @@ public struct ComposeMessageView: View {
         showCcBcc = !initialDraft.ccRecipients.isEmpty || !initialDraft.bccRecipients.isEmpty
         subject = initialDraft.subject
 
-        let sig = engine.defaultSignature.trimmingCharacters(in: .whitespacesAndNewlines)
-        if sig.isEmpty || initialDraft.bodyText.contains("-- \n\(sig)") {
+        let rawSig = engine.defaultSignature
+        let trimmedSig = rawSig.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedSig.isEmpty || initialDraft.bodyText.contains(trimmedSig) {
             bodyText = initialDraft.bodyText
         } else if initialDraft.bodyText.isEmpty {
-            bodyText = "\n\n-- \n\(sig)"
+            bodyText = "\n\n\(rawSig)"
         } else {
-            bodyText = "\n\n-- \n\(sig)\(initialDraft.bodyText)"
+            bodyText = "\n\n\(rawSig)\(initialDraft.bodyText)"
         }
 
         DispatchQueue.main.async {
@@ -429,7 +432,7 @@ public struct ComposeMessageView: View {
     private func flushAutoSaveDraft() {
         guard !didDiscardOrSend else { return }
         let snapshot = buildCurrentDraft()
-        if snapshot.isMeaningfullyNonEmpty {
+        if snapshot.isMeaningfullyNonEmpty(ignoringSignature: engine.defaultSignature) {
             engine.saveDraft(snapshot)
         }
     }
@@ -722,9 +725,9 @@ private struct ComposeBodyEditor: UIViewRepresentable {
 
             _ = textView.becomeFirstResponder()
 
-            if placeAtTop {
-                DispatchQueue.main.async { [weak textView] in
-                    guard let textView else { return }
+            if placeAtTop && !userDidEdit {
+                DispatchQueue.main.async { [weak self, weak textView] in
+                    guard let self, let textView, !self.userDidEdit else { return }
                     let top = NSRange(location: 0, length: 0)
                     textView.selectedRange = top
                     textView.scrollRangeToVisible(top)
@@ -733,10 +736,10 @@ private struct ComposeBodyEditor: UIViewRepresentable {
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
-            guard parent.placeCursorAtTopOnFirstFocus, !didPlaceInitialTopCursor else { return }
+            guard parent.placeCursorAtTopOnFirstFocus, !didPlaceInitialTopCursor, !userDidEdit else { return }
             didPlaceInitialTopCursor = true
-            DispatchQueue.main.async { [weak textView] in
-                guard let textView else { return }
+            DispatchQueue.main.async { [weak self, weak textView] in
+                guard let self, let textView, !self.userDidEdit else { return }
                 let top = NSRange(location: 0, length: 0)
                 textView.selectedRange = top
                 textView.scrollRangeToVisible(top)
@@ -832,30 +835,17 @@ private struct ComposeBodyEditor: NSViewRepresentable {
 
             window.makeFirstResponder(textView)
 
-            if placeAtTop {
+            if placeAtTop && !userDidEdit {
                 didPlaceInitialTopCursor = true
                 let top = NSRange(location: 0, length: 0)
                 textView.setSelectedRange(top)
                 textView.scrollRangeToVisible(top)
-                DispatchQueue.main.async { [weak textView] in
-                    guard let textView else { return }
+                DispatchQueue.main.async { [weak self, weak textView] in
+                    guard let self, let textView, !self.userDidEdit else { return }
                     let top = NSRange(location: 0, length: 0)
                     textView.setSelectedRange(top)
                     textView.scrollRangeToVisible(top)
                 }
-            }
-        }
-
-        func textDidBeginEditing(_ notification: Notification) {
-            guard parent.placeCursorAtTopOnFirstFocus,
-                  !didPlaceInitialTopCursor,
-                  let textView = notification.object as? NSTextView else { return }
-            didPlaceInitialTopCursor = true
-            DispatchQueue.main.async { [weak textView] in
-                guard let textView else { return }
-                let top = NSRange(location: 0, length: 0)
-                textView.setSelectedRange(top)
-                textView.scrollRangeToVisible(top)
             }
         }
 

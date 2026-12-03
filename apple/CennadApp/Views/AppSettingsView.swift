@@ -593,6 +593,7 @@ private struct AISortingSettingsSections: View {
                     Text(statusMessage)
                         .font(.system(size: 12.5))
                         .foregroundStyle(statusIsSuccess ? .green : .red)
+                        .textSelection(.enabled)
                 }
 
                 HStack(spacing: 10) {
@@ -744,6 +745,7 @@ private struct SecuritySettingsSections: View {
                     Text(passwordFeedback)
                         .font(.system(size: 12.5))
                         .foregroundStyle(passwordIsSuccess ? .green : .red)
+                        .textSelection(.enabled)
                 }
 
                 HStack {

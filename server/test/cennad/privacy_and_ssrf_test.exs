@@ -240,5 +240,31 @@ defmodule Cennad.PrivacyAndSsrfTest do
       assert conn3.status == 429
       CennadWeb.Plugs.AuthRateLimiter.reset!()
     end
+
+    test "build_smtp_options configures verified TLS cacerts/depth/SNI for both port 465 SSL and port 587 STARTTLS" do
+      acc_465 = %Cennad.Mail.MailAccount{
+        smtp_host: "smtp.migadu.com",
+        smtp_port: 465,
+        encrypted_credentials: %{"username" => "u", "password" => "p"}
+      }
+
+      opts_465 = Cennad.SMTP.build_smtp_options(acc_465)
+      assert opts_465[:ssl] == true
+      assert opts_465[:tls] == :never
+      assert opts_465[:sockopts][:verify] == :verify_peer
+      assert is_list(opts_465[:sockopts][:cacerts]) and opts_465[:sockopts][:cacerts] != []
+      assert opts_465[:sockopts][:depth] == 5
+      assert opts_465[:sockopts][:server_name_indication] == ~c"smtp.migadu.com"
+
+      acc_587 = %{acc_465 | smtp_port: 587}
+      opts_587 = Cennad.SMTP.build_smtp_options(acc_587)
+      assert opts_587[:ssl] == false
+      assert opts_587[:tls] == :always
+      refute Keyword.has_key?(opts_587, :sockopts)
+      assert opts_587[:tls_options][:verify] == :verify_peer
+      assert opts_587[:tls_options][:depth] == 5
+      assert opts_587[:tls_options][:server_name_indication] == ~c"smtp.migadu.com"
+      assert is_list(opts_587[:tls_options][:cacerts]) and opts_587[:tls_options][:cacerts] != []
+    end
   end
 end

@@ -163,33 +163,49 @@ defmodule Cennad.SMTP do
   defp decode_outbound_attachments(_), do: {:error, :invalid_attachments}
 
   defp default_smtp_send(account, from_email, rcpts, raw_rfc5322) do
-    creds = account.encrypted_credentials
-    ssl? = account.smtp_port == 465
-
-    smtp_opts = [
-      relay: String.to_charlist(account.smtp_host),
-      port: account.smtp_port,
-      no_mx_lookups: true,
-      username: String.to_charlist(creds["username"]),
-      password: String.to_charlist(creds["password"]),
-      ssl: ssl?,
-      tls: if(ssl?, do: :never, else: :always),
-      auth: :always,
-      tls_options: [
-        verify: :verify_peer,
-        cacerts: :public_key.cacerts_get(),
-        customize_hostname_check: [
-          match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
-        ]
-      ]
-    ]
-
+    smtp_opts = build_smtp_options(account)
     envelope = {from_email, rcpts, raw_rfc5322}
 
     case :gen_smtp_client.send_blocking(envelope, smtp_opts) do
       receipt when is_binary(receipt) -> :ok
       {:error, type, detail} -> {:error, {type, detail}}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc false
+  @spec build_smtp_options(Mail.MailAccount.t()) :: keyword()
+  def build_smtp_options(%Mail.MailAccount{} = account) do
+    creds = account.encrypted_credentials || %{}
+    ssl? = account.smtp_port == 465
+    host_charlist = String.to_charlist(account.smtp_host)
+
+    tls_opts = [
+      verify: :verify_peer,
+      cacerts: :public_key.cacerts_get(),
+      depth: 5,
+      server_name_indication: host_charlist,
+      customize_hostname_check: [
+        match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+      ]
+    ]
+
+    base_opts = [
+      relay: host_charlist,
+      port: account.smtp_port,
+      no_mx_lookups: true,
+      username: String.to_charlist(creds["username"] || ""),
+      password: String.to_charlist(creds["password"] || ""),
+      ssl: ssl?,
+      tls: if(ssl?, do: :never, else: :always),
+      auth: :always,
+      tls_options: tls_opts
+    ]
+
+    if ssl? do
+      Keyword.put(base_opts, :sockopts, tls_opts)
+    else
+      base_opts
     end
   end
 

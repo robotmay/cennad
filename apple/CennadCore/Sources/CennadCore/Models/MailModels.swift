@@ -1234,12 +1234,17 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
             .filter { !$0.isEmpty }
     }
 
-    public var isMeaningfullyNonEmpty: Bool {
+    public func isMeaningfullyNonEmpty(ignoringSignature signature: String = "") -> Bool {
         let hasRcpts = !toRecipients.isEmpty || !ccRecipients.isEmpty || !bccRecipients.isEmpty
         let hasSubj = !subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let trimmedBody = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasBody = !trimmedBody.isEmpty && !trimmedBody.hasPrefix("-- ")
+        let trimmedSig = signature.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasBody = !trimmedBody.isEmpty && (trimmedSig.isEmpty || trimmedBody != trimmedSig)
         return hasRcpts || hasSubj || hasBody
+    }
+
+    public var isMeaningfullyNonEmpty: Bool {
+        isMeaningfullyNonEmpty(ignoringSignature: "")
     }
 }
 
