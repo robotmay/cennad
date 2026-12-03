@@ -46,27 +46,26 @@ defmodule Cennad.Ingest do
 
       persisted =
         uids
-        |> Enum.chunk_every(3)
+        |> Enum.chunk_every(8)
         |> Enum.flat_map(fn uid_batch ->
-          case Runtime.hydrate_messages(user_id, account_id, mailbox, uid_batch) do
+          case Runtime.hydrate_messages(
+                 user_id,
+                 account_id,
+                 mailbox,
+                 uid_batch,
+                 ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[]"],
+                 45_000
+               ) do
             {:ok, fetched_list} ->
-              Enum.flat_map(fetched_list, fn fetched ->
-                raw = get_in(fetched, [:bodies, "BODY[]"]) || ""
-
-                case ingest_single_raw(
-                       user_id,
-                       account,
-                       mailbox,
-                       eff_uid_val,
-                       fetched,
-                       raw,
-                       effective_ai_cfg,
-                       enqueue_retry?
-                     ) do
-                  {:ok, msg} -> [msg]
-                  _ -> []
-                end
-              end)
+              ingest_fetched_batch_concurrently(
+                user_id,
+                account,
+                mailbox,
+                eff_uid_val,
+                fetched_list,
+                effective_ai_cfg,
+                enqueue_retry?
+              )
 
             {:error, _} ->
               []
@@ -83,6 +82,30 @@ defmodule Cennad.Ingest do
       {:ok, persisted}
     else
       nil -> {:error, :account_not_found}
+    end
+  end
+
+  @doc """
+  Performs a full historical mailbox backfill for `account_id` on a dedicated background
+  IMAP connection (so `ImapCommandWorker` stays completely free for interactive UI actions),
+  seeding `trusted_contacts` from `Sent` first and ingesting all missing `INBOX` UIDs
+  newest-first with bounded concurrency.
+  """
+  @spec start_full_backfill(Ecto.UUID.t(), Ecto.UUID.t()) ::
+          {:ok, %{queued: boolean()}} | {:error, term()}
+  def start_full_backfill(user_id, account_id)
+      when is_binary(user_id) and is_binary(account_id) do
+    case Mail.get_mail_account(user_id, account_id) do
+      %Mail.MailAccount{} = account ->
+        {:ok, _pid} =
+          Runtime.async_in_user_tree(user_id, fn ->
+            run_dedicated_full_backfill(user_id, account)
+          end)
+
+        {:ok, %{queued: true}}
+
+      nil ->
+        {:error, :account_not_found}
     end
   end
 
@@ -190,7 +213,8 @@ defmodule Cennad.Ingest do
          fetched,
          raw,
          ai_cfg,
-         enqueue_retry?
+         enqueue_retry?,
+         allow_move_to_junk?
        ) do
     uid = fetched.uid
     mime = MIME.parse(raw)
@@ -259,7 +283,7 @@ defmodule Cennad.Ingest do
       end
 
     effective_mailbox =
-      if move_to_junk? and mailbox == "INBOX" do
+      if allow_move_to_junk? and move_to_junk? and mailbox == "INBOX" do
         case Runtime.move_messages(user_id, account.id, "INBOX", [uid], account.junk_mailbox) do
           {:ok, :ok} -> account.junk_mailbox
           _ -> mailbox
@@ -378,5 +402,172 @@ defmodule Cennad.Ingest do
 
   defp stringify_map(map) when is_map(map) do
     Jason.encode!(map) |> Jason.decode!()
+  end
+
+  defp ingest_fetched_batch_concurrently(
+         user_id,
+         account,
+         mailbox,
+         uid_validity,
+         fetched_list,
+         ai_cfg,
+         enqueue_retry?,
+         allow_move_to_junk? \\ true
+       ) do
+    fetched_list
+    |> Task.async_stream(
+      fn fetched ->
+        Process.flag(:sensitive, true)
+        raw = get_in(fetched, [:bodies, "BODY[]"]) || ""
+
+        ingest_single_raw(
+          user_id,
+          account,
+          mailbox,
+          uid_validity,
+          fetched,
+          raw,
+          ai_cfg,
+          enqueue_retry?,
+          allow_move_to_junk?
+        )
+      end,
+      max_concurrency: 6,
+      timeout: 60_000,
+      on_timeout: :kill_task
+    )
+    |> Enum.flat_map(fn
+      {:ok, {:ok, msg}} -> [msg]
+      _ -> []
+    end)
+  end
+
+  defp run_dedicated_full_backfill(user_id, %Mail.MailAccount{} = account) do
+    Process.flag(:sensitive, true)
+    creds = account.encrypted_credentials || %{}
+    transport = Application.get_env(:cennad, :imap_transport, Cennad.IMAP.Transport.SSL)
+
+    with {:ok, client} <-
+           Cennad.IMAP.Client.connect(
+             host: account.imap_host,
+             port: account.imap_port,
+             transport: transport,
+             timeout: 30_000
+           ) do
+      try do
+        with {:ok, client} <-
+               Cennad.IMAP.Client.login(client, creds["username"], creds["password"]) do
+          # 1. Seed trusted_contacts from recent Sent recipients for fast 0ms Personal recognition
+          client = maybe_seed_sent_contacts(user_id, account, client)
+
+          # 2. Discover all INBOX UIDs not yet ingested, sorted newest-first
+          with {:ok, client, info} <- Cennad.IMAP.Client.select(client, "INBOX"),
+               {:ok, client, all_uids} <- Cennad.IMAP.Client.uid_search(client, "ALL") do
+            uid_val = info.uid_validity || account.inbox_uid_validity || 1
+
+            existing_uids =
+              from(m in Message,
+                where: m.account_id == ^account.id and m.mailbox == "INBOX",
+                select: m.uid
+              )
+              |> Repo.all(user_id: user_id)
+              |> MapSet.new()
+
+            missing_desc =
+              all_uids
+              |> Enum.reject(&MapSet.member?(existing_uids, &1))
+              |> Enum.sort(:desc)
+
+            Phoenix.PubSub.broadcast(
+              Cennad.PubSub,
+              Runtime.user_topic(user_id),
+              {:sync_progress,
+               %{
+                 user_id: user_id,
+                 account_id: account.id,
+                 state: "backfilling",
+                 total: length(missing_desc)
+               }}
+            )
+
+            {final_client, total_synced} =
+              Enum.reduce(Enum.chunk_every(missing_desc, 8), {client, 0}, fn uid_batch,
+                                                                             {cur_client, count} ->
+                case Cennad.IMAP.Client.uid_fetch(
+                       cur_client,
+                       uid_batch,
+                       ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[]"]
+                     ) do
+                  {:ok, next_client, fetched_list} ->
+                    saved =
+                      ingest_fetched_batch_concurrently(
+                        user_id,
+                        account,
+                        "INBOX",
+                        uid_val,
+                        fetched_list,
+                        account.ai_config || %{},
+                        true,
+                        false
+                      )
+
+                    {next_client, count + length(saved)}
+
+                  {:error, _} ->
+                    {cur_client, count}
+                end
+              end)
+
+            _ = final_client
+
+            Phoenix.PubSub.broadcast(
+              Cennad.PubSub,
+              Runtime.user_topic(user_id),
+              {:sync_progress,
+               %{user_id: user_id, account_id: account.id, state: "idle", synced: total_synced}}
+            )
+          end
+        end
+      after
+        Cennad.IMAP.Client.close(client)
+      end
+    end
+  end
+
+  defp maybe_seed_sent_contacts(user_id, account, client) do
+    case Cennad.IMAP.Client.examine(client, account.sent_mailbox || "Sent") do
+      {:ok, client, _info} ->
+        case Cennad.IMAP.Client.uid_search(client, "ALL") do
+          {:ok, client, sent_uids} when sent_uids != [] ->
+            recent_sent = sent_uids |> Enum.sort() |> Enum.take(-200)
+
+            case Cennad.IMAP.Client.uid_fetch(client, recent_sent, ["UID", "BODY.PEEK[HEADER]"]) do
+              {:ok, client, items} ->
+                for item <- items do
+                  raw_hdr = get_in(item, [:bodies, "BODY[HEADER]"]) || ""
+                  parsed = MIME.parse(raw_hdr <> "\r\n\r\n")
+
+                  for entry <- (parsed.envelope.to || []) ++ (parsed.envelope.cc || []),
+                      is_binary(entry.address) and entry.address != "" do
+                    _ = Mail.trust_contact(user_id, entry.address, "sent")
+                  end
+                end
+
+                client
+
+              _ ->
+                client
+            end
+
+          {:ok, client, _} ->
+            client
+
+          _ ->
+            client
+        end
+
+      _ ->
+        client
+    end
   end
 end

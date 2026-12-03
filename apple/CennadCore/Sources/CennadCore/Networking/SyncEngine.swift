@@ -205,10 +205,10 @@ public final class SyncEngine {
             hasMore = delta.hasMore && !delta.messages.isEmpty
         }
 
-        // 4. Hydrate missing non-junk messages in fast 5-message micro-batches so large attachments
+        // 4. Hydrate missing non-junk messages in fast 12-message micro-batches so large attachments
         // never hit HTTP/IMAP timeouts, updating the UI progressively after each completed batch!
         while true {
-            let missingIds = try store.unhydratedNonJunkMessageIds(limit: 5)
+            let missingIds = try store.unhydratedNonJunkMessageIds(limit: 12)
             if missingIds.isEmpty { break }
             do {
                 let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
@@ -391,7 +391,33 @@ public final class SyncEngine {
 
     public func prefersPlainText(forSender rawAddress: String) -> Bool {
         let key = MailStore.normalizeSenderKey(rawAddress)
-        return senderPlainTextPreferences[key] ?? false
+        if let explicit = senderPlainTextPreferences[key] {
+            return explicit
+        }
+        return defaultMessageFormat == "plain"
+    }
+
+    public func clearAllSenderFormatPreferences() {
+        let existingKeys = Array(senderPlainTextPreferences.keys)
+        guard !existingKeys.isEmpty else { return }
+        senderPlainTextPreferences = [:]
+
+        guard let token = currentToken, let client = try? makeClient() else {
+            _ = try? store.clearAllSenderViewPreferences(queueOffline: true)
+            return
+        }
+
+        _ = try? store.clearAllSenderViewPreferences(queueOffline: false)
+        let removals = Dictionary(uniqueKeysWithValues: existingKeys.map { ($0, "default") })
+        Task {
+            do {
+                let synced = try await client.patchPreferences(token: token, senderFormats: removals)
+                try? self.store.applySyncedPreferences(synced)
+                self.reloadFromLocalStore()
+            } catch {
+                _ = try? self.store.clearAllSenderViewPreferences(queueOffline: true)
+            }
+        }
     }
 
     public func setPrefersPlainText(_ preferPlainText: Bool, forSender rawAddress: String) {
@@ -421,6 +447,94 @@ public final class SyncEngine {
 
     public func generalPreference(forKey key: String) -> String? {
         generalPreferences[key.trimmingCharacters(in: .whitespacesAndNewlines)]
+    }
+
+    // MARK: - Typed General Client Preferences (Encrypted Cross-Device Sync)
+
+    public var defaultMessageFormat: String {
+        get { generalPreference(forKey: "default_message_format") == "plain" ? "plain" : "html" }
+        set { setGeneralPreference(newValue == "plain" ? "plain" : "html", forKey: "default_message_format") }
+    }
+
+    public var remoteImagePolicy: String {
+        get { generalPreference(forKey: "remote_image_policy") == "auto_proxy" ? "auto_proxy" : "ask" }
+        set { setGeneralPreference(newValue == "auto_proxy" ? "auto_proxy" : "ask", forKey: "remote_image_policy") }
+    }
+
+    public var markReadBehavior: String {
+        get {
+            let v = generalPreference(forKey: "mark_read_behavior") ?? "immediately"
+            return ["immediately", "delay_2s", "manual"].contains(v) ? v : "immediately"
+        }
+        set {
+            let clean = ["immediately", "delay_2s", "manual"].contains(newValue) ? newValue : "immediately"
+            setGeneralPreference(clean, forKey: "mark_read_behavior")
+        }
+    }
+
+    public var readerTextSize: Int {
+        get {
+            if let raw = generalPreference(forKey: "reader_text_size"),
+               let n = Int(raw), [14, 16, 18, 20].contains(n) {
+                return n
+            }
+            return 16
+        }
+        set {
+            let clean = [14, 16, 18, 20].contains(newValue) ? newValue : 16
+            setGeneralPreference("\(clean)", forKey: "reader_text_size")
+        }
+    }
+
+    public var listPreviewLines: Int {
+        get {
+            if let raw = generalPreference(forKey: "list_preview_lines"),
+               let n = Int(raw), (0...3).contains(n) {
+                return n
+            }
+            return 2
+        }
+        set {
+            let clean = min(max(newValue, 0), 3)
+            setGeneralPreference("\(clean)", forKey: "list_preview_lines")
+        }
+    }
+
+    public var showSenderDomainHint: Bool {
+        get { (generalPreference(forKey: "show_sender_domain_hint") ?? "true") != "false" }
+        set { setGeneralPreference(newValue ? "true" : "false", forKey: "show_sender_domain_hint") }
+    }
+
+    public var attachmentAutoLoadLimitMB: Int {
+        get {
+            if let raw = generalPreference(forKey: "attachment_autoload_limit_mb"),
+               let n = Int(raw), [0, 5, 20].contains(n) {
+                return n
+            }
+            return 20
+        }
+        set {
+            let clean = [0, 5, 20].contains(newValue) ? newValue : 20
+            setGeneralPreference("\(clean)", forKey: "attachment_autoload_limit_mb")
+        }
+    }
+
+    public var defaultReplyMode: String {
+        get { generalPreference(forKey: "default_reply_mode") == "all" ? "all" : "sender" }
+        set { setGeneralPreference(newValue == "all" ? "all" : "sender", forKey: "default_reply_mode") }
+    }
+
+    public var quoteOriginalOnReply: Bool {
+        get { (generalPreference(forKey: "quote_original_on_reply") ?? "true") != "false" }
+        set { setGeneralPreference(newValue ? "true" : "false", forKey: "quote_original_on_reply") }
+    }
+
+    public var defaultSignature: String {
+        get { generalPreference(forKey: "default_signature") ?? "" }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            setGeneralPreference(trimmed.isEmpty ? nil : String(newValue.prefix(1500)), forKey: "default_signature")
+        }
     }
 
     public func setGeneralPreference(_ value: String?, forKey rawKey: String) {
@@ -501,6 +615,13 @@ public final class SyncEngine {
             selectedMessageId = nil
         }
         reloadFromLocalStore()
+    }
+
+    public func triggerAccountBackfill(accountId: String) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        try await client.backfillAccount(token: token, accountId: accountId)
+        scheduleInitialBackfillRefreshes()
     }
 
     private func scheduleInitialBackfillRefreshes() {

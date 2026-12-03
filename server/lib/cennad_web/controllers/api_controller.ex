@@ -316,6 +316,18 @@ defmodule CennadWeb.ApiController do
     end
   end
 
+  def backfill_account(conn, %{"id" => account_id}) do
+    user_id = conn.assigns.user_id
+
+    with {:ok, _} <- Ecto.UUID.cast(account_id),
+         {:ok, res} <- Ingest.start_full_backfill(user_id, account_id) do
+      conn |> put_status(:accepted) |> json(res)
+    else
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
   def list_categories(conn, _params) do
     categories = Mail.list_categories(conn.assigns.user_id) |> Enum.map(&serialize_category/1)
     json(conn, %{categories: categories})

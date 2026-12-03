@@ -78,7 +78,14 @@ defmodule Cennad.Vault do
   end
 
   defp secret_key_base! do
-    CennadWeb.Endpoint.config(:secret_key_base) ||
+    endpoint_skb =
+      try do
+        CennadWeb.Endpoint.config(:secret_key_base)
+      rescue
+        ArgumentError -> nil
+      end
+
+    endpoint_skb ||
       Application.get_env(:cennad, CennadWeb.Endpoint)[:secret_key_base] ||
       raise "Cennad.Vault requires :vault_key or Endpoint :secret_key_base to be configured"
   end

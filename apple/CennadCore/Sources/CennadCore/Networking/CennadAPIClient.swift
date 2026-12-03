@@ -201,6 +201,10 @@ public final class CennadAPIClient: Sendable {
         _ = try await rawRequest(method: "DELETE", path: "/api/v1/accounts/\(accountId)", token: token)
     }
 
+    public func backfillAccount(token: String, accountId: String) async throws {
+        _ = try await rawRequest(method: "POST", path: "/api/v1/accounts/\(accountId)/backfill", token: token)
+    }
+
     public struct CreateCategoryPayload: Encodable, Sendable {
         public let name: String
         public let icon: String

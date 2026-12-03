@@ -309,7 +309,15 @@ public struct ComposeMessageView: View {
         bccTokens = initialDraft.bccRecipients
         showCcBcc = !initialDraft.ccRecipients.isEmpty || !initialDraft.bccRecipients.isEmpty
         subject = initialDraft.subject
-        bodyText = initialDraft.bodyText
+
+        let sig = engine.defaultSignature.trimmingCharacters(in: .whitespacesAndNewlines)
+        if sig.isEmpty {
+            bodyText = initialDraft.bodyText
+        } else if initialDraft.bodyText.isEmpty {
+            bodyText = "\n\n-- \n\(sig)"
+        } else {
+            bodyText = "\n\n-- \n\(sig)\(initialDraft.bodyText)"
+        }
 
         DispatchQueue.main.async {
             focusedField = initialDraft.isReply ? .body : .to

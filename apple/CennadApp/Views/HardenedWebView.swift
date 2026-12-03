@@ -13,22 +13,26 @@ public struct HardenedWebView: View {
     public let sanitizedHTML: String
     public let resolvedProxyImages: [String: String]
     public let inlineImageAttachments: [InlineImageAttachment]
+    public let fontSizePx: Int
 
     public init(
         sanitizedHTML: String,
         resolvedProxyImages: [String: String] = [:],
-        inlineImageAttachments: [InlineImageAttachment] = []
+        inlineImageAttachments: [InlineImageAttachment] = [],
+        fontSizePx: Int = 16
     ) {
         self.sanitizedHTML = sanitizedHTML
         self.resolvedProxyImages = resolvedProxyImages
         self.inlineImageAttachments = inlineImageAttachments
+        self.fontSizePx = fontSizePx
     }
 
     private var wrappedHTML: String {
         HardenedHTMLBuilder.wrapSanitizedBody(
             sanitizedHTML,
             resolvedProxyDataURIs: resolvedProxyImages,
-            inlineImageAttachments: inlineImageAttachments
+            inlineImageAttachments: inlineImageAttachments,
+            fontSizePx: fontSizePx
         )
     }
 

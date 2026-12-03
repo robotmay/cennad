@@ -50,8 +50,10 @@ public enum HardenedHTMLBuilder {
     public static func wrapSanitizedBody(
         _ sanitizedHTML: String,
         resolvedProxyDataURIs: [String: String] = [:],
-        inlineImageAttachments: [InlineImageAttachment] = []
+        inlineImageAttachments: [InlineImageAttachment] = [],
+        fontSizePx: Int = 16
     ) -> String {
+        let clampedFontPx = min(max(fontSizePx, 12), 26)
         var body = sanitizedHTML
 
         for (token, dataURI) in resolvedProxyDataURIs where dataURI.hasPrefix("data:image/") && !dataURI.hasPrefix("data:image/svg") {
@@ -99,7 +101,7 @@ public enum HardenedHTMLBuilder {
               margin: 0;
               padding: 16px 20px;
               font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-              font-size: 16px;
+              font-size: \(clampedFontPx)px;
               line-height: 1.55;
               word-wrap: break-word;
               overflow-wrap: anywhere;

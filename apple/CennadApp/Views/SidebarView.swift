@@ -8,6 +8,9 @@ struct SidebarView: View {
     @Binding var editingAccount: MailAccountRecord?
     let onAddCategory: () -> Void
     let onComposeNew: () -> Void
+    #if os(iOS)
+    @State private var showingSettingsSheet: Bool = false
+    #endif
 
     var body: some View {
         List(selection: $selection) {
@@ -59,6 +62,9 @@ struct SidebarView: View {
                     .buttonStyle(.plain)
                     .help(account.lastError ?? account.emailAddress)
                     .contextMenu {
+                        Button("Fetch All Server Mail") {
+                            Task { try? await engine.triggerAccountBackfill(accountId: account.id) }
+                        }
                         Button("Edit IMAP Settings…") {
                             editingAccount = account
                         }
@@ -100,7 +106,13 @@ struct SidebarView: View {
         }
         #if os(iOS)
         .safeAreaInset(edge: .bottom) {
-            HStack {
+            HStack(spacing: 12) {
+                Button {
+                    showingSettingsSheet = true
+                } label: {
+                    Label("Settings", systemImage: "gearshape")
+                        .font(.caption)
+                }
                 if let email = engine.currentUser?.email {
                     Text(email)
                         .font(.caption)
@@ -116,6 +128,9 @@ struct SidebarView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .background(.bar)
+        }
+        .sheet(isPresented: $showingSettingsSheet) {
+            AppSettingsView(engine: engine)
         }
         #endif
     }

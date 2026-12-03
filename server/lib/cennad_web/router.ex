@@ -37,6 +37,7 @@ defmodule CennadWeb.Router do
     post "/accounts", ApiController, :create_account
     put "/accounts/:id", ApiController, :update_account
     delete "/accounts/:id", ApiController, :delete_account
+    post "/accounts/:id/backfill", ApiController, :backfill_account
 
     get "/categories", ApiController, :list_categories
     post "/categories", ApiController, :create_category

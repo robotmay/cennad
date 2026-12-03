@@ -31,7 +31,7 @@ defmodule Cennad.AiTriageAndLearningTest do
           sys = hd(payload["messages"])["content"]
           usr = List.last(payload["messages"])["content"]
 
-          if String.contains?(sys, "Personal Email Triage Playbook") do
+          if String.contains?(sys, "STRICT GROUNDING RULES") do
             %{
               model: payload["model"],
               choices: [

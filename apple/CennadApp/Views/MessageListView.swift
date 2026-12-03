@@ -11,6 +11,8 @@ struct MessageListView: View {
     let onCompose: (ComposeDraft) -> Void
     let onReclassify: (StoredMessage) -> Void
 
+    @State private var markReadTask: Task<Void, Never>?
+
     private var myAccountAddresses: Set<String> {
         Set(engine.accounts.map { $0.emailAddress.lowercased() })
     }
@@ -18,7 +20,11 @@ struct MessageListView: View {
     var body: some View {
         List(selection: $engine.selectedMessageId) {
             ForEach(engine.messages) { msg in
-                MessageRowView(message: msg)
+                MessageRowView(
+                    message: msg,
+                    previewLines: engine.listPreviewLines,
+                    showDomainHint: engine.showSenderDomainHint
+                )
                     .tag(msg.id)
                     .contextMenu {
                         messageContextMenu(for: msg)
@@ -69,9 +75,16 @@ struct MessageListView: View {
             engine.reloadFromLocalStore()
         }
         .onChange(of: engine.selectedMessageId) { _, newId in
+            markReadTask?.cancel()
             guard let newId else { return }
-            Task {
+            let behavior = engine.markReadBehavior
+            markReadTask = Task {
                 await engine.ensureMessageHydrated(newId)
+                guard behavior != "manual", !Task.isCancelled else { return }
+                if behavior == "delay_2s" {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled, engine.selectedMessageId == newId else { return }
+                }
                 if let msg = try? engine.store.getMessage(id: newId), msg.isUnread {
                     await engine.setRead(newId, read: true)
                 }
@@ -86,7 +99,7 @@ struct MessageListView: View {
             Task {
                 await engine.ensureMessageHydrated(msg.id)
                 let hydrated = (try? engine.store.getMessage(id: msg.id)) ?? msg
-                onCompose(.reply(to: hydrated))
+                onCompose(.reply(to: hydrated, includeQuote: engine.quoteOriginalOnReply))
             }
         } label: {
             Label("Reply", systemImage: "arrowshape.turn.up.left")
@@ -96,7 +109,7 @@ struct MessageListView: View {
             Task {
                 await engine.ensureMessageHydrated(msg.id)
                 let hydrated = (try? engine.store.getMessage(id: msg.id)) ?? msg
-                onCompose(.replyAll(to: hydrated, myAddresses: myAccountAddresses))
+                onCompose(.replyAll(to: hydrated, myAddresses: myAccountAddresses, includeQuote: engine.quoteOriginalOnReply))
             }
         } label: {
             Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
@@ -487,6 +500,8 @@ struct ReclassifyMessageSheet: View {
 
 private struct MessageRowView: View {
     let message: StoredMessage
+    var previewLines: Int = 2
+    var showDomainHint: Bool = true
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -563,12 +578,12 @@ private struct MessageRowView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
-            // Line 3: Blurb / Body excerpt (2 lines)
-            if !displayBlurb.isEmpty {
+            // Line 3: Blurb / Body excerpt
+            if previewLines > 0 && !displayBlurb.isEmpty {
                 Text(displayBlurb)
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(previewLines)
             }
         }
         .padding(.vertical, 6)
@@ -583,7 +598,8 @@ private struct MessageRowView: View {
     }
 
     private var senderDomainSubtitle: String? {
-        guard let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard showDomainHint,
+              let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !name.isEmpty,
               !message.fromDomain.isEmpty,
               !name.lowercased().contains(message.fromDomain.lowercased()) else {

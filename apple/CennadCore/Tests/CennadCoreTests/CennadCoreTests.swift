@@ -687,4 +687,85 @@ struct CennadCoreTests {
         #expect(aliceiOSEngine.generalPreference(forKey: "reader_density") == "comfortable")
         #expect(bobEngine.prefersPlainText(forSender: "digest@cymru.wales") == false)
     }
+
+    @Test("Typed general client settings: default format fallback, sender override reset, HTML font size, and reply quote option")
+    @MainActor
+    func typedGeneralClientSettingsBehavior() throws {
+        let store = try MailStore()
+        let creds = InMemoryCredentialStore()
+        let engine = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales")
+
+        // Default message format falls back when no per-sender override exists, while honoring explicit overrides
+        #expect(engine.defaultMessageFormat == "html")
+        #expect(engine.prefersPlainText(forSender: "news@shop.test") == false)
+
+        engine.defaultMessageFormat = "plain"
+        #expect(engine.prefersPlainText(forSender: "news@shop.test") == true)
+
+        engine.setPrefersPlainText(false, forSender: "news@shop.test")
+        #expect(engine.prefersPlainText(forSender: "news@shop.test") == false)
+
+        engine.clearAllSenderFormatPreferences()
+        #expect(engine.senderPlainTextPreferences.isEmpty)
+        #expect(engine.prefersPlainText(forSender: "news@shop.test") == true)
+
+        // Reader text size & HTML CSS font injection
+        engine.readerTextSize = 20
+        #expect(engine.readerTextSize == 20)
+        let htmlDoc = HardenedHTMLBuilder.wrapSanitizedBody("<p>Shwmae</p>", fontSizePx: engine.readerTextSize)
+        #expect(htmlDoc.contains("font-size: 20px;"))
+
+        // Appearance & Composing settings
+        engine.listPreviewLines = 0
+        engine.showSenderDomainHint = false
+        engine.defaultReplyMode = "all"
+        engine.quoteOriginalOnReply = false
+        engine.defaultSignature = "Cofion cynnes,\nRob"
+
+        #expect(engine.listPreviewLines == 0)
+        #expect(engine.showSenderDomainHint == false)
+        #expect(engine.defaultReplyMode == "all")
+        #expect(engine.quoteOriginalOnReply == false)
+        #expect(engine.defaultSignature == "Cofion cynnes,\nRob")
+
+        let sample = StoredMessage(
+            id: "m-quote-test",
+            accountId: "acc-1",
+            mailbox: "INBOX",
+            uid: 10,
+            uidValidity: 1,
+            threadKey: "<msg-10@test>",
+            subject: "Invoice",
+            fromName: "Supplier",
+            fromAddress: "billing@supplier.test",
+            fromDomain: "supplier.test",
+            preview: "Attached invoice",
+            flagsJSON: "[]",
+            envelopeJSON: "{}",
+            provenanceJSON: "{}",
+            unsubscribeJSON: nil,
+            categoryId: nil,
+            categorySlug: "transactional",
+            priority: "normal",
+            spamScore: 0.0,
+            triageStatus: "triaged",
+            aiModel: nil,
+            aiReasoning: nil,
+            trackerCount: 0,
+            hasAttachments: false,
+            syncSeq: 1,
+            receivedAt: Date(),
+            isHydrated: true,
+            textPlain: "Original body text here",
+            htmlSanitized: nil,
+            remoteImageCount: 0,
+            blockedBeaconCount: 0,
+            unwrappedLinkCount: 0,
+            attachmentsJSON: nil
+        )
+        let unquotedReply = ComposeDraft.reply(to: sample, includeQuote: false)
+        #expect(unquotedReply.bodyText.isEmpty)
+        let quotedReply = ComposeDraft.reply(to: sample, includeQuote: true)
+        #expect(quotedReply.bodyText.contains("> Original body text here"))
+    }
 }

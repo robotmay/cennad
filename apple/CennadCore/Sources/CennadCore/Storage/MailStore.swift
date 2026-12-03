@@ -271,6 +271,27 @@ public final class MailStore: Sendable {
         }
     }
 
+    @discardableResult
+    public func clearAllSenderViewPreferences(queueOffline: Bool = false) throws -> [String] {
+        try dbWriter.write { db in
+            let keys = try String.fetchAll(db, sql: "SELECT sender_address FROM sender_view_preferences")
+            try db.execute(sql: "DELETE FROM sender_view_preferences")
+
+            if queueOffline && !keys.isEmpty {
+                let removals = Dictionary(uniqueKeysWithValues: keys.map { ($0, "default") })
+                let patch: [String: [String: String]] = ["sender_formats": removals]
+                let data = try JSONEncoder().encode(patch)
+                let mut = PendingMutation(
+                    kind: "preferences",
+                    messageId: "sender:clear_all",
+                    payloadJSON: String(data: data, encoding: .utf8) ?? "{}"
+                )
+                try mut.insert(db)
+            }
+            return keys
+        }
+    }
+
     public func setGeneralPreference(_ value: String?, forKey rawKey: String, queueOffline: Bool = false) throws {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }

@@ -850,7 +850,7 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
         ComposeDraft(accountId: defaultAccountId, isReply: false)
     }
 
-    public static func reply(to message: StoredMessage) -> ComposeDraft {
+    public static func reply(to message: StoredMessage, includeQuote: Bool = true) -> ComposeDraft {
         let replyAddr: String = {
             if let rt = message.envelope?.replyTo.first?.address, !rt.isEmpty {
                 return rt
@@ -865,26 +865,36 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
             return "Re: \(message.subject)"
         }()
 
-        let senderLabel = message.fromName ?? message.fromAddress
-        let dateStr = message.envelope?.dateRaw ?? "earlier"
-        let quoted = message.readablePlainTextBody
-            .components(separatedBy: .newlines)
-            .map { "> \($0)" }
-            .joined(separator: "\n")
+        let replyBody: String
+        if includeQuote {
+            let senderLabel = message.fromName ?? message.fromAddress
+            let dateStr = message.envelope?.dateRaw ?? "earlier"
+            let quoted = message.readablePlainTextBody
+                .components(separatedBy: .newlines)
+                .map { "> \($0)" }
+                .joined(separator: "\n")
+            replyBody = "\n\nOn \(dateStr), \(senderLabel) wrote:\n\(quoted)"
+        } else {
+            replyBody = ""
+        }
 
         return ComposeDraft(
             accountId: message.accountId,
             toRecipients: [replyAddr],
             subject: replySubject,
-            bodyText: "\n\nOn \(dateStr), \(senderLabel) wrote:\n\(quoted)",
+            bodyText: replyBody,
             inReplyTo: message.threadKey,
             references: message.threadKey.map { [$0] } ?? [],
             isReply: true
         )
     }
 
-    public static func replyAll(to message: StoredMessage, myAddresses: Set<String> = []) -> ComposeDraft {
-        var draft = reply(to: message)
+    public static func replyAll(
+        to message: StoredMessage,
+        myAddresses: Set<String> = [],
+        includeQuote: Bool = true
+    ) -> ComposeDraft {
+        var draft = reply(to: message, includeQuote: includeQuote)
         let excluded = Set(myAddresses.map { $0.lowercased() } + draft.toRecipients.map { $0.lowercased() })
         var extras: [String] = []
         var seen = excluded

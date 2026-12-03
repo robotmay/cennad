@@ -69,26 +69,28 @@ defmodule Cennad.AI.OpenAICompatible do
     model = Map.get(config, :distill_model, @default_distill_model)
 
     system_prompt = """
-    You synthesize a concise, high-precision Personal Email Triage Playbook (max 500 words, Markdown bullets)
-    for a privacy-conscious software developer.
+    You synthesize a concise, factual Inbox Sorting Guide (Markdown bullets) strictly from the user's
+    actual recorded sorting decisions and observed mailbox messages in the JSON input.
 
-    CRITICAL RULES:
-    - Contrast JUNK examples against KEEP/SENT examples so you NEVER over-block legitimate developer services
-      (e.g., App Store Connect, GitHub, hosting alerts, real peers/clients).
-    - Keep category and priority overrides scoped to the email's specific subject/body topic — NEVER assume
-      all emails from the same provider domain share the same priority or category (e.g., a routine monthly
-      invoice vs. an urgent security or failed-payment alert from the same sender).
-    - Identify concrete structural & intent patterns of unwanted mail (such as unsolicited app development agencies,
-      B2B cold outreach, burner domains, fake Re: prefixes, SEO/lead-gen pitches).
-    - Output ONLY the clean Markdown sorting rules with no preamble.
+    STRICT GROUNDING RULES:
+    - ONLY reference senders, domains, services, and email topics that appear verbatim in `manual_rules`,
+      `junk_examples`, `keep_examples`, or `observed_messages`.
+    - NEVER invent, assume, or mention any external service, company, or user persona that is not explicitly
+      present in the input JSON.
+    - Preserve any explicit `manual_rules` written by the user.
+    - Keep category and priority rules scoped to the email's specific subject/body topic — NEVER assume
+      all emails from the same provider domain share the same priority or category.
+    - If there are only a few examples, return ONLY the short factual bullets supported by those exact items;
+      never pad the guide with generic or hypothetical rules.
+    - Output ONLY clean Markdown bullets with no preamble.
     """
 
     user_prompt =
       Jason.encode!(%{
-        previous_playbook: bundle[:previous_markdown],
+        manual_rules: bundle[:previous_markdown],
         junk_examples: bundle[:junk_summaries] || [],
         keep_examples: bundle[:keep_summaries] || [],
-        trusted_domains_sample: bundle[:trusted_domains] || []
+        observed_messages: bundle[:observed_summaries] || []
       })
 
     payload = %{
@@ -134,7 +136,7 @@ defmodule Cennad.AI.OpenAICompatible do
     - "spam_score": float between 0.0 (definitely legitimate) and 1.0 (definitely spam / unsolicited outreach)
     - "reasoning": one concise sentence explaining why
 
-    Treat unsolicited B2B sales pitches, cold "app developer" / outsourcing pitches, SEO/marketing outreach,
+    Treat unsolicited B2B sales pitches, cold agency/outsourcing outreach, SEO/lead-gen pitches,
     spoofed senders, and burner-domain sales sequences as `quarantine` with high `spam_score`, even when SPF/DKIM pass.
     Past user decisions and Sorting Guide examples apply to emails with a matching subject/body topic — never assume
     every email from the same provider domain shares the same priority or category (e.g., a routine receipt marked

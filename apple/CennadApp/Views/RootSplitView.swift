@@ -89,7 +89,13 @@ public struct RootSplitView: View {
                                     engine: engine,
                                     message: selected,
                                     onReply: { msg in
-                                        triggerCompose(.reply(to: msg))
+                                        let quote = engine.quoteOriginalOnReply
+                                        if engine.defaultReplyMode == "all" {
+                                            let myAddrs = Set(engine.accounts.map { $0.emailAddress.lowercased() })
+                                            triggerCompose(.replyAll(to: msg, myAddresses: myAddrs, includeQuote: quote))
+                                        } else {
+                                            triggerCompose(.reply(to: msg, includeQuote: quote))
+                                        }
                                     },
                                     onReclassify: { msg in
                                         correctingMessage = msg

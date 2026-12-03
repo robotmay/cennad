@@ -179,31 +179,55 @@ defmodule Cennad.Triage do
       from(te in TriageExample, order_by: [desc: te.inserted_at], limit: 60)
       |> Repo.all(user_id: user_id)
 
-    junk_summaries =
-      examples |> Enum.filter(&(&1.verdict == "junk")) |> Enum.map(& &1.encrypted_summary)
+    cats_by_id = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1.name})
 
-    keep_summaries =
-      examples |> Enum.filter(&(&1.verdict == "keep")) |> Enum.map(& &1.encrypted_summary)
+    observed_summaries =
+      from(m in Cennad.Mail.Message, order_by: [desc: m.internal_date], limit: 40)
+      |> Repo.all(user_id: user_id)
+      |> Enum.map(fn m ->
+        env = m.encrypted_envelope || %{}
+        cat_name = Map.get(cats_by_id, m.category_id, "Inbox")
 
-    bundle = %{
-      previous_markdown: previous && previous.encrypted_markdown,
-      junk_summaries: junk_summaries,
-      keep_summaries: keep_summaries
-    }
+        "category=#{cat_name} priority=#{m.priority} from=#{env["from_address"]} subject=#{env["subject"]}"
+      end)
 
-    with {:ok, %{markdown: markdown, model_used: model}} <-
-           provider.distill_playbook(bundle, config) do
-      next_ver = if previous, do: previous.version + 1, else: 1
+    if examples == [] and observed_summaries == [] do
+      {:error, :insufficient_history}
+    else
+      junk_summaries =
+        examples |> Enum.filter(&(&1.verdict == "junk")) |> Enum.map(& &1.encrypted_summary)
 
-      %TriagePlaybook{}
-      |> TriagePlaybook.changeset(%{
-        user_id: user_id,
-        version: next_ver,
-        encrypted_markdown: markdown,
-        overrides_since_distill: 0,
-        distilled_by_model: model
-      })
-      |> Repo.insert(user_id: user_id)
+      keep_summaries =
+        examples |> Enum.filter(&(&1.verdict == "keep")) |> Enum.map(& &1.encrypted_summary)
+
+      preserved_manual =
+        if previous && previous.distilled_by_model in ["manual_rule", "user_edited"] do
+          previous.encrypted_markdown
+        else
+          nil
+        end
+
+      bundle = %{
+        previous_markdown: preserved_manual,
+        junk_summaries: junk_summaries,
+        keep_summaries: keep_summaries,
+        observed_summaries: observed_summaries
+      }
+
+      with {:ok, %{markdown: markdown, model_used: model}} <-
+             provider.distill_playbook(bundle, config) do
+        next_ver = if previous, do: previous.version + 1, else: 1
+
+        %TriagePlaybook{}
+        |> TriagePlaybook.changeset(%{
+          user_id: user_id,
+          version: next_ver,
+          encrypted_markdown: markdown,
+          overrides_since_distill: 0,
+          distilled_by_model: model
+        })
+        |> Repo.insert(user_id: user_id)
+      end
     end
   end
 

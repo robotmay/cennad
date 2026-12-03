@@ -40,6 +40,10 @@ struct CennadApp: App {
             ComposeDraft.newMessage(defaultAccountId: engine.accounts.first?.id)
         }
         .defaultSize(width: 680, height: 540)
+
+        Settings {
+            AppSettingsView(engine: engine)
+        }
         #endif
     }
 

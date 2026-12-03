@@ -71,7 +71,7 @@ struct MessageReaderView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 20) {
                             Text(plainBodyDisplayText)
-                                .font(.system(size: 15.5))
+                                .font(.system(size: CGFloat(engine.readerTextSize)))
                                 .lineSpacing(4)
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -96,6 +96,13 @@ struct MessageReaderView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .quickLookPreview($quickLookURL)
+        .task(id: "\(message.id)-\(engine.remoteImagePolicy)-\(message.isHydrated)-\(showingPlainText)") {
+            guard engine.remoteImagePolicy == "auto_proxy",
+                  message.isHydrated,
+                  message.remoteImageCount > 0,
+                  !showingPlainText else { return }
+            await engine.loadRemoteImages(for: message.id)
+        }
         .onDisappear {
             quickLookURL = nil
             MailStore.purgeQuickLookTempFiles()
@@ -105,9 +112,12 @@ struct MessageReaderView: View {
                 Button {
                     onReply(message)
                 } label: {
-                    Label("Reply", systemImage: "arrowshape.turn.up.left")
+                    Label(
+                        engine.defaultReplyMode == "all" ? "Reply All" : "Reply",
+                        systemImage: engine.defaultReplyMode == "all" ? "arrowshape.turn.up.left.2" : "arrowshape.turn.up.left"
+                    )
                 }
-                .help("Reply to Sender (⌘R)")
+                .help(engine.defaultReplyMode == "all" ? "Reply All (⌘R)" : "Reply to Sender (⌘R)")
                 .keyboardShortcut("r", modifiers: [.command])
 
                 Button {
@@ -178,7 +188,8 @@ struct MessageReaderView: View {
     private func htmlReaderWithAttachments(html: String) -> some View {
         let webView = HardenedWebView(
             sanitizedHTML: html,
-            resolvedProxyImages: resolvedImages
+            resolvedProxyImages: resolvedImages,
+            fontSizePx: engine.readerTextSize
         )
 
         if message.attachments.isEmpty {
@@ -697,8 +708,6 @@ private struct InlineAttachmentCard: View {
     @State private var prepared: PreparedAttachment?
     @State private var isLoading: Bool = false
 
-    private static let maxAutoLoadBytes = 20 * 1024 * 1024
-
     private var cacheKey: String {
         SyncEngine.attachmentCacheKey(messageId: messageId, partId: attachment.partId)
     }
@@ -769,9 +778,10 @@ private struct InlineAttachmentCard: View {
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 1)
         }
-        .task(id: cacheKey) {
+        .task(id: "\(cacheKey)-\(engine.attachmentAutoLoadLimitMB)") {
             prepared = nil
-            guard attachment.sizeBytes <= Self.maxAutoLoadBytes else { return }
+            let limitBytes = engine.attachmentAutoLoadLimitMB * 1024 * 1024
+            guard limitBytes > 0 && attachment.sizeBytes <= limitBytes else { return }
             // Yield briefly if not already cached so message selection & HTML layout render instantaneously
             let alreadyCached = await engine.cachedAttachmentBytes(messageId: messageId, partId: attachment.partId) != nil
             await fetchAndDecodeOffMainThread(delayMs: alreadyCached ? 0 : 120)

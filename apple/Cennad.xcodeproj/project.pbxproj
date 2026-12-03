@@ -9,6 +9,8 @@
 /* Begin PBXBuildFile section */
 		035FC9A8DF01EEF7BBDD9F80 /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A792A5A7FBDA9B25351153BD /* SidebarView.swift */; };
 		045BF86928750CD8C64F8640 /* MessageListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9334E0E6DF3436FD048F5C8C /* MessageListView.swift */; };
+		0FA60979E9E888F6984C72BA /* AppSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE190A9287A71F08DCD6DE8F /* AppSettingsView.swift */; };
+		184A819FD604CA3EE13BD99E /* AppSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE190A9287A71F08DCD6DE8F /* AppSettingsView.swift */; };
 		1907E6244BEF9AAC291E99DA /* PrivacyDashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74536814BF93221252040CAD /* PrivacyDashboardView.swift */; };
 		2F78E2820CC56DE304905EFD /* RootSplitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5D4DD6943E7B608CE07A865 /* RootSplitView.swift */; };
 		3C306FED99CD72948E191618 /* TriageStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2253B4F3F2431A6A7A20BB /* TriageStudioView.swift */; };
@@ -91,6 +93,7 @@
 		A96276EDDAB7F93A457D620D /* ComposeSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposeSheetView.swift; sourceTree = "<group>"; };
 		B9E12618F33C1A9B5AC00E60 /* CennadCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = CennadCore; path = CennadCore; sourceTree = SOURCE_ROOT; };
 		CC2253B4F3F2431A6A7A20BB /* TriageStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TriageStudioView.swift; sourceTree = "<group>"; };
+		CE190A9287A71F08DCD6DE8F /* AppSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettingsView.swift; sourceTree = "<group>"; };
 		E5D4DD6943E7B608CE07A865 /* RootSplitView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootSplitView.swift; sourceTree = "<group>"; };
 		FFEF23DCDBD4029A2C8C6F83 /* CennadApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CennadApp.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -127,6 +130,7 @@
 			isa = PBXGroup;
 			children = (
 				5EB010EC4E5D2BFB70677DE0 /* AccountSetupView.swift */,
+				CE190A9287A71F08DCD6DE8F /* AppSettingsView.swift */,
 				A96276EDDAB7F93A457D620D /* ComposeSheetView.swift */,
 				A20F5245FEB37E7D6BEE8134 /* HardenedWebView.swift */,
 				9334E0E6DF3436FD048F5C8C /* MessageListView.swift */,
@@ -301,6 +305,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				4EC5A0A82066CCE252B7378A /* AccountSetupView.swift in Sources */,
+				0FA60979E9E888F6984C72BA /* AppSettingsView.swift in Sources */,
 				A8F55A387C5E0A4665163C01 /* CennadApp.swift in Sources */,
 				C5EC737225C07672D224496E /* ComposeSheetView.swift in Sources */,
 				5A0B6408060F6D1F22FCCA01 /* HardenedWebView.swift in Sources */,
@@ -318,6 +323,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				8E31ED1DEDB2441D87538764 /* AccountSetupView.swift in Sources */,
+				184A819FD604CA3EE13BD99E /* AppSettingsView.swift in Sources */,
 				B25B6B06C86116C472CE9062 /* CennadApp.swift in Sources */,
 				F9DA61EA388B56132ADFAB88 /* ComposeSheetView.swift in Sources */,
 				5294A42DD2AF8E5A6F8C39A7 /* HardenedWebView.swift in Sources */,
