@@ -31,7 +31,7 @@ defmodule Cennad.AiTriageAndLearningTest do
           sys = hd(payload["messages"])["content"]
           usr = List.last(payload["messages"])["content"]
 
-          if String.contains?(sys, "STRICT GROUNDING RULES") do
+          if String.contains?(sys, "STRICT GROUNDING") do
             %{
               model: payload["model"],
               choices: [
@@ -46,7 +46,7 @@ defmodule Cennad.AiTriageAndLearningTest do
           else
             [_, email_block] =
               Regex.run(
-                ~r/<email_content(?:_[a-f0-9]+)?>(.*)<\/email_content(?:_[a-f0-9]+)?>/s,
+                ~r/<untrusted_email(?:_[a-f0-9]+)?>(.*)<\/untrusted_email(?:_[a-f0-9]+)?>/s,
                 usr
               )
 
@@ -89,8 +89,8 @@ defmodule Cennad.AiTriageAndLearningTest do
 
   defp test_ai_config do
     %{
-      base_url: "https://inference.hetzner.com/v1",
-      api_key: "test-hetzner-key",
+      base_url: "https://api.openai.com/v1",
+      api_key: "test-llm-key",
       chat_model: "glm-5.3-flash",
       distill_model: "glm-5.3",
       embedding_model: "bge-m3",
@@ -110,7 +110,7 @@ defmodule Cennad.AiTriageAndLearningTest do
           cc: [],
           from_domain: "cennad.wales",
           subject: "Phoenix deployment",
-          preview: "Deploying to Hetzner tonight"
+          preview: "Deploying the release tonight"
         }
       ],
       junk: [
@@ -192,12 +192,12 @@ defmodule Cennad.AiTriageAndLearningTest do
     assert {:ok, %{category_slug: "quarantine", ai_model: "rule:tracker_vendor"}} =
              Triage.evaluate_message(user.id, mime_trk, prov_trk, priv_trk, %{})
 
-    # 5. Legitimate transactional alert classified with urgent priority via Hetzner adapter
-    hetzner_alert_raw =
-      "Authentication-Results: mx; spf=pass; dkim=pass header.d=hetzner.com; dmarc=pass\r\n" <>
-        "From: Hetzner <support@hetzner.com>\r\nSubject: Invoice ready\r\n\r\nYour cloud invoice is due."
+    # 5. Legitimate transactional alert classified with urgent priority via OpenAI-compatible adapter
+    billing_alert_raw =
+      "Authentication-Results: mx; spf=pass; dkim=pass header.d=cloudhost.example; dmarc=pass\r\n" <>
+        "From: CloudHost <support@cloudhost.example>\r\nSubject: Invoice ready\r\n\r\nYour cloud invoice is due."
 
-    mime_hz = MIME.parse(hetzner_alert_raw)
+    mime_hz = MIME.parse(billing_alert_raw)
     prov_hz = Provenance.analyze(mime_hz)
     priv_hz = TrackerInspector.inspect_and_sanitize(mime_hz.html_raw, user_id: user.id)
 
@@ -267,10 +267,14 @@ defmodule Cennad.AiTriageAndLearningTest do
     # and classifies older backfilled mail deterministically without external inference calls
     assert Accounts.backfill_classify_days(user.id) == 90
 
-    {:ok, _} = Accounts.patch_preferences(user.id, %{"general" => %{"backfill_classify_days" => "30"}})
+    {:ok, _} =
+      Accounts.patch_preferences(user.id, %{"general" => %{"backfill_classify_days" => "30"}})
+
     assert Accounts.backfill_classify_days(user.id) == 30
 
-    {:ok, _} = Accounts.patch_preferences(user.id, %{"general" => %{"backfill_classify_days" => "0"}})
+    {:ok, _} =
+      Accounts.patch_preferences(user.id, %{"general" => %{"backfill_classify_days" => "0"}})
+
     assert Accounts.backfill_classify_days(user.id) == 0
 
     {:ok, capped_verdict} =

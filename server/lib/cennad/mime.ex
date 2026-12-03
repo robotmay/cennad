@@ -51,7 +51,41 @@ defmodule Cennad.MIME do
         list -> Enum.join(list, "\n")
       end
 
-    text_plain = resolve_effective_plain_text(raw_text_plain, html_raw)
+    smuggled_headers =
+      decode_unicode_tag_smuggling(
+        (first_header(header_map, "subject") || "") <>
+          " " <> (first_header(header_map, "from") || "")
+      )
+
+    smuggled_plain = decode_unicode_tag_smuggling(raw_text_plain || "")
+    smuggled_html = decode_unicode_tag_smuggling(html_raw || "")
+    hidden_html_text = if is_binary(html_raw), do: extract_hidden_html_text(html_raw), else: ""
+
+    hidden_text =
+      [hidden_html_text, smuggled_headers, smuggled_plain, smuggled_html]
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    html_visible_text =
+      if is_binary(html_raw) and String.trim(html_raw) != "" do
+        html_to_plain_text(html_raw)
+      else
+        nil
+      end
+
+    clean_raw_plain =
+      if is_binary(raw_text_plain) do
+        raw_text_plain |> strip_invisible_unicode() |> String.trim()
+      else
+        nil
+      end
+
+    text_plain =
+      case resolve_effective_plain_text(raw_text_plain, html_raw) do
+        bin when is_binary(bin) -> strip_invisible_unicode(bin)
+        nil -> nil
+      end
 
     envelope = build_envelope(header_map, text_plain, html_raw)
 
@@ -60,6 +94,9 @@ defmodule Cennad.MIME do
       header_map: header_map,
       envelope: envelope,
       text_plain: text_plain,
+      raw_text_plain: clean_raw_plain,
+      html_visible_text: html_visible_text,
+      hidden_text: hidden_text,
       html_raw: html_raw,
       inline_cids: inline_cids,
       attachments: attachments,
@@ -576,9 +613,15 @@ defmodule Cennad.MIME do
 
     preview = build_preview(text_plain, html_raw)
 
+    clean_from_name =
+      case primary_from.name do
+        n when is_binary(n) -> n |> strip_invisible_unicode() |> String.trim()
+        _ -> nil
+      end
+
     %{
       subject: subject,
-      from_name: primary_from.name,
+      from_name: if(clean_from_name == "", do: nil, else: clean_from_name),
       from_address: primary_from.address,
       from_domain: primary_from.domain,
       sender: List.first(sender_addrs),
@@ -638,44 +681,37 @@ defmodule Cennad.MIME do
     end
   end
 
+  @non_visible_tags ~w(style script title noscript xml svg head template iframe object embed)
+  @block_tags ~w(p div tr h1 h2 h3 h4 h5 h6 blockquote section article header footer ul ol table)
+
   @doc """
-  Extracts full, structured plain text from an HTML body (preserving paragraph/line breaks
-  and stripping comments + `<style>`/`<script>`/`<title>`/`<head>` blocks without truncating length).
+  Extracts full, structured visible plain text from an HTML body (preserving paragraph/line breaks
+  while stripping comments, `<style>`/`<script>`/`<head>`/`<template>`, CSS-hidden elements such as
+  `display:none` / `visibility:hidden` / `font-size:0` / `opacity:0` / off-screen traps, and
+  invisible Unicode smuggling characters).
   """
   @spec html_to_plain_text(String.t()) :: String.t()
   def html_to_plain_text(html_raw) when is_binary(html_raw) do
     cleaned_html =
       html_raw
       |> String.replace(~r/<!--[\s\S]*?-->/, "")
-      |> strip_paired_non_visible_tags([
-        "style",
-        "script",
-        "title",
-        "noscript",
-        "xml",
-        "svg",
-        "head"
-      ])
-      |> String.replace(~r/<br\s*\/?>/i, "\n")
-      |> String.replace(~r/<li\b[^>]*>/i, "\n• ")
-      |> String.replace(~r/<\/(?:td|th)>/i, "  ")
-      |> String.replace(
-        ~r/<\/(?:p|div|tr|h[1-6]|blockquote|section|article|header|footer|ul|ol|table)>/i,
-        "\n\n"
-      )
+      |> strip_paired_non_visible_tags(@non_visible_tags)
 
     raw_text =
       case Floki.parse_document(cleaned_html) do
         {:ok, tree} ->
           tree
-          |> Floki.filter_out("style, script, title, noscript, xml, svg, head")
-          |> Floki.text()
+          |> prune_hidden_dom_nodes()
+          |> dom_nodes_to_text()
 
         _ ->
-          String.replace(cleaned_html, ~r/<[^>]+>/, "")
+          cleaned_html
+          |> String.replace(~r/<br\s*\/?>/i, "\n")
+          |> String.replace(~r/<[^>]+>/, " ")
       end
 
     raw_text
+    |> strip_invisible_unicode()
     |> String.replace("\r\n", "\n")
     |> String.replace("\r", "\n")
     |> String.split("\n")
@@ -684,6 +720,189 @@ defmodule Cennad.MIME do
     |> String.replace(~r/\n{3,}/, "\n\n")
     |> String.trim()
   end
+
+  @doc """
+  Extracts text placed inside hidden HTML/CSS subtrees (`display:none`, `visibility:hidden`,
+  `opacity:0`, `font-size:0`/`1px`, `color:transparent`, `hidden`, `aria-hidden="true"`,
+  off-screen negative offsets) so adversarial prompt-injection forensics can inspect hidden text
+  without ever feeding it into the visible email representation.
+  """
+  @spec extract_hidden_html_text(String.t()) :: String.t()
+  def extract_hidden_html_text(html_raw) when is_binary(html_raw) do
+    cleaned_html =
+      html_raw
+      |> String.replace(~r/<!--[\s\S]*?-->/, "")
+      |> strip_paired_non_visible_tags(~w(style script title xml svg head))
+
+    case Floki.parse_document(cleaned_html) do
+      {:ok, tree} ->
+        tree
+        |> collect_hidden_dom_text()
+        |> Enum.join(" ")
+        |> strip_invisible_unicode()
+        |> String.replace(~r/\s+/, " ")
+        |> String.trim()
+
+      _ ->
+        ""
+    end
+  end
+
+  @doc """
+  Strips invisible Unicode characters commonly abused for LLM prompt smuggling, keyword splitting,
+  and right-to-left display spoofing (Unicode Tags `U+E0000..U+E007F`, BiDi overrides
+  `U+202A..U+202E` & `U+2066..U+2069`, zero-width spaces/joiners `U+200B..U+200F` & `U+2060..U+2064`,
+  BOM `U+FEFF`, and soft hyphens `U+00AD`).
+  """
+  @spec strip_invisible_unicode(String.t()) :: String.t()
+  def strip_invisible_unicode(text) when is_binary(text) do
+    text
+    |> String.to_charlist()
+    |> Enum.reject(&invisible_smuggling_codepoint?/1)
+    |> List.to_string()
+  end
+
+  @doc """
+  Decodes hidden ASCII instructions smuggled via Unicode Tag characters (`U+E0020..U+E007E`).
+  """
+  @spec decode_unicode_tag_smuggling(String.t()) :: String.t()
+  def decode_unicode_tag_smuggling(text) when is_binary(text) do
+    text
+    |> String.to_charlist()
+    |> Enum.flat_map(fn cp ->
+      if cp >= 0xE0020 and cp <= 0xE007E, do: [cp - 0xE0000], else: []
+    end)
+    |> List.to_string()
+    |> String.trim()
+  end
+
+  defp invisible_smuggling_codepoint?(cp) do
+    cp == 0x00AD or
+      cp == 0x034F or
+      cp == 0x061C or
+      (cp >= 0x200B and cp <= 0x200F) or
+      (cp >= 0x202A and cp <= 0x202E) or
+      (cp >= 0x2060 and cp <= 0x2069) or
+      cp == 0xFEFF or
+      (cp >= 0xFFF9 and cp <= 0xFFFB) or
+      (cp >= 0xE0000 and cp <= 0xE007F)
+  end
+
+  defp prune_hidden_dom_nodes(nodes) when is_list(nodes) do
+    Enum.flat_map(nodes, fn
+      {:comment, _} ->
+        []
+
+      {:pi, _, _} ->
+        []
+
+      {tag, attrs, children} when is_binary(tag) ->
+        down_tag = String.downcase(tag)
+
+        if down_tag in @non_visible_tags or hidden_dom_element?(down_tag, attrs) do
+          []
+        else
+          [{down_tag, attrs, prune_hidden_dom_nodes(children)}]
+        end
+
+      text when is_binary(text) ->
+        [text]
+
+      _ ->
+        []
+    end)
+  end
+
+  defp collect_hidden_dom_text(nodes) when is_list(nodes) do
+    Enum.flat_map(nodes, fn
+      {tag, attrs, children} when is_binary(tag) ->
+        down_tag = String.downcase(tag)
+
+        cond do
+          down_tag in ~w(style script title xml svg head) ->
+            []
+
+          down_tag == "template" or hidden_dom_element?(down_tag, attrs) ->
+            [Floki.text({down_tag, attrs, children})]
+
+          true ->
+            collect_hidden_dom_text(children)
+        end
+
+      _ ->
+        []
+    end)
+  end
+
+  defp hidden_dom_element?(down_tag, attrs) when is_list(attrs) do
+    attr_map =
+      Enum.reduce(attrs, %{}, fn
+        {k, v}, acc -> Map.put(acc, String.downcase(to_string(k)), to_string(v))
+        _, acc -> acc
+      end)
+
+    has_hidden_attr? = Map.has_key?(attr_map, "hidden")
+
+    aria_hidden? =
+      case Map.get(attr_map, "aria-hidden") do
+        v when is_binary(v) -> String.downcase(String.trim(v)) == "true"
+        _ -> false
+      end
+
+    hidden_input? =
+      down_tag == "input" and
+        String.downcase(String.trim(Map.get(attr_map, "type", ""))) == "hidden"
+
+    css_hidden? =
+      case Map.get(attr_map, "style") do
+        style when is_binary(style) and style != "" -> css_hides_element?(style)
+        _ -> false
+      end
+
+    has_hidden_attr? or aria_hidden? or hidden_input? or css_hidden?
+  end
+
+  defp css_hides_element?(style) when is_binary(style) do
+    s = String.downcase(style)
+
+    Regex.match?(~r/(?:^|;)\s*display\s*:\s*none\b/, s) or
+      Regex.match?(~r/(?:^|;)\s*visibility\s*:\s*(?:hidden|collapse)\b/, s) or
+      Regex.match?(~r/(?:^|;)\s*opacity\s*:\s*0(?:\.0+)?(?:\s*!important)?\s*(?:;|$)/, s) or
+      Regex.match?(
+        ~r/(?:^|;)\s*font-size\s*:\s*(?:0(?:\.0+)?(?:px|pt|em|rem|%)?|1px)(?:\s*!important)?\s*(?:;|$)/,
+        s
+      ) or
+      Regex.match?(~r/(?:^|;)\s*color\s*:\s*transparent\b/, s) or
+      Regex.match?(
+        ~r/(?:^|;)\s*max-height\s*:\s*0(?:\.0+)?(?:px)?(?:\s*!important)?\s*(?:;|$)/,
+        s
+      ) or
+      (Regex.match?(~r/(?:^|;)\s*overflow\s*:\s*hidden\b/, s) and
+         Regex.match?(
+           ~r/(?:^|;)\s*(?:height|width)\s*:\s*0(?:\.0+)?(?:px)?(?:\s*!important)?\s*(?:;|$)/,
+           s
+         )) or
+      Regex.match?(~r/(?:^|;)\s*(?:left|top|text-indent)\s*:\s*-\d{3,}(?:px|em|rem|vw|vh)\b/, s)
+  end
+
+  defp dom_nodes_to_text(nodes) when is_list(nodes) do
+    Enum.map_join(nodes, "", &dom_node_to_text/1)
+  end
+
+  defp dom_node_to_text(text) when is_binary(text), do: text
+  defp dom_node_to_text({"br", _, _}), do: "\n"
+  defp dom_node_to_text({"li", _, children}), do: "\n• " <> dom_nodes_to_text(children)
+
+  defp dom_node_to_text({cell, _, children}) when cell in ["td", "th"],
+    do: dom_nodes_to_text(children) <> "  "
+
+  defp dom_node_to_text({tag, _, children}) when tag in @block_tags,
+    do: dom_nodes_to_text(children) <> "\n\n"
+
+  defp dom_node_to_text({_tag, _, children}) when is_list(children),
+    do: dom_nodes_to_text(children)
+
+  defp dom_node_to_text(_), do: ""
 
   defp strip_paired_non_visible_tags(html, tags) do
     Enum.reduce(tags, html, fn tag, acc ->
@@ -697,7 +916,7 @@ defmodule Cennad.MIME do
       if Regex.match?(~r/<\/?[a-z][a-z0-9]*\b[^>]*>|&(?:#\d+|#x[0-9a-f]+|[a-z]+);/i, val) do
         html_to_plain_text(val)
       else
-        val
+        strip_invisible_unicode(val)
       end
       |> String.replace(~r/\s+/, " ")
       |> String.trim()

@@ -184,6 +184,13 @@ public final class MailStore: Sendable {
             }
         }
 
+        migrator.registerMigration("v7_account_backfill_state") { db in
+            try db.alter(table: "mail_accounts") { t in
+                t.add(column: "backfill_status", .text).notNull().defaults(to: "none")
+                t.add(column: "backfill_pending_count", .integer).notNull().defaults(to: 0)
+            }
+        }
+
         return migrator
     }
 
@@ -383,12 +390,56 @@ public final class MailStore: Sendable {
         }
     }
 
-    /// Reconciles server-synced preferences into local SQLite while preserving any un-replayed
-    /// offline `"preferences"` mutations.
-    public func applySyncedPreferences(_ remote: SyncedPreferencesDTO) throws {
-        guard remote.version > 0 else { return }
+    public func loadLLMSettings() throws -> SyncedLLMSettingsDTO {
+        try dbWriter.read { db in
+            guard let raw = try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'llm_settings_json'"),
+                  let data = raw.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(SyncedLLMSettingsDTO.self, from: data) else {
+                return SyncedLLMSettingsDTO()
+            }
+            return decoded
+        }
+    }
+
+    public func saveLLMSettings(_ settings: SyncedLLMSettingsDTO) throws {
+        let json = String(data: try JSONEncoder().encode(settings), encoding: .utf8) ?? "{}"
         try dbWriter.write { db in
-            // Collect any offline pending sender/general overrides so we don't clobber queued edits
+            try db.execute(
+                sql: "INSERT INTO kv_meta (key, value) VALUES ('llm_settings_json', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                arguments: [json]
+            )
+        }
+    }
+
+    public func enqueueBucketWatermarksSync(_ watermarks: [String: Double]) throws {
+        guard !watermarks.isEmpty else { return }
+        let payload: [String: Any] = ["bucket_watermarks": watermarks]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        try dbWriter.write { db in
+            let mut = PendingMutation(
+                kind: "preferences",
+                messageId: "bucket_watermarks",
+                payloadJSON: String(data: data, encoding: .utf8) ?? "{}"
+            )
+            try mut.insert(db)
+        }
+    }
+
+    /// Reconciles server-synced preferences into local SQLite while preserving any un-replayed
+    /// offline `"preferences"` mutations and monotonically merging `bucket_watermarks`.
+    public func applySyncedPreferences(_ remote: SyncedPreferencesDTO) throws {
+        try dbWriter.write { db in
+            if let llm = remote.llm {
+                let llmJSON = String(data: try JSONEncoder().encode(llm), encoding: .utf8) ?? "{}"
+                try db.execute(
+                    sql: "INSERT INTO kv_meta (key, value) VALUES ('llm_settings_json', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    arguments: [llmJSON]
+                )
+            }
+
+            guard remote.version > 0 else { return }
+
+            // Collect any offline pending sender/general/watermark overrides so we don't clobber queued edits
             let pendingRows = try PendingMutation
                 .filter(Column("kind") == "preferences")
                 .order(Column("id").asc)
@@ -401,6 +452,7 @@ public final class MailStore: Sendable {
                 mergedSenders[norm] = (mode.lowercased() == "plain")
             }
             var mergedGeneral = remote.general
+            var incomingWatermarks = remote.bucketWatermarks
 
             for mut in pendingRows {
                 guard let data = mut.payloadJSON.data(using: .utf8),
@@ -419,6 +471,11 @@ public final class MailStore: Sendable {
                         }
                     }
                 }
+                if let wm = dict["bucket_watermarks"] as? [String: Double] {
+                    for (k, ts) in wm {
+                        incomingWatermarks[k] = max(incomingWatermarks[k] ?? 0, ts)
+                    }
+                }
             }
 
             try db.execute(sql: "DELETE FROM sender_view_preferences")
@@ -429,6 +486,23 @@ public final class MailStore: Sendable {
                 )
             }
             try Self.writeGeneralPreferencesMap(db: db, map: mergedGeneral)
+
+            if !incomingWatermarks.isEmpty {
+                try db.execute(
+                    sql: "INSERT INTO kv_meta (key, value) VALUES ('seen_watermarks_seeded', '1') ON CONFLICT(key) DO UPDATE SET value = '1'"
+                )
+                for (bucketKey, remoteTs) in incomingWatermarks {
+                    let metaKey = "seen_bucket_ts:\(bucketKey)"
+                    let existingTs = (try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = ?", arguments: [metaKey]))
+                        .flatMap(Double.init) ?? 0
+                    let mergedTs = max(existingTs, remoteTs)
+                    try db.execute(
+                        sql: "INSERT INTO kv_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        arguments: [metaKey, String(format: "%.6f", mergedTs)]
+                    )
+                }
+            }
+
             try db.execute(
                 sql: "INSERT INTO kv_meta (key, value) VALUES ('preferences_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 arguments: [String(remote.version)]
@@ -482,6 +556,31 @@ public final class MailStore: Sendable {
             for acc in accounts {
                 try acc.save(db)
             }
+        }
+    }
+
+    public func upsertAccount(_ account: MailAccountRecord) throws {
+        try dbWriter.write { db in
+            try account.save(db)
+        }
+    }
+
+    public func applyAccountStatusEvent(_ event: AccountStatusEventDTO) throws {
+        try dbWriter.write { db in
+            guard var acc = try MailAccountRecord.fetchOne(db, key: event.accountId) else { return }
+            if let st = event.status { acc.status = st }
+            if event.status == "active" && event.lastError == nil {
+                acc.lastError = nil
+            } else if let err = event.lastError {
+                acc.lastError = err
+            }
+            if let bs = event.backfillStatus {
+                acc.backfillStatus = bs
+            }
+            if let cnt = event.backfillPendingCount {
+                acc.backfillPendingCount = max(0, cnt)
+            }
+            try acc.save(db)
         }
     }
 
@@ -1573,12 +1672,14 @@ public final class MailStore: Sendable {
         }
     }
 
-    public func markBucketViewed(_ bucketKey: String, upTo timestamp: Double) throws {
+    @discardableResult
+    public func markBucketViewed(_ bucketKey: String, upTo timestamp: Double) throws -> Bool {
         try dbWriter.write { db in
             let metaKey = "seen_bucket_ts:\(bucketKey)"
             let existing = (try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = ?", arguments: [metaKey]))
                 .flatMap(Double.init) ?? 0
             let nextVal = max(existing, timestamp)
+            let advanced = nextVal > existing + 0.001
             try db.execute(
                 sql: "INSERT INTO kv_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 arguments: [metaKey, String(format: "%.6f", nextVal)]
@@ -1586,6 +1687,7 @@ public final class MailStore: Sendable {
             try db.execute(
                 sql: "INSERT INTO kv_meta (key, value) VALUES ('seen_watermarks_seeded', '1') ON CONFLICT(key) DO UPDATE SET value = '1'"
             )
+            return advanced
         }
     }
 

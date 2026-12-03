@@ -162,13 +162,13 @@ defmodule Cennad.PrivacyAndSsrfTest do
       public_resolver = fn _host -> {:ok, [{93, 184, 216, 34}]} end
 
       assert :ok =
-               ImageProxy.validate_mail_endpoint("imap.migadu.com", 993, [993, 143],
+               ImageProxy.validate_mail_endpoint("imap.example.com", 993, [993, 143],
                  enforce_ssrf: true,
                  resolver: public_resolver
                )
 
       assert {:error, :disallowed_mail_port} =
-               ImageProxy.validate_mail_endpoint("imap.migadu.com", 6379, [993, 143],
+               ImageProxy.validate_mail_endpoint("imap.example.com", 6379, [993, 143],
                  enforce_ssrf: true,
                  resolver: public_resolver
                )
@@ -202,7 +202,7 @@ defmodule Cennad.PrivacyAndSsrfTest do
       forged_raw =
         Enum.join(
           [
-            "Authentication-Results: mx.migadu.com; spf=fail; dkim=fail; dmarc=fail",
+            "Authentication-Results: mx.example.com; spf=fail; dkim=fail; dmarc=fail",
             "Authentication-Results: forged.attacker.com; spf=pass; dkim=pass header.d=apple.com; dmarc=pass",
             "From: Apple <security@apple.com>",
             "To: alex@cennad.example",

@@ -268,14 +268,37 @@ defmodule Cennad.Accounts do
 
   @max_sender_format_entries 5_000
   @max_general_entries 250
+  @max_bucket_watermark_entries 250
 
   @default_backfill_classify_days 90
 
   @spec get_preferences(Ecto.UUID.t()) :: map()
   def get_preferences(user_id) when is_binary(user_id) do
     case Repo.one(from(p in UserPreference), user_id: user_id) do
-      %UserPreference{} = pref -> serialize_preference(pref)
-      nil -> %{version: 0, sender_formats: %{}, general: %{}}
+      %UserPreference{} = pref ->
+        serialize_preference(pref)
+
+      nil ->
+        %{
+          version: 0,
+          sender_formats: %{},
+          general: %{},
+          bucket_watermarks: %{},
+          llm: serialize_llm_settings(%{})
+        }
+    end
+  end
+
+  @doc """
+  Returns the raw decrypted `"llm"` settings map (including `"api_key"` if configured)
+  exclusively for internal server-side `Cennad.AI.Provider` resolution. Never send the raw
+  output of this function over HTTP or WebSockets; use `get_preferences/1` instead.
+  """
+  @spec get_raw_llm_settings(Ecto.UUID.t()) :: map()
+  def get_raw_llm_settings(user_id) when is_binary(user_id) do
+    case Repo.one(from(p in UserPreference), user_id: user_id) do
+      %UserPreference{encrypted_settings: %{"llm" => llm}} when is_map(llm) -> llm
+      _ -> %{}
     end
   end
 
@@ -304,21 +327,30 @@ defmodule Cennad.Accounts do
   end
 
   @doc """
-  Atomically deep-merges a partial preferences update (`sender_formats` and/or `general`)
-  into the user's AES-256-GCM encrypted preferences document, bumps `version` + `sync_seq`,
-  and broadcasts `"preferences_updated"` over the user's live channel.
+  Atomically deep-merges a partial preferences update (`sender_formats`, `general`,
+  `bucket_watermarks`, and/or `llm`) into the user's AES-256-GCM encrypted preferences
+  document, bumps `version` + `sync_seq`, and broadcasts `"preferences_updated"` over the
+  user's live channel.
   """
   @spec patch_preferences(Ecto.UUID.t(), map()) :: {:ok, map()} | {:error, term()}
   def patch_preferences(user_id, patch) when is_binary(user_id) and is_map(patch) do
     result =
       Repo.with_tenant(user_id, fn ->
+        {:ok, bin_uid} = Ecto.UUID.dump(user_id)
+        Repo.query!("SELECT id FROM users WHERE id = $1 FOR UPDATE", [bin_uid])
+
         existing =
           from(p in UserPreference, lock: "FOR UPDATE")
           |> Repo.one(user_id: user_id)
 
         prev_settings =
           (existing && existing.encrypted_settings) ||
-            %{"sender_formats" => %{}, "general" => %{}}
+            %{
+              "sender_formats" => %{},
+              "general" => %{},
+              "bucket_watermarks" => %{},
+              "llm" => %{}
+            }
 
         merged_sender_formats =
           prev_settings
@@ -332,25 +364,43 @@ defmodule Cennad.Accounts do
           |> Map.get("general", %{})
           |> merge_general_settings(Map.get(patch, "general") || Map.get(patch, :general))
 
-        next_version = if existing, do: existing.version + 1, else: 1
-        _seq = next_sync_seq!(user_id)
+        merged_watermarks =
+          prev_settings
+          |> Map.get("bucket_watermarks", %{})
+          |> merge_bucket_watermarks(
+            Map.get(patch, "bucket_watermarks") || Map.get(patch, :bucket_watermarks)
+          )
 
-        attrs = %{
-          user_id: user_id,
-          version: next_version,
-          encrypted_settings: %{
-            "sender_formats" => merged_sender_formats,
-            "general" => merged_general
-          }
-        }
+        case merge_llm_settings(
+               Map.get(prev_settings, "llm", %{}),
+               Map.get(patch, "llm") || Map.get(patch, :llm)
+             ) do
+          {:error, reason} ->
+            Repo.rollback(reason)
 
-        target = existing || %UserPreference{}
+          {:ok, merged_llm} ->
+            next_version = if existing, do: existing.version + 1, else: 1
+            _seq = next_sync_seq!(user_id)
 
-        case target
-             |> UserPreference.changeset(attrs)
-             |> Repo.insert_or_update(user_id: user_id) do
-          {:ok, saved} -> serialize_preference(saved)
-          {:error, cs} -> Repo.rollback(cs)
+            attrs = %{
+              user_id: user_id,
+              version: next_version,
+              encrypted_settings: %{
+                "sender_formats" => merged_sender_formats,
+                "general" => merged_general,
+                "bucket_watermarks" => merged_watermarks,
+                "llm" => merged_llm
+              }
+            }
+
+            target = existing || %UserPreference{}
+
+            case target
+                 |> UserPreference.changeset(attrs)
+                 |> Repo.insert_or_update(user_id: user_id) do
+              {:ok, saved} -> serialize_preference(saved)
+              {:error, cs} -> Repo.rollback(cs)
+            end
         end
       end)
 
@@ -375,8 +425,162 @@ defmodule Cennad.Accounts do
     %{
       version: version,
       sender_formats: Map.get(map, "sender_formats", %{}),
-      general: Map.get(map, "general", %{})
+      general: Map.get(map, "general", %{}),
+      bucket_watermarks: Map.get(map, "bucket_watermarks", %{}),
+      llm: serialize_llm_settings(Map.get(map, "llm", %{}))
     }
+  end
+
+  defp serialize_llm_settings(raw_llm) when is_map(raw_llm) do
+    api_key = Map.get(raw_llm, "api_key")
+    has_key? = is_binary(api_key) and String.trim(api_key) != ""
+
+    hint =
+      if has_key? do
+        trimmed = String.trim(api_key)
+        suffix = String.slice(trimmed, max(String.length(trimmed) - 4, 0), 4)
+        "••••" <> suffix
+      else
+        nil
+      end
+
+    %{
+      mode: Map.get(raw_llm, "mode", "server_default"),
+      provider: Map.get(raw_llm, "provider", "openai_compatible"),
+      base_url: Map.get(raw_llm, "base_url", ""),
+      model: Map.get(raw_llm, "model", ""),
+      embedding_model: Map.get(raw_llm, "embedding_model", ""),
+      has_api_key: has_key?,
+      api_key_hint: hint,
+      server_llm_available: Cennad.AI.Provider.server_llm_available?()
+    }
+  end
+
+  defp serialize_llm_settings(_), do: serialize_llm_settings(%{})
+
+  defp merge_bucket_watermarks(current, incoming) when is_map(incoming) do
+    Enum.reduce(incoming, current || %{}, fn {raw_key, raw_ts}, acc ->
+      key = raw_key |> to_string() |> String.trim()
+      parsed_ts = parse_watermark_ts(raw_ts)
+
+      cond do
+        key == "" or byte_size(key) > 128 or is_nil(parsed_ts) or parsed_ts < 0 ->
+          acc
+
+        map_size(acc) >= @max_bucket_watermark_entries and not Map.has_key?(acc, key) ->
+          acc
+
+        true ->
+          existing_ts = parse_watermark_ts(Map.get(acc, key)) || 0.0
+          Map.put(acc, key, max(existing_ts, parsed_ts))
+      end
+    end)
+  end
+
+  defp merge_bucket_watermarks(current, _), do: current || %{}
+
+  defp parse_watermark_ts(n) when is_float(n), do: n
+  defp parse_watermark_ts(n) when is_integer(n), do: n * 1.0
+
+  defp parse_watermark_ts(s) when is_binary(s) do
+    case Float.parse(String.trim(s)) do
+      {f, ""} -> f
+      _ -> nil
+    end
+  end
+
+  defp parse_watermark_ts(_), do: nil
+
+  defp merge_llm_settings(current, nil), do: {:ok, current || %{}}
+
+  defp merge_llm_settings(current, incoming) when is_map(incoming) do
+    base = current || %{}
+
+    mode =
+      case Map.get(incoming, "mode") || Map.get(incoming, :mode) do
+        m when m in ["server_default", "custom", "disabled"] -> m
+        nil -> Map.get(base, "mode", "server_default")
+        _ -> Map.get(base, "mode", "server_default")
+      end
+
+    provider =
+      case Map.get(incoming, "provider") || Map.get(incoming, :provider) do
+        p when p in ["openai_compatible", "anthropic"] -> p
+        nil -> Map.get(base, "provider", "openai_compatible")
+        _ -> Map.get(base, "provider", "openai_compatible")
+      end
+
+    base_url =
+      case fetch_optional_string(incoming, "base_url", :base_url) do
+        {:set, v} -> String.slice(v, 0, 512)
+        :unchanged -> Map.get(base, "base_url", "")
+      end
+
+    model =
+      case fetch_optional_string(incoming, "model", :model) do
+        {:set, v} -> String.slice(v, 0, 160)
+        :unchanged -> Map.get(base, "model", "")
+      end
+
+    embedding_model =
+      case fetch_optional_string(incoming, "embedding_model", :embedding_model) do
+        {:set, v} -> String.slice(v, 0, 160)
+        :unchanged -> Map.get(base, "embedding_model", "")
+      end
+
+    clear_key? =
+      (Map.get(incoming, "clear_api_key") || Map.get(incoming, :clear_api_key)) in [true, "true"]
+
+    api_key =
+      cond do
+        clear_key? ->
+          nil
+
+        match?({:set, k} when k != "", fetch_optional_string(incoming, "api_key", :api_key)) ->
+          {:set, k} = fetch_optional_string(incoming, "api_key", :api_key)
+          String.slice(k, 0, 512)
+
+        true ->
+          Map.get(base, "api_key")
+      end
+
+    enforce_ssrf? = not Application.get_env(:cennad, :allow_local_mail_endpoints, false)
+
+    if mode == "custom" and base_url != "" and enforce_ssrf? and
+         Cennad.Privacy.ImageProxy.validate_public_url(base_url) != :ok do
+      {:error, "Custom LLM Base URL must be a public https:// endpoint on port 443."}
+    else
+      updated =
+        %{
+          "mode" => mode,
+          "provider" => provider,
+          "base_url" => base_url,
+          "model" => model,
+          "embedding_model" => embedding_model
+        }
+        |> then(fn m ->
+          if is_binary(api_key) and api_key != "", do: Map.put(m, "api_key", api_key), else: m
+        end)
+
+      {:ok, updated}
+    end
+  end
+
+  defp merge_llm_settings(current, _), do: {:ok, current || %{}}
+
+  defp fetch_optional_string(map, str_key, atom_key) do
+    cond do
+      Map.has_key?(map, str_key) ->
+        val = Map.get(map, str_key)
+        if is_nil(val), do: {:set, ""}, else: {:set, String.trim(to_string(val))}
+
+      Map.has_key?(map, atom_key) ->
+        val = Map.get(map, atom_key)
+        if is_nil(val), do: {:set, ""}, else: {:set, String.trim(to_string(val))}
+
+      true ->
+        :unchanged
+    end
   end
 
   defp merge_sender_formats(current, incoming) when is_map(incoming) do

@@ -547,7 +547,7 @@ struct CennadCoreTests {
         do {
             try await aliceEngine.addMailAccount(
                 CennadAPIClient.CreateAccountPayload(
-                    label: "Bad Migadu",
+                    label: "Bad Mailbox",
                     emailAddress: "alice@live.test",
                     imapHost: "127.0.0.1",
                     imapPort: imapPort,
@@ -590,12 +590,12 @@ struct CennadCoreTests {
         #expect(syncedMsg.isHydrated == true)
         #expect((syncedMsg.textPlain ?? "").contains("Live end-to-end Swift-Elixir body!"))
 
-        // Verify true server INTERNALDATE (2025-10-14) was preserved rather than fetch time!
+        // Verify true server INTERNALDATE (2026-12-01) was preserved rather than fetch time!
         var utcCal = Calendar(identifier: .gregorian)
         utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
-        #expect(utcCal.component(.year, from: syncedMsg.receivedAt) == 2025)
-        #expect(utcCal.component(.month, from: syncedMsg.receivedAt) == 10)
-        #expect(utcCal.component(.day, from: syncedMsg.receivedAt) == 14)
+        #expect(utcCal.component(.year, from: syncedMsg.receivedAt) == 2026)
+        #expect(utcCal.component(.month, from: syncedMsg.receivedAt) == 12)
+        #expect(utcCal.component(.day, from: syncedMsg.receivedAt) == 1)
 
         // Verify sidebar category filtering works across every category
         aliceEngine.selectedCategorySlug = "transactional"
@@ -662,7 +662,7 @@ struct CennadCoreTests {
         try await aliceEngine.updateMailAccount(
             accountId: accId,
             payload: CennadAPIClient.CreateAccountPayload(
-                label: "Renamed Migadu",
+                label: "Renamed Work",
                 emailAddress: "alice@live.test",
                 imapHost: "127.0.0.1",
                 imapPort: imapPort,
@@ -672,15 +672,24 @@ struct CennadCoreTests {
                 password: "live-imap-password"
             )
         )
-        #expect(aliceEngine.accounts.first?.label == "Renamed Migadu")
+        #expect(aliceEngine.accounts.first?.label == "Renamed Work")
 
         try await aliceEngine.removeMailAccount(accountId: accId)
         #expect(aliceEngine.accounts.isEmpty)
         #expect(aliceEngine.messages.isEmpty)
 
-        // Flow 8: Encrypted Cross-Device Preferences Sync (Mac client -> Elixir Vault -> iOS client)
+        // Flow 8: Encrypted Cross-Device Preferences, LLM Config, & Watermark Sync (Mac client -> Elixir Vault -> iOS client)
         aliceEngine.setPrefersPlainText(true, forSender: "Digest@Cymru.Wales")
         aliceEngine.setGeneralPreference("comfortable", forKey: "reader_density")
+        try await aliceEngine.updateLLMSettings(
+            UpdateLLMSettingsPayload(
+                mode: "custom",
+                provider: "anthropic",
+                baseUrl: "https://api.anthropic.com/v1",
+                model: "claude-haiku-4-5",
+                apiKey: "sk-ant-live-e2e-7890"
+            )
+        )
         try await Task.sleep(for: .milliseconds(200))
 
         let aliceiOSStore = try MailStore()
@@ -699,7 +708,12 @@ struct CennadCoreTests {
         )
         #expect(aliceiOSEngine.prefersPlainText(forSender: "digest@cymru.wales") == true)
         #expect(aliceiOSEngine.generalPreference(forKey: "reader_density") == "comfortable")
+        #expect(aliceiOSEngine.llmSettings.mode == "custom")
+        #expect(aliceiOSEngine.llmSettings.provider == "anthropic")
+        #expect(aliceiOSEngine.llmSettings.hasApiKey == true)
+        #expect((aliceiOSEngine.llmSettings.apiKeyHint ?? "").contains("7890"))
         #expect(bobEngine.prefersPlainText(forSender: "digest@cymru.wales") == false)
+        #expect(bobEngine.llmSettings.hasApiKey == false)
     }
 
     @Test("Typed general client settings: default format fallback, sender override reset, HTML font size, and reply quote option")
@@ -992,5 +1006,171 @@ struct CennadCoreTests {
         try store.applyLocalMailboxMove(messageIds: ["th-1"], destination: "restore", queueOffline: false)
         engine.selectSpecialMailbox(.archive)
         #expect(engine.messageRows.contains(where: { $0.id == "th-1" }))
+    }
+
+    @Test("Cross-device bucket watermark sync, initial 25-message backfill prompt state, and synced LLM settings")
+    @MainActor
+    func crossDeviceWatermarksBackfillStateAndLLMSettings() throws {
+        let macStore = try MailStore()
+        let macEngine = SyncEngine(store: macStore, credentials: InMemoryCredentialStore(), serverURLString: "https://cennad.wales")
+
+        let iphoneStore = try MailStore()
+        let iphoneEngine = SyncEngine(store: iphoneStore, credentials: InMemoryCredentialStore(), serverURLString: "https://cennad.wales")
+
+        let sharedCats = [
+            CategoryRecord(id: "cat-personal", slug: "personal", name: "Personal", icon: "person.2", color: "blue", aiDescription: "Humans", notifyPolicy: "push", moveToJunk: false, isSystem: true, sortOrder: 10),
+            CategoryRecord(id: "cat-sec", slug: "security", name: "Security", icon: "lock.shield", color: "indigo", aiDescription: "OTPs", notifyPolicy: "push", moveToJunk: false, isSystem: true, sortOrder: 15),
+            CategoryRecord(id: "cat-tx", slug: "transactional", name: "Transactional", icon: "doc.text", color: "green", aiDescription: "Receipts", notifyPolicy: "silent_badge", moveToJunk: false, isSystem: true, sortOrder: 20)
+        ]
+        try macStore.saveCategories(sharedCats)
+        try iphoneStore.saveCategories(sharedCats)
+
+        // Seed baseline watermarks with an existing Personal message on both devices before new mail arrives
+        let baselineMsg = sampleWireMessage(
+            id: "sync-wm-base",
+            uid: 500,
+            subject: "Welcome",
+            fromName: "Friend",
+            fromAddress: "friend@example.com",
+            categorySlug: "personal",
+            priority: "normal",
+            syncSeq: 1
+        )
+        for s in [macStore, iphoneStore] {
+            try s.upsertMessagesFromWire([baselineMsg], newSyncSeq: 1)
+            try s.saveHydratedBodies([HydratedBodyDTO(messageId: "sync-wm-base", textPlain: "Hi")])
+        }
+        macEngine.reloadFromLocalStore()
+        iphoneEngine.reloadFromLocalStore()
+        macEngine.selectMailboxFilter(categorySlug: "personal", priorityOnly: false)
+        iphoneEngine.selectMailboxFilter(categorySlug: "personal", priorityOnly: false)
+
+        var secMsg = sampleWireMessage(
+            id: "sync-wm-sec",
+            uid: 501,
+            subject: "Login verification code",
+            fromName: "Auth",
+            fromAddress: "auth@example.com",
+            categorySlug: "security",
+            priority: "urgent",
+            syncSeq: 10
+        )
+        secMsg.internalDate = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
+
+        var txMsg = sampleWireMessage(
+            id: "sync-wm-tx",
+            uid: 502,
+            subject: "Order #8821 shipped",
+            fromName: "Shop",
+            fromAddress: "orders@example.com",
+            categorySlug: "transactional",
+            priority: "normal",
+            syncSeq: 11
+        )
+        txMsg.internalDate = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
+
+        for s in [macStore, iphoneStore] {
+            try s.upsertMessagesFromWire([secMsg, txMsg], newSyncSeq: 11)
+            try s.saveHydratedBodies([
+                HydratedBodyDTO(messageId: "sync-wm-sec", textPlain: "Code 123456"),
+                HydratedBodyDTO(messageId: "sync-wm-tx", textPlain: "Shipped")
+            ])
+        }
+        macEngine.reloadFromLocalStore()
+        iphoneEngine.reloadFromLocalStore()
+
+        #expect(iphoneEngine.hasNewMessagesSinceLastViewed(forBucket: MailStore.categoryBucketKey("security")) == true)
+        #expect(iphoneEngine.hasNewMessagesSinceLastViewed(forBucket: MailStore.categoryBucketKey("transactional")) == true)
+        #expect(iphoneEngine.otherCategoriesNewSummaries.count == 2)
+
+        // User views Security on Mac -> syncs preferences payload to iPhone -> iPhone clears Security dot & strip entry!
+        let macViewTs = Date().addingTimeInterval(900).timeIntervalSince1970
+        _ = try macStore.markBucketViewed(MailStore.categoryBucketKey("security"), upTo: macViewTs)
+        let macWatermarks = try macStore.bucketWatermarksState().watermarks
+
+        let syncedDTO = SyncedPreferencesDTO(
+            version: 3,
+            senderFormats: [:],
+            general: [:],
+            bucketWatermarks: macWatermarks,
+            llm: SyncedLLMSettingsDTO(
+                mode: "custom",
+                provider: "anthropic",
+                baseUrl: "https://api.anthropic.com/v1",
+                model: "claude-haiku-4-5",
+                embeddingModel: "",
+                hasApiKey: true,
+                apiKeyHint: "••••4321",
+                serverLlmAvailable: false
+            )
+        )
+        try iphoneStore.applySyncedPreferences(syncedDTO)
+        iphoneEngine.reloadFromLocalStore()
+
+        #expect(iphoneEngine.hasNewMessagesSinceLastViewed(forBucket: MailStore.categoryBucketKey("security")) == false)
+        #expect(iphoneEngine.hasNewMessagesSinceLastViewed(forBucket: MailStore.categoryBucketKey("transactional")) == true)
+        #expect(iphoneEngine.otherCategoriesNewSummaries.map(\.category.slug) == ["transactional"])
+        #expect(iphoneEngine.llmSettings.mode == "custom")
+        #expect(iphoneEngine.llmSettings.provider == "anthropic")
+        #expect(iphoneEngine.llmSettings.hasApiKey == true)
+        #expect(iphoneEngine.llmSettings.apiKeyHint == "••••4321")
+
+        // Stale watermark from an offline device never regresses a newer watermark
+        let staleDTO = SyncedPreferencesDTO(
+            version: 4,
+            senderFormats: [:],
+            general: [:],
+            bucketWatermarks: [MailStore.categoryBucketKey("security"): Date().addingTimeInterval(-3600).timeIntervalSince1970]
+        )
+        try iphoneStore.applySyncedPreferences(staleDTO)
+        iphoneEngine.reloadFromLocalStore()
+        #expect(iphoneEngine.hasNewMessagesSinceLastViewed(forBucket: MailStore.categoryBucketKey("security")) == false)
+
+        // Initial 25-message sample account backfill confirmation & live status transitions
+        let newAcct = MailAccountRecord(
+            id: "acc-initial-25",
+            label: "Primary Inbox",
+            emailAddress: "alex@example.com",
+            imapHost: "imap.example.com",
+            imapPort: 993,
+            smtpHost: "smtp.example.com",
+            smtpPort: 465,
+            status: "active",
+            lastError: nil,
+            backfillStatus: "awaiting_confirmation",
+            backfillPendingCount: 225
+        )
+        try iphoneStore.saveAccounts([newAcct])
+        iphoneEngine.reloadFromLocalStore()
+
+        #expect(iphoneEngine.accountsAwaitingBackfillConfirmation.map(\.id) == ["acc-initial-25"])
+        #expect(iphoneEngine.accountsAwaitingBackfillConfirmation.first?.backfillPendingCount == 225)
+        #expect(iphoneEngine.accountsActivelyBackfilling.isEmpty)
+
+        try iphoneStore.applyAccountStatusEvent(
+            AccountStatusEventDTO(
+                accountId: "acc-initial-25",
+                status: "active",
+                lastError: nil,
+                backfillStatus: "running",
+                backfillPendingCount: 225
+            )
+        )
+        iphoneEngine.reloadFromLocalStore()
+        #expect(iphoneEngine.accountsAwaitingBackfillConfirmation.isEmpty)
+        #expect(iphoneEngine.accountsActivelyBackfilling.map(\.id) == ["acc-initial-25"])
+
+        try iphoneStore.applyAccountStatusEvent(
+            AccountStatusEventDTO(
+                accountId: "acc-initial-25",
+                status: "active",
+                lastError: nil,
+                backfillStatus: "completed",
+                backfillPendingCount: 0
+            )
+        )
+        iphoneEngine.reloadFromLocalStore()
+        #expect(iphoneEngine.accountsAwaitingBackfillConfirmation.isEmpty)
+        #expect(iphoneEngine.accountsActivelyBackfilling.isEmpty)
     }
 }

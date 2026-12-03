@@ -33,6 +33,8 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
     public var smtpPort: Int
     public var status: String
     public var lastError: String?
+    public var backfillStatus: String
+    public var backfillPendingCount: Int
     public var junkMailbox: String
     public var sentMailbox: String
 
@@ -46,6 +48,8 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         case smtpPort = "smtp_port"
         case status
         case lastError = "last_error"
+        case backfillStatus = "backfill_status"
+        case backfillPendingCount = "backfill_pending_count"
         case junkMailbox = "junk_mailbox"
         case sentMailbox = "sent_mailbox"
     }
@@ -60,6 +64,8 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         smtpPort: Int = 465,
         status: String = "active",
         lastError: String? = nil,
+        backfillStatus: String = "none",
+        backfillPendingCount: Int = 0,
         junkMailbox: String = "Junk",
         sentMailbox: String = "Sent"
     ) {
@@ -72,8 +78,27 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         self.smtpPort = smtpPort
         self.status = status
         self.lastError = lastError
+        self.backfillStatus = backfillStatus
+        self.backfillPendingCount = backfillPendingCount
         self.junkMailbox = junkMailbox
         self.sentMailbox = sentMailbox
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.emailAddress = try c.decode(String.self, forKey: .emailAddress)
+        self.imapHost = try c.decode(String.self, forKey: .imapHost)
+        self.imapPort = try c.decode(Int.self, forKey: .imapPort)
+        self.smtpHost = try c.decode(String.self, forKey: .smtpHost)
+        self.smtpPort = try c.decode(Int.self, forKey: .smtpPort)
+        self.status = (try? c.decode(String.self, forKey: .status)) ?? "active"
+        self.lastError = try? c.decodeIfPresent(String.self, forKey: .lastError)
+        self.backfillStatus = (try? c.decodeIfPresent(String.self, forKey: .backfillStatus)) ?? "none"
+        self.backfillPendingCount = (try? c.decodeIfPresent(Int.self, forKey: .backfillPendingCount)) ?? 0
+        self.junkMailbox = (try? c.decodeIfPresent(String.self, forKey: .junkMailbox)) ?? "Junk"
+        self.sentMailbox = (try? c.decodeIfPresent(String.self, forKey: .sentMailbox)) ?? "Sent"
     }
 }
 
@@ -914,25 +939,150 @@ public struct TriagePlaybookDTO: Codable, Sendable, Equatable {
     }
 }
 
+public struct SyncedLLMSettingsDTO: Codable, Sendable, Equatable {
+    public var mode: String
+    public var provider: String
+    public var baseUrl: String
+    public var model: String
+    public var embeddingModel: String
+    public var hasApiKey: Bool
+    public var apiKeyHint: String?
+    public var serverLlmAvailable: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case provider
+        case baseUrl = "base_url"
+        case model
+        case embeddingModel = "embedding_model"
+        case hasApiKey = "has_api_key"
+        case apiKeyHint = "api_key_hint"
+        case serverLlmAvailable = "server_llm_available"
+    }
+
+    public init(
+        mode: String = "server_default",
+        provider: String = "openai_compatible",
+        baseUrl: String = "",
+        model: String = "",
+        embeddingModel: String = "",
+        hasApiKey: Bool = false,
+        apiKeyHint: String? = nil,
+        serverLlmAvailable: Bool = true
+    ) {
+        self.mode = mode
+        self.provider = provider
+        self.baseUrl = baseUrl
+        self.model = model
+        self.embeddingModel = embeddingModel
+        self.hasApiKey = hasApiKey
+        self.apiKeyHint = apiKeyHint
+        self.serverLlmAvailable = serverLlmAvailable
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.mode = (try? c.decodeIfPresent(String.self, forKey: .mode)) ?? "server_default"
+        self.provider = (try? c.decodeIfPresent(String.self, forKey: .provider)) ?? "openai_compatible"
+        self.baseUrl = (try? c.decodeIfPresent(String.self, forKey: .baseUrl)) ?? ""
+        self.model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? ""
+        self.embeddingModel = (try? c.decodeIfPresent(String.self, forKey: .embeddingModel)) ?? ""
+        self.hasApiKey = (try? c.decodeIfPresent(Bool.self, forKey: .hasApiKey)) ?? false
+        self.apiKeyHint = try? c.decodeIfPresent(String.self, forKey: .apiKeyHint)
+        self.serverLlmAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .serverLlmAvailable)) ?? true
+    }
+}
+
+public struct UpdateLLMSettingsPayload: Codable, Sendable, Equatable {
+    public var mode: String?
+    public var provider: String?
+    public var baseUrl: String?
+    public var model: String?
+    public var embeddingModel: String?
+    public var apiKey: String?
+    public var clearApiKey: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case provider
+        case baseUrl = "base_url"
+        case model
+        case embeddingModel = "embedding_model"
+        case apiKey = "api_key"
+        case clearApiKey = "clear_api_key"
+    }
+
+    public init(
+        mode: String? = nil,
+        provider: String? = nil,
+        baseUrl: String? = nil,
+        model: String? = nil,
+        embeddingModel: String? = nil,
+        apiKey: String? = nil,
+        clearApiKey: Bool? = nil
+    ) {
+        self.mode = mode
+        self.provider = provider
+        self.baseUrl = baseUrl
+        self.model = model
+        self.embeddingModel = embeddingModel
+        self.apiKey = apiKey
+        self.clearApiKey = clearApiKey
+    }
+}
+
+public struct AccountStatusEventDTO: Codable, Sendable, Equatable {
+    public let accountId: String
+    public let status: String?
+    public let lastError: String?
+    public let backfillStatus: String?
+    public let backfillPendingCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case accountId = "account_id"
+        case status
+        case lastError = "last_error"
+        case backfillStatus = "backfill_status"
+        case backfillPendingCount = "backfill_pending_count"
+    }
+}
+
 public struct SyncedPreferencesDTO: Codable, Sendable, Equatable {
     public var version: Int64
     public var senderFormats: [String: String]
     public var general: [String: String]
+    public var bucketWatermarks: [String: Double]
+    public var llm: SyncedLLMSettingsDTO?
 
     enum CodingKeys: String, CodingKey {
         case version
         case senderFormats = "sender_formats"
         case general
+        case bucketWatermarks = "bucket_watermarks"
+        case llm
     }
 
     public init(
         version: Int64 = 0,
         senderFormats: [String: String] = [:],
-        general: [String: String] = [:]
+        general: [String: String] = [:],
+        bucketWatermarks: [String: Double] = [:],
+        llm: SyncedLLMSettingsDTO? = nil
     ) {
         self.version = version
         self.senderFormats = senderFormats
         self.general = general
+        self.bucketWatermarks = bucketWatermarks
+        self.llm = llm
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = (try? c.decodeIfPresent(Int64.self, forKey: .version)) ?? 0
+        self.senderFormats = (try? c.decodeIfPresent([String: String].self, forKey: .senderFormats)) ?? [:]
+        self.general = (try? c.decodeIfPresent([String: String].self, forKey: .general)) ?? [:]
+        self.bucketWatermarks = (try? c.decodeIfPresent([String: Double].self, forKey: .bucketWatermarks)) ?? [:]
+        self.llm = try? c.decodeIfPresent(SyncedLLMSettingsDTO.self, forKey: .llm)
     }
 }
 

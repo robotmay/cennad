@@ -80,9 +80,9 @@ defmodule CennadWeb.FullPipelineAndDataSafetyIntegrationTest do
     {:ok, ai_mode_agent} = Agent.start_link(fn -> :healthy end)
 
     ai_cfg = %{
-      "base_url" => "https://inference.hetzner.com/v1",
+      "base_url" => "https://api.openai.com/v1",
       "api_key" => "test-key",
-      "chat_model" => "glm-5.3-flash",
+      "chat_model" => "gpt-4o-mini",
       "req_options" => [plug: ai_plug_with_toggle(ai_mode_agent)]
     }
 
@@ -131,7 +131,7 @@ defmodule CennadWeb.FullPipelineAndDataSafetyIntegrationTest do
       base_conn
       |> auth_conn(alice_token)
       |> post("/api/v1/accounts", %{
-        "label" => "Broken Migadu",
+        "label" => "Broken Mailbox",
         "email_address" => "alice@fastmail.test",
         "imap_host" => "127.0.0.1",
         "imap_port" => imap_port,
@@ -177,9 +177,9 @@ defmodule CennadWeb.FullPipelineAndDataSafetyIntegrationTest do
         on_new_uids: fn ev ->
           Ingest.process_new_uids(ev,
             ai_config: %{
-              base_url: "https://inference.hetzner.com/v1",
+              base_url: "https://api.openai.com/v1",
               api_key: "test-key",
-              chat_model: "glm-5.3-flash",
+              chat_model: "gpt-4o-mini",
               req_options: [plug: ai_plug_with_toggle(ai_mode_agent)]
             }
           )
@@ -296,10 +296,10 @@ defmodule CennadWeb.FullPipelineAndDataSafetyIntegrationTest do
     prev_ai_env = Application.get_env(:cennad, :ai)
 
     Application.put_env(:cennad, :ai,
-      base_url: "https://inference.hetzner.com/v1",
+      base_url: "https://api.openai.com/v1",
       api_key: "test-key",
-      chat_model: "glm-5.3-flash",
-      embedding_model: "bge-m3",
+      chat_model: "gpt-4o-mini",
+      embedding_model: "text-embedding-3-small",
       req_options: [plug: ai_plug_with_toggle(ai_mode_agent)]
     )
 

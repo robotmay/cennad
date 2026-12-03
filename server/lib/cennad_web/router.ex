@@ -44,6 +44,7 @@ defmodule CennadWeb.Router do
     put "/accounts/:id", ApiController, :update_account
     delete "/accounts/:id", ApiController, :delete_account
     post "/accounts/:id/backfill", ApiController, :backfill_account
+    post "/accounts/:id/dismiss_backfill", ApiController, :dismiss_account_backfill
     post "/mailboxes/sync", ApiController, :sync_mailbox_folder
 
     get "/categories", ApiController, :list_categories
@@ -79,6 +80,7 @@ defmodule CennadWeb.Router do
     get "/preferences", ApiController, :get_preferences
     patch "/preferences", ApiController, :update_preferences
     put "/preferences", ApiController, :update_preferences
+    post "/preferences/test_llm", ApiController, :test_llm
   end
 
   if Application.compile_env(:cennad, :dev_routes) do

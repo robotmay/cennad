@@ -149,10 +149,7 @@ struct MailAccountFormSheet: View {
 
             Form {
                 Section("Account") {
-                    TextField("Account Name", text: $label, prompt: Text("e.g. Personal, Work, Migadu"))
-                        .onChange(of: label) { _, newVal in
-                            autofillFromLabel(newVal)
-                        }
+                    TextField("Account Name", text: $label, prompt: Text("e.g. Personal, Work"))
                 }
 
                 Section("Credentials") {
@@ -174,7 +171,7 @@ struct MailAccountFormSheet: View {
                 }
 
                 Section("Mail Servers (TLS)") {
-                    TextField("IMAP Server", text: $imapHost, prompt: Text("imap.migadu.com"))
+                    TextField("IMAP Server", text: $imapHost, prompt: Text("imap.example.com"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -182,7 +179,7 @@ struct MailAccountFormSheet: View {
 
                     TextField("IMAP Port", value: $imapPort, format: .number)
 
-                    TextField("SMTP Server", text: $smtpHost, prompt: Text("smtp.migadu.com"))
+                    TextField("SMTP Server", text: $smtpHost, prompt: Text("smtp.example.com"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -294,23 +291,11 @@ struct MailAccountFormSheet: View {
         }
     }
 
-    private func autofillFromLabel(_ rawLabel: String) {
-        guard imapHost.isEmpty && smtpHost.isEmpty else { return }
-        if rawLabel.lowercased().contains("migadu") {
-            imapHost = "imap.migadu.com"; imapPort = 993
-            smtpHost = "smtp.migadu.com"; smtpPort = 465
-        }
-    }
-
     private func autofillProviderHosts(for email: String) {
         guard imapHost.isEmpty && smtpHost.isEmpty,
               let domain = email.split(separator: "@").last?.lowercased() else { return }
 
         switch domain {
-        case "migadu.com":
-            imapHost = "imap.migadu.com"; imapPort = 993
-            smtpHost = "smtp.migadu.com"; smtpPort = 465
-            if label.isEmpty { label = "Migadu" }
         case "fastmail.com", "fastmail.fm":
             imapHost = "imap.fastmail.com"; imapPort = 993
             smtpHost = "smtp.fastmail.com"; smtpPort = 465

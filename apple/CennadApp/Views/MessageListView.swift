@@ -37,6 +37,41 @@ struct MessageListView: View {
 
     var body: some View {
         List(selection: $engine.selectedMessageIds) {
+            if engine.selectedMailboxScope == .inbox,
+               engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ForEach(engine.accountsAwaitingBackfillConfirmation) { account in
+                    InitialSampleBackfillPromptRow(
+                        account: account,
+                        showAccountLabel: engine.accounts.count > 1,
+                        onStartBackfill: {
+                            Task { try? await engine.triggerAccountBackfill(accountId: account.id) }
+                        },
+                        onDismiss: {
+                            Task { await engine.dismissAccountBackfill(accountId: account.id) }
+                        }
+                    )
+                    .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
+                    .listRowBackground(Color.accentColor.opacity(0.06))
+                }
+
+                ForEach(engine.accountsActivelyBackfilling) { account in
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(
+                            account.backfillPendingCount > 0
+                                ? "Backfilling older messages in the background (\(account.backfillPendingCount) remaining)…"
+                                : "Backfilling older messages in the background…"
+                        )
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    .listRowBackground(Color.secondary.opacity(0.05))
+                }
+            }
+
             #if os(iOS)
             if engine.selectedMailboxScope == .inbox,
                engine.selectedCategorySlug != nil,
@@ -994,5 +1029,57 @@ struct ProvenanceTrustDot: View {
         Image(systemName: icon)
             .font(.system(size: 11))
             .foregroundStyle(color)
+    }
+}
+
+private struct InitialSampleBackfillPromptRow: View {
+    let account: MailAccountRecord
+    let showAccountLabel: Bool
+    let onStartBackfill: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "tray.and.arrow.down.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+
+                Text(
+                    showAccountLabel
+                        ? "Fetched latest 25 messages for \(account.label)"
+                        : "Fetched your latest 25 messages"
+                )
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.primary)
+
+                Spacer()
+
+                Button("Dismiss", action: onDismiss)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+            }
+
+            Text("Review how Cennad sorted this initial sample (and adjust any categories or sorting notes first). When you're happy with the sorting, backfill older messages in the background.")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Button(action: onStartBackfill) {
+                    Text(
+                        account.backfillPendingCount > 0
+                            ? "Backfill Older Messages (\(account.backfillPendingCount))"
+                            : "Backfill Older Messages"
+                    )
+                    .font(.system(size: 12.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Spacer()
+            }
+        }
     }
 }

@@ -64,15 +64,67 @@ defmodule Cennad.Mail do
     update_mail_account(user_id, account_id, %{status: status, last_error: last_error})
   end
 
-  @spec record_inbox_cursor(Ecto.UUID.t(), Ecto.UUID.t(), non_neg_integer(), non_neg_integer()) ::
+  @spec set_account_backfill_state(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), non_neg_integer()) ::
           {:ok, MailAccount.t()} | {:error, term()}
-  def record_inbox_cursor(user_id, account_id, uid_validity, last_uid) do
-    update_mail_account(user_id, account_id, %{
-      inbox_uid_validity: uid_validity,
-      inbox_last_uid: last_uid,
-      status: "active",
-      last_error: nil
-    })
+  def set_account_backfill_state(user_id, account_id, backfill_status, pending_count \\ 0) do
+    case update_mail_account(user_id, account_id, %{
+           backfill_status: backfill_status,
+           backfill_pending_count: max(pending_count, 0)
+         }) do
+      {:ok, updated} = ok ->
+        broadcast_account_state(user_id, updated)
+        ok
+
+      err ->
+        err
+    end
+  end
+
+  @spec record_inbox_cursor(
+          Ecto.UUID.t(),
+          Ecto.UUID.t(),
+          non_neg_integer(),
+          non_neg_integer(),
+          map()
+        ) ::
+          {:ok, MailAccount.t()} | {:error, term()}
+  def record_inbox_cursor(user_id, account_id, uid_validity, last_uid, extra_attrs \\ %{}) do
+    attrs =
+      %{
+        inbox_uid_validity: uid_validity,
+        inbox_last_uid: last_uid,
+        status: "active",
+        last_error: nil
+      }
+      |> Map.merge(extra_attrs)
+
+    case update_mail_account(user_id, account_id, attrs) do
+      {:ok, updated} = ok ->
+        if extra_attrs != %{} do
+          broadcast_account_state(user_id, updated)
+        end
+
+        ok
+
+      err ->
+        err
+    end
+  end
+
+  defp broadcast_account_state(user_id, %MailAccount{} = acc) do
+    Phoenix.PubSub.broadcast(
+      Cennad.PubSub,
+      Cennad.Runtime.user_topic(user_id),
+      {:account_status_changed,
+       %{
+         user_id: user_id,
+         account_id: acc.id,
+         status: acc.status,
+         last_error: acc.last_error,
+         backfill_status: acc.backfill_status,
+         backfill_pending_count: acc.backfill_pending_count
+       }}
+    )
   end
 
   @spec list_categories(Ecto.UUID.t()) :: [Category.t()]

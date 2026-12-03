@@ -96,17 +96,25 @@ defmodule Cennad.Ingest do
   newest-first with bounded concurrency.
   """
   @spec start_full_backfill(Ecto.UUID.t(), Ecto.UUID.t()) ::
-          {:ok, %{queued: boolean()}} | {:error, term()}
+          {:ok, %{queued: boolean(), account: Mail.MailAccount.t()}} | {:error, term()}
   def start_full_backfill(user_id, account_id)
       when is_binary(user_id) and is_binary(account_id) do
     case Mail.get_mail_account(user_id, account_id) do
       %Mail.MailAccount{} = account ->
+        {:ok, updated} =
+          Mail.set_account_backfill_state(
+            user_id,
+            account_id,
+            "running",
+            account.backfill_pending_count || 0
+          )
+
         {:ok, _pid} =
           Runtime.async_in_user_tree(user_id, fn ->
-            run_dedicated_full_backfill(user_id, account)
+            run_dedicated_full_backfill(user_id, updated)
           end)
 
-        {:ok, %{queued: true}}
+        {:ok, %{queued: true, account: updated}}
 
       nil ->
         {:error, :account_not_found}
@@ -537,6 +545,9 @@ defmodule Cennad.Ingest do
               |> Enum.reject(&MapSet.member?(already_done_uids, &1))
               |> Enum.sort(:desc)
 
+            total_missing = length(missing_desc)
+            _ = Mail.set_account_backfill_state(user_id, account.id, "running", total_missing)
+
             Phoenix.PubSub.broadcast(
               Cennad.PubSub,
               Runtime.user_topic(user_id),
@@ -545,7 +556,7 @@ defmodule Cennad.Ingest do
                  user_id: user_id,
                  account_id: account.id,
                  state: "backfilling",
-                 total: length(missing_desc)
+                 total: total_missing
                }}
             )
 
@@ -571,7 +582,18 @@ defmodule Cennad.Ingest do
                         cap_days
                       )
 
-                    {next_client, count + length(saved)}
+                    new_count = count + length(saved)
+                    remaining = max(total_missing - new_count, 0)
+
+                    _ =
+                      Mail.set_account_backfill_state(
+                        user_id,
+                        account.id,
+                        "running",
+                        remaining
+                      )
+
+                    {next_client, new_count}
 
                   {:error, _} ->
                     {cur_client, count}
@@ -579,6 +601,7 @@ defmodule Cennad.Ingest do
               end)
 
             _ = final_client
+            _ = Mail.set_account_backfill_state(user_id, account.id, "completed", 0)
 
             Phoenix.PubSub.broadcast(
               Cennad.PubSub,
@@ -586,11 +609,28 @@ defmodule Cennad.Ingest do
               {:sync_progress,
                %{user_id: user_id, account_id: account.id, state: "idle", synced: total_synced}}
             )
+
+            :completed
           end
         end
       after
         Cennad.IMAP.Client.close(client)
       end
+    end
+    |> case do
+      :completed ->
+        :ok
+
+      _ ->
+        _ =
+          Mail.set_account_backfill_state(
+            user_id,
+            account.id,
+            "awaiting_confirmation",
+            account.backfill_pending_count || 0
+          )
+
+        :error
     end
   end
 

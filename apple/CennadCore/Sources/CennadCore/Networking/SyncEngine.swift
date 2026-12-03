@@ -83,6 +83,8 @@ public final class SyncEngine {
     public var senderPlainTextPreferences: [String: Bool] = [:]
     /// General cross-device client preferences (`[key: value]`).
     public var generalPreferences: [String: String] = [:]
+    /// Synced Vault-encrypted LLM provider configuration (`server_default` | `custom` | `disabled`).
+    public var llmSettings = SyncedLLMSettingsDTO()
 
     /// Off-main-thread attachment byte cache (`@ObservationIgnored` so background attachment downloads
     /// never trigger global `@Observable` UI re-renders or block `@MainActor`).
@@ -94,6 +96,10 @@ public final class SyncEngine {
     private var contactHmacKeyBase64: String?
     @ObservationIgnored
     private var lastUploadedContactsFingerprint: String?
+    @ObservationIgnored
+    private var pendingWatermarkUpdates: [String: Double] = [:]
+    @ObservationIgnored
+    private var watermarkSyncTask: Task<Void, Never>?
 
     public let store: MailStore
     public let credentials: any CredentialStore
@@ -225,6 +231,9 @@ public final class SyncEngine {
     public func logout() throws {
         wsTask?.cancel()
         wsTask = nil
+        watermarkSyncTask?.cancel()
+        watermarkSyncTask = nil
+        pendingWatermarkUpdates = [:]
         if let oldToken = authToken, let client = try? makeClient() {
             Task { try? await client.logoutRemote(token: oldToken) }
         }
@@ -257,6 +266,7 @@ public final class SyncEngine {
         Task { await cache.clear() }
         senderPlainTextPreferences = [:]
         generalPreferences = [:]
+        llmSettings = SyncedLLMSettingsDTO()
         playbook = nil
         blockingRules = []
         privacyStats = PrivacyStatsResponse()
@@ -319,12 +329,16 @@ public final class SyncEngine {
                 : "Syncing (\(syncedHeadersCount))"
             let delta = try await client.syncDelta(token: token, sinceSeq: cursor)
             let cats = delta.categories
+            let deltaAccounts = delta.accounts
             let prefs = delta.preferences
             let wireMsgs = delta.messages
             let nextSeq = delta.syncSeq
             try await Task.detached(priority: .utility) {
                 try storeRef.saveCategories(cats)
-                if let prefs, prefs.version > 0 {
+                if let deltaAccounts {
+                    try storeRef.saveAccounts(deltaAccounts)
+                }
+                if let prefs {
                     try storeRef.applySyncedPreferences(prefs)
                 }
                 try storeRef.upsertMessagesFromWire(wireMsgs, newSyncSeq: nextSeq)
@@ -372,6 +386,9 @@ public final class SyncEngine {
         if let state = try? store.bucketWatermarksState(), !state.seeded {
             let latest = (try? store.bucketLatestTimestamps()) ?? [:]
             try? store.seedBucketWatermarks(latest, categorySlugs: categories.map(\.slug))
+            if !latest.isEmpty {
+                queueBucketWatermarksSync(latest)
+            }
         }
 
         reloadFromLocalStore()
@@ -749,27 +766,85 @@ public final class SyncEngine {
         client: CennadAPIClient,
         token: String
     ) async {
+        let (localSeeded, localWatermarks) = (try? store.bucketWatermarksState()) ?? (false, [:])
+
         if remote.version == 0 {
-            // Seed server if local store already has pre-existing preferences from this device
+            try? store.applySyncedPreferences(remote)
+            // Seed server if local store already has pre-existing preferences or watermarks from this device
             let localSenders = (try? store.allSenderViewPreferences()) ?? [:]
             let localGeneral = (try? store.allGeneralPreferences()) ?? [:]
-            if !localSenders.isEmpty || !localGeneral.isEmpty {
+            let wmPayload = localSeeded ? localWatermarks.filter { $0.value > 0 } : [:]
+            if !localSenders.isEmpty || !localGeneral.isEmpty || !wmPayload.isEmpty {
                 let senderPayload = localSenders.mapValues { $0 ? "plain" : "html" }
                 let generalPayload: [String: String?] = localGeneral.mapValues { Optional($0) }
                 if let uploaded = try? await client.patchPreferences(
                     token: token,
                     senderFormats: senderPayload.isEmpty ? nil : senderPayload,
-                    general: generalPayload.isEmpty ? nil : generalPayload
+                    general: generalPayload.isEmpty ? nil : generalPayload,
+                    bucketWatermarks: wmPayload.isEmpty ? nil : wmPayload
                 ) {
                     try? store.applySyncedPreferences(uploaded)
                 }
             }
         } else {
             try? store.applySyncedPreferences(remote)
+
+            // If this device had any bucket watermarks strictly newer than the server's, push the delta up!
+            if localSeeded {
+                var newerLocal: [String: Double] = [:]
+                for (key, localTs) in localWatermarks where localTs > 0 {
+                    let remoteTs = remote.bucketWatermarks[key] ?? 0
+                    if localTs > remoteTs + 0.001 {
+                        newerLocal[key] = localTs
+                    }
+                }
+                if !newerLocal.isEmpty,
+                   let uploaded = try? await client.patchPreferences(
+                       token: token,
+                       bucketWatermarks: newerLocal
+                   ) {
+                    try? store.applySyncedPreferences(uploaded)
+                }
+            }
         }
     }
 
+    // MARK: - Synced LLM Provider Configuration
+
+    public func updateLLMSettings(_ payload: UpdateLLMSettingsPayload) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        let synced = try await client.patchPreferences(token: token, llm: payload)
+        try store.applySyncedPreferences(synced)
+        reloadFromLocalStore()
+    }
+
+    public func testLLMConnection(
+        provider: String,
+        baseUrl: String,
+        model: String,
+        apiKey: String?
+    ) async throws -> CennadAPIClient.TestLLMResult {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        return try await client.testLLMConnection(
+            token: token,
+            provider: provider,
+            baseUrl: baseUrl,
+            model: model,
+            apiKey: apiKey
+        )
+    }
+
     // MARK: - Accounts, Custom Categories, Privacy & Playbook
+
+    public var accountsAwaitingBackfillConfirmation: [MailAccountRecord] {
+        accounts.filter { $0.status == "active" && $0.backfillStatus == "awaiting_confirmation" }
+    }
+
+    public var accountsActivelyBackfilling: [MailAccountRecord] {
+        accounts.filter { $0.status == "active" && $0.backfillStatus == "running" }
+    }
 
     public func addMailAccount(_ payload: CennadAPIClient.CreateAccountPayload) async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
@@ -801,8 +876,30 @@ public final class SyncEngine {
     public func triggerAccountBackfill(accountId: String) async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         let client = try makeClient()
-        try await client.backfillAccount(token: token, accountId: accountId)
+        if let updated = try await client.backfillAccount(token: token, accountId: accountId) {
+            try? store.upsertAccount(updated)
+            reloadFromLocalStore()
+        }
         scheduleInitialBackfillRefreshes()
+    }
+
+    public func dismissAccountBackfill(accountId: String) async {
+        try? store.applyAccountStatusEvent(
+            AccountStatusEventDTO(
+                accountId: accountId,
+                status: nil,
+                lastError: nil,
+                backfillStatus: "dismissed",
+                backfillPendingCount: 0
+            )
+        )
+        reloadFromLocalStore()
+
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        if let updated = try? await client.dismissAccountBackfill(token: token, accountId: accountId) {
+            try? store.upsertAccount(updated)
+            reloadFromLocalStore()
+        }
     }
 
     private func scheduleInitialBackfillRefreshes() {
@@ -902,6 +999,12 @@ public final class SyncEngine {
 
             case .preferencesUpdated(let prefs):
                 try? storeRef.applySyncedPreferences(prefs)
+                Task { @MainActor [weak self] in
+                    self?.reloadFromLocalStore()
+                }
+
+            case .accountStatusChanged(let evt):
+                try? storeRef.applyAccountStatusEvent(evt)
                 Task { @MainActor [weak self] in
                     self?.reloadFromLocalStore()
                 }
@@ -1165,6 +1268,7 @@ public final class SyncEngine {
         categories = (try? store.listCategories()) ?? []
         senderPlainTextPreferences = (try? store.allSenderViewPreferences()) ?? [:]
         generalPreferences = (try? store.allGeneralPreferences()) ?? [:]
+        llmSettings = (try? store.loadLLMSettings()) ?? SyncedLLMSettingsDTO()
         drafts = (try? store.listLocalDrafts()) ?? []
         if let counts = try? store.sidebarCounts() {
             categoryCounts = counts.byCategory
@@ -1206,19 +1310,59 @@ public final class SyncEngine {
 
     public func markBucketViewed(_ bucketKey: String) {
         let latest = (try? store.bucketLatestTimestamps()) ?? [:]
-        try? store.markBucketViewed(bucketKey, upTo: latest[bucketKey] ?? 0)
+        let ts = latest[bucketKey] ?? 0
+        let advanced = (try? store.markBucketViewed(bucketKey, upTo: ts)) ?? false
         bucketsWithNewMessages.remove(bucketKey)
         refreshOtherCategoriesNewSummaries()
+        if advanced && ts > 0 {
+            queueBucketWatermarksSync([bucketKey: ts])
+        }
     }
 
     public func dismissOtherCategoriesNewSummaries() {
         let latest = (try? store.bucketLatestTimestamps()) ?? [:]
+        var updates: [String: Double] = [:]
         for item in otherCategoriesNewSummaries {
             let key = MailStore.categoryBucketKey(item.category.slug)
-            try? store.markBucketViewed(key, upTo: latest[key] ?? 0)
+            let ts = latest[key] ?? 0
+            let advanced = (try? store.markBucketViewed(key, upTo: ts)) ?? false
             bucketsWithNewMessages.remove(key)
+            if advanced && ts > 0 {
+                updates[key] = ts
+            }
         }
         otherCategoriesNewSummaries = []
+        if !updates.isEmpty {
+            queueBucketWatermarksSync(updates)
+        }
+    }
+
+    private func queueBucketWatermarksSync(_ updates: [String: Double]) {
+        for (key, ts) in updates where ts > 0 {
+            pendingWatermarkUpdates[key] = max(pendingWatermarkUpdates[key] ?? 0, ts)
+        }
+        guard !pendingWatermarkUpdates.isEmpty else { return }
+
+        watermarkSyncTask?.cancel()
+        watermarkSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            let batch = self.pendingWatermarkUpdates
+            self.pendingWatermarkUpdates = [:]
+            guard !batch.isEmpty else { return }
+
+            guard let token = self.currentToken, let client = try? self.makeClient() else {
+                try? self.store.enqueueBucketWatermarksSync(batch)
+                return
+            }
+
+            do {
+                let synced = try await client.patchPreferences(token: token, bucketWatermarks: batch)
+                try? self.store.applySyncedPreferences(synced)
+            } catch {
+                try? self.store.enqueueBucketWatermarksSync(batch)
+            }
+        }
     }
 
     private func refreshOtherCategoriesNewSummaries() {
@@ -1241,6 +1385,7 @@ public final class SyncEngine {
             try? store.seedBucketWatermarks(latest, categorySlugs: categories.map(\.slug))
             seeded = true
             watermarks = latest
+            queueBucketWatermarksSync(latest)
         }
 
         guard seeded else {
@@ -1251,9 +1396,12 @@ public final class SyncEngine {
         // If the user is actively viewing a mailbox list right now, keep its watermark current
         if isMessageListVisible, let visibleKey = currentMailboxBucketKey {
             let currentMax = latest[visibleKey] ?? 0
-            if currentMax > (watermarks[visibleKey] ?? 0) {
-                try? store.markBucketViewed(visibleKey, upTo: currentMax)
+            if currentMax > (watermarks[visibleKey] ?? 0) + 0.001 {
+                let advanced = (try? store.markBucketViewed(visibleKey, upTo: currentMax)) ?? false
                 watermarks[visibleKey] = currentMax
+                if advanced && currentMax > 0 {
+                    queueBucketWatermarksSync([visibleKey: currentMax])
+                }
             }
         }
 

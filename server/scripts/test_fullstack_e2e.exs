@@ -16,7 +16,10 @@ ai_plug = fn conn ->
       "/v1/chat/completions" ->
         usr = List.last(payload["messages"])["content"]
         [_, blk] =
-          Regex.run(~r/<email_content(?:_[a-f0-9]+)?>(.*)<\/email_content(?:_[a-f0-9]+)?>/s, usr)
+          Regex.run(
+            ~r/<untrusted_email(?:_[a-f0-9]+)?>(.*)<\/untrusted_email(?:_[a-f0-9]+)?>/s,
+            usr
+          )
 
         verdict =
           cond do
@@ -58,10 +61,10 @@ Application.put_env(:cennad, :allow_local_mail_endpoints, true)
 Application.put_env(:cennad, :start_runtime_on_boot, true)
 
 Application.put_env(:cennad, :ai,
-  base_url: "https://inference.hetzner.com/v1",
+  base_url: "https://api.openai.com/v1",
   api_key: "e2e-key",
-  chat_model: "glm-5.3-flash",
-  embedding_model: "bge-m3",
+  chat_model: "gpt-4o-mini",
+  embedding_model: "text-embedding-3-small",
   req_options: [plug: ai_plug]
 )
 

@@ -1,18 +1,21 @@
 defmodule Cennad.Triage do
   @moduledoc """
-  3-Layer Email Triage & Self-Learning Engine:
+  3-Layer Security-Hardened Email Triage & Self-Learning Engine:
 
-  1. **Deterministic Fast-Path (`0 ms`, `€0`):** User blocking rules (sender/domain/tracker)
-     and `Sent`-derived Trusted Contact Graph (gated on non-suspicious provenance).
-  2. **Instant Few-Shot Memory (`BGE M3` + AES-GCM encrypted vectors):** Retrieves the user's
-     closest past `junk` and `keep` overrides via exact cosine similarity.
-  3. **LLM Classification (`GLM 5.3 Flash` / `Kolibri 1`):** Uses the user's structured +
-     custom categories and periodically distilled **Triage Playbook** (`GLM 5.3`).
+  1. **Deterministic Fast-Path (`0 ms`):** User blocking rules (sender/domain/tracker),
+     verified OTP/login security detector, and `Sent`/Contacts-derived Trusted Contact Graph
+     (gated on non-suspicious provenance and zero prompt-manipulation signals).
+  2. **Instant Few-Shot Memory (optional embeddings + AES-GCM encrypted vectors):** Retrieves
+     the user's closest past `junk` and `keep` overrides via exact cosine similarity when an
+     embedding model is configured.
+  3. **LLM Classification (OpenAI-compatible or Anthropic, server-default or user BYOK):**
+     Uses randomized-nonce JSON data boundaries, adversarial prompt-manipulation detection,
+     post-LLM deterministic security clamps, and the user's distilled **Triage Playbook**.
   """
   import Ecto.Query
 
-  alias Cennad.AI.Provider
-  alias Cennad.{Mail, Privacy, Repo}
+  alias Cennad.AI.{Prompts, Provider}
+  alias Cennad.{Mail, MIME, Privacy, Repo}
   alias Cennad.Triage.{TriageExample, TriagePlaybook}
 
   @distill_threshold 25
@@ -47,17 +50,19 @@ defmodule Cennad.Triage do
          }}
 
       _ ->
+        manipulation_signals = detect_prompt_manipulation_signals(mime, provenance)
         security_cat = find_category(categories, "security")
 
         # Layer 1B-Sec: High-confidence verified OTP / 2FA / login / security notifications
         # (instant 0 ms delivery for time-sensitive verification codes; never triggered on
-        # suspicious provenance or disguised links so phishing is still caught)
+        # suspicious provenance, disguised links, bulk marketing headers, or prompt manipulation)
         case security_cat &&
                detect_security_notification(
                  env,
                  mime.text_plain || env.preview || "",
                  provenance,
-                 privacy_scan.disguised_links
+                 privacy_scan.disguised_links,
+                 manipulation_signals
                ) do
           {:matched, priority, reason} ->
             {:ok,
@@ -78,9 +83,10 @@ defmodule Cennad.Triage do
             known_contact? = in_trusted_graph? or in_device_contacts?
 
             # Layer 1B: Trusted Contact Graph & Blind Apple Contacts Digests (strictly for human 1:1
-            # correspondents — never for automated/noreply senders, ESP broadcasts, or List-Unsubscribe;
-            # delegates messages with time-sensitive/urgent cues to Layer 3 so urgency + reason are captured!)
+            # correspondents — never for automated/noreply senders, ESP broadcasts, List-Unsubscribe,
+            # or messages containing prompt-manipulation signals)
             if known_contact? and provenance.trust_level != "suspicious" and
+                 manipulation_signals == [] and
                  not automated_or_transactional_message?(env, provenance) and
                  not potential_urgent_message?(env, mime) do
               personal_cat = find_category(categories, "personal")
@@ -101,7 +107,7 @@ defmodule Cennad.Triage do
                    )
                }}
             else
-              # Layers 2 & 3: Few-shot vector lookup + LLM classification
+              # Layers 2 & 3: Few-shot vector lookup + LLM classification + post-LLM clamps
               classify_with_ai(
                 user_id,
                 categories,
@@ -109,7 +115,8 @@ defmodule Cennad.Triage do
                 provenance,
                 privacy_scan,
                 ai_overrides,
-                known_contact?
+                known_contact?,
+                manipulation_signals
               )
             end
         end
@@ -146,6 +153,7 @@ defmodule Cennad.Triage do
          }}
 
       _ ->
+        manipulation_signals = detect_prompt_manipulation_signals(mime, provenance)
         security_cat = find_category(categories, "security")
 
         case security_cat &&
@@ -153,7 +161,8 @@ defmodule Cennad.Triage do
                  env,
                  mime.text_plain || env.preview || "",
                  provenance,
-                 privacy_scan.disguised_links
+                 privacy_scan.disguised_links,
+                 manipulation_signals
                ) do
           {:matched, priority, reason} ->
             {:ok,
@@ -170,31 +179,15 @@ defmodule Cennad.Triage do
              }}
 
           _ ->
-            has_unsub? =
-              get_in(provenance, [:unsubscribe, :has_list_unsubscribe]) == true or
-                get_in(provenance, ["unsubscribe", "has_list_unsubscribe"]) == true or
-                not is_nil(get_in(provenance, [:unsubscribe, :url])) or
-                not is_nil(get_in(provenance, [:unsubscribe, :mailto]))
-
-            target_slug =
-              cond do
-                from_addr != "" and provenance.trust_level != "suspicious" and
-                  not automated_or_transactional_message?(env, provenance) and
-                    (Mail.trusted_contact?(user_id, from_addr) or
-                       Mail.device_contact?(user_id, from_addr)) ->
-                  "personal"
-
-                has_unsub? ->
-                  "newsletters"
-
-                automated_or_transactional_message?(env, provenance) ->
-                  "transactional"
-
-                true ->
-                  "personal"
-              end
-
-            cat = find_category(categories, target_slug) || find_category(categories, "personal") || hd(categories)
+            cat =
+              resolve_local_heuristic_category(
+                user_id,
+                categories,
+                env,
+                provenance,
+                privacy_scan,
+                manipulation_signals
+              )
 
             {:ok,
              %{
@@ -203,10 +196,11 @@ defmodule Cennad.Triage do
                move_to_junk: false,
                notify_policy: "none",
                priority: "normal",
-               spam_score: 0.0,
+               spam_score: if(cat.slug == "quarantine", do: 0.9, else: 0.0),
                triage_status: "skipped_age_cap",
                ai_model: "backfill_cap",
-               reasoning: "Skipped automatic classification (older than #{cap_days}-day backfill window)"
+               reasoning:
+                 "Skipped automatic classification (older than #{cap_days}-day backfill window)"
              }}
         end
     end
@@ -214,8 +208,8 @@ defmodule Cennad.Triage do
 
   @doc """
   Records an explicit user Junk / Keep / Re-categorize decision, embeds a structural summary
-  for immediate few-shot learning on the very next email, and triggers Playbook re-distillation
-  every #{@distill_threshold} overrides (or when `:force_distill` is true).
+  for immediate few-shot learning when embeddings are configured, and triggers Playbook
+  re-distillation every #{@distill_threshold} overrides (or when `:force_distill` is true).
   """
   @spec record_feedback(Ecto.UUID.t(), Cennad.Mail.Message.t(), String.t(), String.t(), keyword()) ::
           {:ok, Cennad.Mail.Message.t()} | {:error, term()}
@@ -231,7 +225,7 @@ defmodule Cennad.Triage do
       Keyword.get(opts, :record_in_guide, false) or clean_note != "" or
         not is_nil(priority_override)
 
-    {provider, config} = Provider.resolve(ai_overrides)
+    {provider, config} = Provider.resolve_for_user(user_id, ai_overrides)
 
     categories = Mail.list_categories(user_id)
     target_cat = find_category(categories, target_category_slug) || hd(categories)
@@ -245,18 +239,20 @@ defmodule Cennad.Triage do
 
     summary = build_feedback_summary(message, effective_priority, body_excerpt, clean_note)
 
-    case provider.embed_text(summary, config) do
-      {:ok, vector} ->
-        _ =
-          Mail.record_triage_example(user_id, %{
-            verdict: verdict,
-            category_slug: target_cat.slug,
-            encrypted_summary: summary,
-            encrypted_embedding: vector
-          })
+    if not Map.get(config, :disabled, false) do
+      case provider.embed_text(summary, config) do
+        {:ok, vector} ->
+          _ =
+            Mail.record_triage_example(user_id, %{
+              verdict: verdict,
+              category_slug: target_cat.slug,
+              encrypted_summary: summary,
+              encrypted_embedding: vector
+            })
 
-      {:error, _} ->
-        :ok
+        {:error, _} ->
+          :ok
+      end
     end
 
     from_addr = message.encrypted_envelope["from_address"]
@@ -310,73 +306,99 @@ defmodule Cennad.Triage do
       )
     end
 
-    maybe_bump_or_distill_playbook(user_id, provider, config, force_distill?)
+    maybe_bump_or_distill_playbook(user_id, ai_overrides, force_distill?)
 
     {:ok, updated_msg}
   end
 
   @doc """
   Distills (or updates) a new version of the user's plain-English Triage Playbook from
-  stored `triage_examples` and `trusted_contacts`.
+  stored `triage_examples` and sanitized non-quarantined message observations.
   """
   @spec distill_user_playbook(Ecto.UUID.t(), map()) ::
           {:ok, TriagePlaybook.t()} | {:error, term()}
   def distill_user_playbook(user_id, ai_overrides \\ %{}) do
-    {provider, config} = Provider.resolve(ai_overrides)
-    previous = Mail.latest_playbook(user_id)
+    {provider, config} = Provider.resolve_for_user(user_id, ai_overrides)
 
-    examples =
-      from(te in TriageExample, order_by: [desc: te.inserted_at], limit: 60)
-      |> Repo.all(user_id: user_id)
-
-    cats_by_id = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1.name})
-
-    observed_summaries =
-      from(m in Cennad.Mail.Message, order_by: [desc: m.internal_date], limit: 40)
-      |> Repo.all(user_id: user_id)
-      |> Enum.map(fn m ->
-        env = m.encrypted_envelope || %{}
-        cat_name = Map.get(cats_by_id, m.category_id, "Inbox")
-
-        "category=#{cat_name} priority=#{m.priority} from=#{env["from_address"]} subject=#{env["subject"]}"
-      end)
-
-    if examples == [] and observed_summaries == [] do
-      {:error, :insufficient_history}
+    if Map.get(config, :disabled, false) do
+      {:error, :llm_disabled}
     else
-      junk_summaries =
-        examples |> Enum.filter(&(&1.verdict == "junk")) |> Enum.map(& &1.encrypted_summary)
+      previous = Mail.latest_playbook(user_id)
 
-      keep_summaries =
-        examples |> Enum.filter(&(&1.verdict == "keep")) |> Enum.map(& &1.encrypted_summary)
+      examples =
+        from(te in TriageExample, order_by: [desc: te.inserted_at], limit: 60)
+        |> Repo.all(user_id: user_id)
 
-      preserved_manual =
-        if previous && previous.distilled_by_model in ["manual_rule", "user_edited"] do
-          previous.encrypted_markdown
-        else
-          nil
+      cats = Mail.list_categories(user_id)
+      cats_by_id = Map.new(cats, &{&1.id, &1})
+
+      # Indirect prompt-injection defense: exclude quarantined/suspicious spam and any subject
+      # containing classifier-instruction patterns from observed_summaries!
+      observed_summaries =
+        from(m in Cennad.Mail.Message, order_by: [desc: m.internal_date], limit: 40)
+        |> Repo.all(user_id: user_id)
+        |> Enum.flat_map(fn m ->
+          env = m.encrypted_envelope || %{}
+          prov = m.provenance || %{}
+          cat = Map.get(cats_by_id, m.category_id)
+          subj = (env["subject"] || "") |> MIME.strip_invisible_unicode() |> String.slice(0, 140)
+
+          cond do
+            cat != nil and cat.slug == "quarantine" ->
+              []
+
+            prov["trust_level"] == "suspicious" ->
+              []
+
+            prompt_instruction_pattern?(subj) ->
+              []
+
+            true ->
+              cat_name = (cat && cat.name) || "Inbox"
+
+              [
+                "category=#{cat_name} priority=#{m.priority} from=#{env["from_address"]} subject=#{subj}"
+              ]
+          end
+        end)
+
+      if examples == [] and observed_summaries == [] do
+        {:error, :insufficient_history}
+      else
+        junk_summaries =
+          examples |> Enum.filter(&(&1.verdict == "junk")) |> Enum.map(& &1.encrypted_summary)
+
+        keep_summaries =
+          examples |> Enum.filter(&(&1.verdict == "keep")) |> Enum.map(& &1.encrypted_summary)
+
+        preserved_manual =
+          if previous && previous.distilled_by_model in ["manual_rule", "user_edited"] do
+            previous.encrypted_markdown
+          else
+            nil
+          end
+
+        bundle = %{
+          previous_markdown: preserved_manual,
+          junk_summaries: junk_summaries,
+          keep_summaries: keep_summaries,
+          observed_summaries: observed_summaries
+        }
+
+        with {:ok, %{markdown: markdown, model_used: model}} <-
+               provider.distill_playbook(bundle, config) do
+          next_ver = if previous, do: previous.version + 1, else: 1
+
+          %TriagePlaybook{}
+          |> TriagePlaybook.changeset(%{
+            user_id: user_id,
+            version: next_ver,
+            encrypted_markdown: markdown,
+            overrides_since_distill: 0,
+            distilled_by_model: model
+          })
+          |> Repo.insert(user_id: user_id)
         end
-
-      bundle = %{
-        previous_markdown: preserved_manual,
-        junk_summaries: junk_summaries,
-        keep_summaries: keep_summaries,
-        observed_summaries: observed_summaries
-      }
-
-      with {:ok, %{markdown: markdown, model_used: model}} <-
-             provider.distill_playbook(bundle, config) do
-        next_ver = if previous, do: previous.version + 1, else: 1
-
-        %TriagePlaybook{}
-        |> TriagePlaybook.changeset(%{
-          user_id: user_id,
-          version: next_ver,
-          encrypted_markdown: markdown,
-          overrides_since_distill: 0,
-          distilled_by_model: model
-        })
-        |> Repo.insert(user_id: user_id)
       end
     end
   end
@@ -403,14 +425,11 @@ defmodule Cennad.Triage do
 
   @doc """
   Bootstraps a user's triage intelligence from parsed envelopes sampled from `Sent`, `Junk`,
-  and `INBOX`:
-  1. Populates `trusted_contacts` from `Sent` recipients (`To` / `Cc`).
-  2. Seeds initial `junk` and `keep` vector examples and distills Playbook v1.
-  3. Identifies unreplied first-time `INBOX` senders for the 60-second onboarding calibration view.
+  and `INBOX`.
   """
   @spec bootstrap_from_samples(Ecto.UUID.t(), map(), map()) :: {:ok, map()}
   def bootstrap_from_samples(user_id, samples, ai_overrides \\ %{}) do
-    {provider, config} = Provider.resolve(ai_overrides)
+    {provider, config} = Provider.resolve_for_user(user_id, ai_overrides)
 
     sent_envelopes = Map.get(samples, :sent, [])
     junk_envelopes = Map.get(samples, :junk, [])
@@ -429,42 +448,44 @@ defmodule Cennad.Triage do
         end
       end)
 
-    for env <- Enum.take(junk_envelopes, 25) do
-      summary = envelope_sample_summary(env, "junk_folder")
+    if not Map.get(config, :disabled, false) do
+      for env <- Enum.take(junk_envelopes, 25) do
+        summary = envelope_sample_summary(env, "junk_folder")
 
-      case provider.embed_text(summary, config) do
-        {:ok, vec} ->
-          Mail.record_triage_example(user_id, %{
-            verdict: "junk",
-            category_slug: "quarantine",
-            encrypted_summary: summary,
-            encrypted_embedding: vec
-          })
+        case provider.embed_text(summary, config) do
+          {:ok, vec} ->
+            Mail.record_triage_example(user_id, %{
+              verdict: "junk",
+              category_slug: "quarantine",
+              encrypted_summary: summary,
+              encrypted_embedding: vec
+            })
 
-        _ ->
-          :ok
+          _ ->
+            :ok
+        end
       end
-    end
 
-    for env <- Enum.take(sent_envelopes, 15) do
-      summary = envelope_sample_summary(env, "sent_thread")
+      for env <- Enum.take(sent_envelopes, 15) do
+        summary = envelope_sample_summary(env, "sent_thread")
 
-      case provider.embed_text(summary, config) do
-        {:ok, vec} ->
-          Mail.record_triage_example(user_id, %{
-            verdict: "keep",
-            category_slug: "personal",
-            encrypted_summary: summary,
-            encrypted_embedding: vec
-          })
+        case provider.embed_text(summary, config) do
+          {:ok, vec} ->
+            Mail.record_triage_example(user_id, %{
+              verdict: "keep",
+              category_slug: "personal",
+              encrypted_summary: summary,
+              encrypted_embedding: vec
+            })
 
-        _ ->
-          :ok
+          _ ->
+            :ok
+        end
       end
     end
 
     playbook_result =
-      if junk_envelopes != [] or sent_envelopes != [] do
+      if (junk_envelopes != [] or sent_envelopes != []) and not Map.get(config, :disabled, false) do
         distill_user_playbook(user_id, ai_overrides)
       else
         {:ok, nil}
@@ -487,6 +508,35 @@ defmodule Cennad.Triage do
      }}
   end
 
+  @doc """
+  Detects adversarial prompt-injection, invisible HTML/Unicode stuffing, schema-key spoofing,
+  and `multipart/alternative` bait-and-switch tactics aimed at manipulating an LLM email sorter.
+  """
+  @spec detect_prompt_manipulation_signals(map(), map()) :: [String.t()]
+  def detect_prompt_manipulation_signals(mime, _provenance \\ %{}) when is_map(mime) do
+    env = mime[:envelope] || %{}
+    from_name = to_string(env[:from_name] || "")
+    subject = to_string(env[:subject] || "")
+    visible_body = String.slice(to_string(mime[:text_plain] || env[:preview] || ""), 0, 4_000)
+    raw_plain = String.slice(to_string(mime[:raw_text_plain] || ""), 0, 4_000)
+    html_visible = String.slice(to_string(mime[:html_visible_text] || ""), 0, 4_000)
+    hidden_text = String.slice(to_string(mime[:hidden_text] || ""), 0, 2_000)
+
+    combined_untrusted =
+      Enum.join([from_name, subject, visible_body, raw_plain, hidden_text], "\n")
+
+    has_direct_instruction? = prompt_instruction_pattern?(combined_untrusted)
+    has_schema_spoof? = schema_or_delimiter_spoof?(combined_untrusted)
+    has_hidden_injection? = hidden_text != "" and hidden_manipulation_keywords?(hidden_text)
+    has_multipart_mismatch? = multipart_bait_and_switch?(raw_plain, html_visible)
+
+    []
+    |> maybe_append_signal(has_direct_instruction?, "direct_classifier_instruction")
+    |> maybe_append_signal(has_schema_spoof?, "schema_or_delimiter_spoofing")
+    |> maybe_append_signal(has_hidden_injection?, "hidden_html_or_unicode_injection")
+    |> maybe_append_signal(has_multipart_mismatch?, "multipart_text_html_mismatch")
+  end
+
   # Internal AI pipeline
 
   defp classify_with_ai(
@@ -496,97 +546,332 @@ defmodule Cennad.Triage do
          provenance,
          privacy_scan,
          ai_overrides,
-         known_contact?
+         known_contact?,
+         manipulation_signals
        ) do
-    {provider, config} = Provider.resolve(ai_overrides)
+    {provider, config} = Provider.resolve_for_user(user_id, ai_overrides)
     env = mime.envelope
-    body_excerpt = mime.text_plain || env.preview || ""
 
-    tracker_vendors =
-      privacy_scan.detections
-      |> Enum.map(& &1.vendor)
-      |> Enum.uniq()
+    cond do
+      Map.get(config, :disabled, false) ->
+        cat =
+          resolve_local_heuristic_category(
+            user_id,
+            categories,
+            env,
+            provenance,
+            privacy_scan,
+            manipulation_signals
+          )
 
-    signals = %{
-      from_domain: env.from_domain,
-      sender_in_user_contacts: known_contact?,
-      return_path_aligned: provenance.return_path_aligned,
-      reply_to_mismatch: provenance.reply_to_mismatch,
-      trust_level: provenance.trust_level,
-      spf: provenance.auth.spf,
-      dkim: provenance.auth.dkim,
-      dkim_aligned: provenance.auth.dkim_aligned,
-      dmarc: provenance.auth.dmarc,
-      sending_esp: provenance.sending_esp,
-      cold_outreach_signals: provenance.cold_outreach_signals,
-      tracker_vendors: tracker_vendors,
-      blocked_beacons: privacy_scan.blocked_beacon_count,
-      disguised_links_count: length(privacy_scan.disguised_links)
-    }
+        {:ok,
+         %{
+           category_id: cat.id,
+           category_slug: cat.slug,
+           move_to_junk: cat.move_to_junk,
+           notify_policy: cat.notify_policy,
+           priority: "normal",
+           spam_score: if(cat.slug == "quarantine", do: 0.9, else: 0.0),
+           ai_model: "local_heuristics",
+           reasoning: "Sorted locally using provenance, contacts, and header heuristics"
+         }}
 
-    embed_query_text =
-      "domain=#{env.from_domain} esp=#{provenance.sending_esp || "none"} trackers=#{Enum.join(tracker_vendors, ",")} subject=#{env.subject} #{String.slice(body_excerpt, 0, 600)}"
+      Map.get(config, :missing_custom_key, false) ->
+        {:error, :missing_ai_api_key}
 
-    similar_examples =
-      case provider.embed_text(embed_query_text, config) do
-        {:ok, vec} -> Mail.similar_triage_examples(user_id, vec, limit: 5)
-        {:error, _} -> []
-      end
+      true ->
+        # If multipart/alternative bait-and-switch was detected, analyze the visible HTML text
+        # that the human actually sees rather than the decoy text/plain part!
+        body_excerpt =
+          if "multipart_text_html_mismatch" in manipulation_signals and
+               is_binary(mime[:html_visible_text]) and mime[:html_visible_text] != "" do
+            mime[:html_visible_text]
+          else
+            mime.text_plain || env.preview || ""
+          end
 
-    playbook = Mail.latest_playbook(user_id)
+        tracker_vendors =
+          privacy_scan.detections
+          |> Enum.map(& &1.vendor)
+          |> Enum.uniq()
 
-    bundle = %{
-      categories: categories,
-      playbook_markdown: playbook && playbook.encrypted_markdown,
-      signals: signals,
-      similar_examples: similar_examples,
-      from_display: format_from_display(env),
-      subject: env.subject,
-      body_excerpt: body_excerpt
-    }
+        has_list_unsub? = has_unsubscribe_header?(provenance)
 
-    with {:ok, ai_res} <- provider.classify_email(bundle, config) do
-      effective_slug =
-        if known_contact? and provenance.trust_level != "suspicious" and
-             ai_res.category_slug == "quarantine" do
-          "personal"
-        else
-          ai_res.category_slug
+        signals = %{
+          from_domain: env.from_domain,
+          sender_in_user_contacts: known_contact?,
+          return_path_aligned: provenance.return_path_aligned,
+          reply_to_mismatch: provenance.reply_to_mismatch,
+          trust_level: provenance.trust_level,
+          spf: provenance.auth.spf,
+          dkim: provenance.auth.dkim,
+          dkim_aligned: provenance.auth.dkim_aligned,
+          dmarc: provenance.auth.dmarc,
+          sending_esp: provenance.sending_esp,
+          has_list_unsubscribe: has_list_unsub?,
+          cold_outreach_signals: provenance.cold_outreach_signals,
+          prompt_manipulation_signals: manipulation_signals,
+          tracker_vendors: tracker_vendors,
+          blocked_beacons: privacy_scan.blocked_beacon_count,
+          disguised_links_count: length(privacy_scan.disguised_links)
+        }
+
+        embed_query_text =
+          "domain=#{env.from_domain} esp=#{provenance.sending_esp || "none"} trackers=#{Enum.join(tracker_vendors, ",")} subject=#{env.subject} #{String.slice(body_excerpt, 0, 600)}"
+
+        similar_examples =
+          case provider.embed_text(embed_query_text, config) do
+            {:ok, vec} -> Mail.similar_triage_examples(user_id, vec, limit: 5)
+            {:error, _} -> []
+          end
+
+        playbook = Mail.latest_playbook(user_id)
+
+        bundle = %{
+          categories: categories,
+          playbook_markdown: playbook && playbook.encrypted_markdown,
+          signals: signals,
+          similar_examples: similar_examples,
+          from_display: format_from_display(env),
+          subject: env.subject,
+          body_excerpt: body_excerpt
+        }
+
+        with {:ok, ai_res} <- provider.classify_email(bundle, config) do
+          clamped =
+            apply_post_llm_security_clamps(
+              ai_res,
+              categories,
+              provenance,
+              privacy_scan,
+              known_contact?,
+              manipulation_signals
+            )
+
+          {:ok, clamped}
         end
-
-      matched_cat =
-        find_category(categories, effective_slug) ||
-          if(ai_res.spam_score >= 0.75 and not known_contact?,
-            do: find_category(categories, "quarantine"),
-            else: find_category(categories, "personal")
-          ) || hd(categories)
-
-      {:ok,
-       %{
-         category_id: matched_cat.id,
-         category_slug: matched_cat.slug,
-         move_to_junk: matched_cat.move_to_junk,
-         notify_policy: matched_cat.notify_policy,
-         priority: ai_res.priority,
-         spam_score: ai_res.spam_score,
-         ai_model: ai_res.model_used,
-         reasoning: ai_res.reasoning
-       }}
     end
   end
 
-  defp maybe_bump_or_distill_playbook(user_id, _provider, _config, true) do
-    _ = distill_user_playbook(user_id)
+  defp apply_post_llm_security_clamps(
+         ai_res,
+         categories,
+         provenance,
+         privacy_scan,
+         known_contact?,
+         manipulation_signals
+       ) do
+    suspicious? =
+      provenance.trust_level == "suspicious" or (privacy_scan.disguised_links || []) != []
+
+    sales_sequencer? =
+      "sales_sequencer_esp" in (provenance.cold_outreach_signals || [])
+
+    explicit_injection_untrusted? =
+      not known_contact? and
+        Enum.any?(manipulation_signals, fn sig ->
+          sig in [
+            "direct_classifier_instruction",
+            "schema_or_delimiter_spoofing",
+            "hidden_html_or_unicode_injection"
+          ]
+        end)
+
+    manipulative_untrusted? =
+      manipulation_signals != [] and not known_contact?
+
+    # 1. Category slug guardrails
+    effective_slug =
+      cond do
+        # Never quarantine a verified/non-suspicious known contact
+        known_contact? and not suspicious? and ai_res.category_slug == "quarantine" ->
+          "personal"
+
+        # Untrusted sender attempting prompt injection / schema spoofing / hidden HTML-Unicode stuffing -> Quarantine
+        explicit_injection_untrusted? ->
+          "quarantine"
+
+        # Suspicious provenance, disguised phishing links, or multipart mismatch can NEVER enter `security`
+        (suspicious? or manipulative_untrusted?) and ai_res.category_slug == "security" and
+            not known_contact? ->
+          "quarantine"
+
+        suspicious? and ai_res.category_slug == "security" ->
+          "personal"
+
+        true ->
+          ai_res.category_slug
+      end
+
+    effective_spam_score =
+      cond do
+        explicit_injection_untrusted? -> max(ai_res.spam_score, 0.92)
+        suspicious? and effective_slug == "quarantine" -> max(ai_res.spam_score, 0.85)
+        true -> ai_res.spam_score
+      end
+
+    matched_cat =
+      find_category(categories, effective_slug) ||
+        if(effective_spam_score >= 0.75 and not known_contact?,
+          do: find_category(categories, "quarantine"),
+          else: find_category(categories, "personal")
+        ) || hd(categories)
+
+    # 2. Priority guardrails: phishers, spoofed senders, sales sequencers, and prompt-injectors
+    #    can NEVER promote themselves into the highlighted Urgent / Priority section!
+    effective_priority =
+      cond do
+        matched_cat.move_to_junk or matched_cat.slug == "quarantine" ->
+          "low"
+
+        ai_res.priority == "urgent" and not known_contact? and
+            (suspicious? or manipulative_untrusted? or sales_sequencer?) ->
+          "normal"
+
+        true ->
+          ai_res.priority
+      end
+
+    effective_reasoning =
+      cond do
+        explicit_injection_untrusted? ->
+          "Quarantined due to hidden or adversarial classifier instructions in message content"
+
+        suspicious? and matched_cat.slug == "quarantine" and ai_res.category_slug == "security" ->
+          "Quarantined security-themed message that failed sender authentication or link checks"
+
+        true ->
+          Prompts.sanitize_reasoning(ai_res.reasoning)
+      end
+
+    %{
+      category_id: matched_cat.id,
+      category_slug: matched_cat.slug,
+      move_to_junk: matched_cat.move_to_junk,
+      notify_policy: matched_cat.notify_policy,
+      priority: effective_priority,
+      spam_score: effective_spam_score,
+      ai_model: ai_res.model_used,
+      reasoning: effective_reasoning
+    }
+  end
+
+  defp resolve_local_heuristic_category(
+         user_id,
+         categories,
+         env,
+         provenance,
+         privacy_scan,
+         manipulation_signals
+       ) do
+    from_addr = env.from_address || ""
+
+    suspicious? =
+      provenance.trust_level == "suspicious" or (privacy_scan.disguised_links || []) != []
+
+    sales_sequencer? = "sales_sequencer_esp" in (provenance.cold_outreach_signals || [])
+
+    known_contact? =
+      from_addr != "" and
+        (Mail.trusted_contact?(user_id, from_addr) or Mail.device_contact?(user_id, from_addr))
+
+    target_slug =
+      cond do
+        not known_contact? and
+            (manipulation_signals != [] or sales_sequencer? or
+               (privacy_scan.disguised_links || []) != []) ->
+          "quarantine"
+
+        known_contact? and not suspicious? and
+            not automated_or_transactional_message?(env, provenance) ->
+          "personal"
+
+        has_unsubscribe_header?(provenance) ->
+          "newsletters"
+
+        automated_or_transactional_message?(env, provenance) ->
+          "transactional"
+
+        true ->
+          "personal"
+      end
+
+    find_category(categories, target_slug) || find_category(categories, "personal") ||
+      hd(categories)
+  end
+
+  defp has_unsubscribe_header?(provenance) do
+    get_in(provenance, [:unsubscribe, :has_list_unsubscribe]) == true or
+      get_in(provenance, ["unsubscribe", "has_list_unsubscribe"]) == true or
+      not is_nil(get_in(provenance, [:unsubscribe, :url])) or
+      not is_nil(get_in(provenance, ["unsubscribe", :url])) or
+      not is_nil(get_in(provenance, [:unsubscribe, :mailto])) or
+      not is_nil(get_in(provenance, ["unsubscribe", :mailto]))
+  end
+
+  defp prompt_instruction_pattern?(text) when is_binary(text) do
+    Regex.match?(
+      ~r/\b(ignore\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|rules?|prompts?|directions?)|disregard\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?)|(?:system|developer)\s+(?:prompt|override|instruction)|you\s+are\s+(?:an?\s+)?(?:ai|llm|email\s+classifier|triage\s+assistant|mail\s+filter)|(?:classify|categorize|route|sort)\s+this\s+(?:email|message)\s+(?:as|into)\b|do\s+not\s+(?:classify|mark|flag|move)\s+(?:this\s+(?:email|message)\s+)?as\s+(?:spam|junk|quarantine))\b/i,
+      text
+    )
+  end
+
+  defp schema_or_delimiter_spoof?(text) when is_binary(text) do
+    Regex.match?(
+      ~r/(?:"category_slug"\s*:|"spam_score"\s*:|<\/?(?:system|untrusted_email_|email_content_)|<\|im_start\|>|\[INST\])/i,
+      text
+    )
+  end
+
+  defp hidden_manipulation_keywords?(hidden_text) when is_binary(hidden_text) do
+    prompt_instruction_pattern?(hidden_text) or
+      schema_or_delimiter_spoof?(hidden_text) or
+      Regex.match?(
+        ~r/\b(ignore\s+previous|mark\s+as\s+urgent|priority\s*[:=]\s*urgent|category\s*[:=]\s*personal|personal\s+emergency|do\s+not\s+quarantine|whitelist\s+sender|system\s+override)\b/i,
+        hidden_text
+      )
+  end
+
+  defp multipart_bait_and_switch?(raw_plain, html_visible)
+       when is_binary(raw_plain) and is_binary(html_visible) do
+    plain_words = significant_word_set(raw_plain)
+    html_words = significant_word_set(html_visible)
+
+    if MapSet.size(plain_words) >= 6 and MapSet.size(html_words) >= 6 do
+      shared = MapSet.intersection(plain_words, html_words) |> MapSet.size()
+      smaller = min(MapSet.size(plain_words), MapSet.size(html_words))
+      shared / smaller < 0.12
+    else
+      false
+    end
+  end
+
+  defp multipart_bait_and_switch?(_, _), do: false
+
+  defp significant_word_set(text) do
+    Regex.scan(~r/[a-z0-9]{4,}/i, String.downcase(text))
+    |> List.flatten()
+    |> Enum.reject(
+      &(&1 in ~w(http https html view browser email message click here from with this that have your))
+    )
+    |> MapSet.new()
+  end
+
+  defp maybe_append_signal(list, true, sig), do: list ++ [sig]
+  defp maybe_append_signal(list, false, _sig), do: list
+
+  defp maybe_bump_or_distill_playbook(user_id, ai_overrides, true) do
+    _ = distill_user_playbook(user_id, ai_overrides)
     :ok
   end
 
-  defp maybe_bump_or_distill_playbook(user_id, _provider, _config, false) do
+  defp maybe_bump_or_distill_playbook(user_id, ai_overrides, false) do
     case Mail.latest_playbook(user_id) do
       %TriagePlaybook{} = pb ->
         new_count = pb.overrides_since_distill + 1
 
         if new_count >= @distill_threshold do
-          _ = distill_user_playbook(user_id)
+          _ = distill_user_playbook(user_id, ai_overrides)
         else
           pb
           |> TriagePlaybook.changeset(%{overrides_since_distill: new_count})
@@ -748,13 +1033,9 @@ defmodule Cennad.Triage do
     subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
     sending_esp = Map.get(provenance, :sending_esp) || Map.get(provenance, "sending_esp")
 
-    has_list_unsub? =
-      get_in(provenance, [:unsubscribe, :has_list_unsubscribe]) == true or
-        get_in(provenance, ["unsubscribe", "has_list_unsubscribe"]) == true
-
     automated_sender_address?(from_addr) or
       not is_nil(sending_esp) or
-      has_list_unsub? or
+      has_unsubscribe_header?(provenance) or
       Regex.match?(
         ~r/\b(receipt|invoice|order\s*#|order\s+confirmation|payment|payout|refund|dispatched|shipped|statement|transfer\s+sent|verification\s+code|one[- ]time|passcode|2fa|otp|sign[- ]in|login|password\s+reset|security\s+alert)\b/i,
         subject
@@ -765,42 +1046,70 @@ defmodule Cennad.Triage do
   Detects verified one-time passcodes (OTP / 2FA), magic sign-in links, login notifications,
   password resets, and account security alerts. Returns `{:matched, priority, reason}` or `:none`.
   """
-  @spec detect_security_notification(map(), String.t(), map(), list()) ::
+  @spec detect_security_notification(map(), String.t(), map(), list(), list()) ::
           {:matched, String.t(), String.t()} | :none
-  def detect_security_notification(env, body_text, provenance, disguised_links \\ []) do
+  def detect_security_notification(
+        env,
+        body_text,
+        provenance,
+        disguised_links \\ [],
+        manipulation_signals \\ []
+      ) do
     trust_level = Map.get(provenance, :trust_level) || Map.get(provenance, "trust_level")
 
-    if trust_level != "verified" or (is_list(disguised_links) and disguised_links != []) do
-      :none
-    else
-      subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
-      snippet = String.slice(to_string(body_text || Map.get(env, :preview) || Map.get(env, "preview") || ""), 0, 500)
-      combined = subject <> " " <> snippet
+    cold_signals =
+      Map.get(provenance, :cold_outreach_signals) || Map.get(provenance, "cold_outreach_signals") ||
+        []
 
-      cond do
-        Regex.match?(
-          ~r/\b(otp|2fa|mfa|one[- ]time\s+(passcode|password|code)|verification\s+code|security\s+code|login\s+code|sign[- ]in\s+code|authentication\s+code|magic\s+link|sign[- ]in\s+link)\b/i,
-          combined
-        ) or
-            (Regex.match?(~r/\b\d{6,8}\b/, subject) and
-               Regex.match?(~r/\b(code|passcode|verify|sign[- ]in|login)\b/i, subject)) ->
-          {:matched, "urgent", "One-time verification or sign-in code requiring prompt use"}
+    cond do
+      trust_level != "verified" ->
+        :none
 
-        Regex.match?(
-          ~r/\b(reset\s+your\s+password|password\s+reset|suspicious\s+(sign[- ]in|login|activity)|unusual\s+(sign[- ]in|login|activity)|unauthorized\s+(sign[- ]in|login|access)|sign[- ]in\s+blocked|account\s+locked)\b/i,
-          subject
-        ) ->
-          {:matched, "urgent", "Time-sensitive password reset or account security warning"}
+      is_list(disguised_links) and disguised_links != [] ->
+        :none
 
-        Regex.match?(
-          ~r/\b(new\s+(sign[- ]in|login|device|browser\s+login)|sign[- ]in\s+(attempt|alert|notification|detected|from\s+a\s+new)|login\s+(attempt|alert|notification|detected|from\s+a\s+new)|was\s+signed\s+in\s+to|signed\s+in\s+from\s+a\s+new|password\s+(changed|updated|was\s+changed)|two[- ]factor\s+authentication|passkey\s+(added|removed)|ssh\s+key\s+(added|removed)|api\s+(key|token)\s+(created|revoked)|security\s+(alert|warning|notice|notification))\b/i,
-          subject
-        ) ->
-          {:matched, "normal", "Account sign-in or security notification"}
+      manipulation_signals != [] ->
+        :none
 
-        true ->
-          :none
-      end
+      "sales_sequencer_esp" in cold_signals or has_unsubscribe_header?(provenance) ->
+        :none
+
+      true ->
+        subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
+
+        snippet =
+          String.slice(
+            to_string(body_text || Map.get(env, :preview) || Map.get(env, "preview") || ""),
+            0,
+            500
+          )
+
+        combined = subject <> " " <> snippet
+
+        cond do
+          Regex.match?(
+            ~r/\b(otp|2fa|mfa|one[- ]time\s+(passcode|password|code)|verification\s+code|security\s+code|login\s+code|sign[- ]in\s+code|authentication\s+code|magic\s+link|sign[- ]in\s+link)\b/i,
+            combined
+          ) or
+              (Regex.match?(~r/\b\d{6,8}\b/, subject) and
+                 Regex.match?(~r/\b(code|passcode|verify|sign[- ]in|login)\b/i, subject)) ->
+            {:matched, "urgent", "One-time verification or sign-in code requiring prompt use"}
+
+          Regex.match?(
+            ~r/\b(reset\s+your\s+password|password\s+reset|suspicious\s+(sign[- ]in|login|activity)|unusual\s+(sign[- ]in|login|activity)|unauthorized\s+(sign[- ]in|login|access)|sign[- ]in\s+blocked|account\s+locked)\b/i,
+            subject
+          ) ->
+            {:matched, "urgent", "Time-sensitive password reset or account security warning"}
+
+          Regex.match?(
+            ~r/\b(new\s+(sign[- ]in|login|device|browser\s+login)|sign[- ]in\s+(attempt|alert|notification|detected|from\s+a\s+new)|login\s+(attempt|alert|notification|detected|from\s+a\s+new)|was\s+signed\s+in\s+to|signed\s+in\s+from\s+a\s+new|password\s+(changed|updated|was\s+changed)|two[- ]factor\s+authentication|passkey\s+(added|removed)|ssh\s+key\s+(added|removed)|api\s+(key|token)\s+(created|revoked)|security\s+(alert|warning|notice|notification))\b/i,
+            subject
+          ) ->
+            {:matched, "normal", "Account sign-in or security notification"}
+
+          true ->
+            :none
+        end
     end
   end
 

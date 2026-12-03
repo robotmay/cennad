@@ -19,6 +19,11 @@ public struct AppSettingsView: View {
                     Label("Account", systemImage: "person.crop.circle")
                 }
 
+            AISortingSettingsPane(engine: engine)
+                .tabItem {
+                    Label("AI Sorting", systemImage: "sparkles")
+                }
+
             ReadingSettingsPane(engine: engine)
                 .tabItem {
                     Label("Reading", systemImage: "envelope.open")
@@ -34,11 +39,12 @@ public struct AppSettingsView: View {
                     Label("Composing", systemImage: "square.and.pencil")
                 }
         }
-        .frame(width: 580, height: 520)
+        .frame(width: 600, height: 560)
         #else
         NavigationStack {
             Form {
                 AccountOverviewSection(engine: engine)
+                AISortingSettingsSections(engine: engine)
                 ReadingSettingsSections(engine: engine)
                 AppearanceSettingsSections(engine: engine)
                 ComposingSettingsSections(engine: engine)
@@ -351,10 +357,342 @@ private struct AccountOverviewSection: View {
                 Text("Last Year").tag(365)
                 Text("All Mail (No Limit)").tag(0)
             }
+
+            ForEach(engine.accounts.filter { $0.status == "active" }) { acc in
+                LabeledContent(acc.label) {
+                    if acc.backfillStatus == "running" {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(
+                                acc.backfillPendingCount > 0
+                                    ? "Backfilling (\(acc.backfillPendingCount) left)…"
+                                    : "Backfilling…"
+                            )
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Button(
+                            acc.backfillStatus == "awaiting_confirmation" && acc.backfillPendingCount > 0
+                                ? "Backfill Older (\(acc.backfillPendingCount))"
+                                : "Backfill Older Mail"
+                        ) {
+                            Task { try? await engine.triggerAccountBackfill(accountId: acc.id) }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
         } header: {
             Text("Mailbox Sync & Sorting")
         } footer: {
             Text("Caps automatic category classification when importing mailbox history (default: 90 days). Messages older than this window are still downloaded, verified, and stripped of trackers without running remote classification.")
+        }
+    }
+}
+
+// MARK: - AI Sorting Tab (Synced Encrypted LLM Configuration)
+
+private struct AISortingSettingsPane: View {
+    @Bindable var engine: SyncEngine
+
+    var body: some View {
+        Form {
+            AISortingSettingsSections(engine: engine)
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct AISortingSettingsSections: View {
+    @Bindable var engine: SyncEngine
+
+    @State private var mode: String = "server_default"
+    @State private var provider: String = "openai_compatible"
+    @State private var baseUrl: String = ""
+    @State private var model: String = ""
+    @State private var embeddingModel: String = ""
+    @State private var apiKeyDraft: String = ""
+    @State private var isSaving: Bool = false
+    @State private var isTesting: Bool = false
+    @State private var statusMessage: String?
+    @State private var statusIsSuccess: Bool = false
+    @State private var didLoadInitial: Bool = false
+
+    private var defaultBaseUrlPlaceholder: String {
+        provider == "anthropic" ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"
+    }
+
+    private var defaultModelPlaceholder: String {
+        provider == "anthropic" ? "claude-haiku-4-5" : "gpt-4o-mini"
+    }
+
+    var body: some View {
+        Section {
+            Picker("Classification Mode", selection: $mode) {
+                Text(
+                    engine.llmSettings.serverLlmAvailable
+                        ? "Server Default"
+                        : "Server Default (Not Provided)"
+                )
+                .tag("server_default")
+
+                Text("Custom Provider (Synced)").tag("custom")
+                Text("Off (Local Rules Only)").tag("disabled")
+            }
+            .onChange(of: mode) { _, newMode in
+                guard didLoadInitial, newMode != engine.llmSettings.mode else { return }
+                statusMessage = nil
+                if newMode != "custom" {
+                    Task { await saveModeImmediately(newMode) }
+                }
+            }
+
+            if mode == "server_default" && !engine.llmSettings.serverLlmAvailable {
+                Label(
+                    "This server does not provide a shared AI key. Choose Custom Provider below to connect your own OpenAI-compatible or Anthropic account.",
+                    systemImage: "info.circle"
+                )
+                .font(.footnote)
+                .foregroundStyle(.orange)
+            }
+        } header: {
+            Text("AI Sorting")
+        } footer: {
+            Text("Your sorting provider settings and API key are encrypted with AES-256-GCM in your Cennad vault and synced across your Mac and iOS devices so incoming mail can be sorted continuously in the background.")
+        }
+        .onAppear {
+            loadFromEngine()
+            didLoadInitial = true
+        }
+        .onChange(of: engine.llmSettings) { _, _ in
+            loadFromEngine()
+        }
+
+        if mode == "custom" {
+            Section {
+                Picker("API Format", selection: $provider) {
+                    Text("OpenAI-Compatible (/chat/completions)").tag("openai_compatible")
+                    Text("Anthropic (/messages)").tag("anthropic")
+                }
+                .onChange(of: provider) { _, newProv in
+                    if newProv == "anthropic" && (baseUrl.isEmpty || baseUrl == "https://api.openai.com/v1") {
+                        baseUrl = "https://api.anthropic.com/v1"
+                        if model.isEmpty || model == "gpt-4o-mini" {
+                            model = "claude-haiku-4-5"
+                        }
+                    } else if newProv == "openai_compatible" && baseUrl == "https://api.anthropic.com/v1" {
+                        baseUrl = "https://api.openai.com/v1"
+                        if model == "claude-haiku-4-5" {
+                            model = "gpt-4o-mini"
+                        }
+                    }
+                }
+
+                Menu("Fill Preset…") {
+                    Button("OpenAI (gpt-4o-mini)") {
+                        provider = "openai_compatible"
+                        baseUrl = "https://api.openai.com/v1"
+                        model = "gpt-4o-mini"
+                        embeddingModel = "text-embedding-3-small"
+                    }
+                    Button("Anthropic (claude-haiku-4-5)") {
+                        provider = "anthropic"
+                        baseUrl = "https://api.anthropic.com/v1"
+                        model = "claude-haiku-4-5"
+                        embeddingModel = ""
+                    }
+                    Button("OpenRouter (google/gemini-2.5-flash)") {
+                        provider = "openai_compatible"
+                        baseUrl = "https://openrouter.ai/api/v1"
+                        model = "google/gemini-2.5-flash"
+                        embeddingModel = ""
+                    }
+                    Button("Mistral (mistral-small-latest)") {
+                        provider = "openai_compatible"
+                        baseUrl = "https://api.mistral.ai/v1"
+                        model = "mistral-small-latest"
+                        embeddingModel = "mistral-embed"
+                    }
+                    Button("Groq (llama-3.3-70b-versatile)") {
+                        provider = "openai_compatible"
+                        baseUrl = "https://api.groq.com/openai/v1"
+                        model = "llama-3.3-70b-versatile"
+                        embeddingModel = ""
+                    }
+                }
+
+                TextField("Base URL", text: $baseUrl, prompt: Text(defaultBaseUrlPlaceholder))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+
+                TextField("Model", text: $model, prompt: Text(defaultModelPlaceholder))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+
+                if provider == "openai_compatible" {
+                    TextField(
+                        "Embedding Model (Optional)",
+                        text: $embeddingModel,
+                        prompt: Text("e.g. text-embedding-3-small (or leave blank)")
+                    )
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                }
+
+                SecureField(
+                    "API Key",
+                    text: $apiKeyDraft,
+                    prompt: Text(
+                        engine.llmSettings.hasApiKey
+                            ? "Saved in Vault (\(engine.llmSettings.apiKeyHint ?? "••••")) — leave blank to keep"
+                            : "Paste API key"
+                    )
+                )
+
+                if engine.llmSettings.hasApiKey {
+                    HStack {
+                        Text("Stored key: \(engine.llmSettings.apiKeyHint ?? "Saved")")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Clear Saved Key", role: .destructive) {
+                            Task { await clearSavedKey() }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if let statusMessage {
+                    Text(statusMessage)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(statusIsSuccess ? .green : .red)
+                }
+
+                HStack(spacing: 10) {
+                    Button(isTesting ? "Testing…" : "Test Connection") {
+                        Task { await runConnectionTest() }
+                    }
+                    .disabled(isTesting || isSaving || (!engine.llmSettings.hasApiKey && apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+
+                    Spacer()
+
+                    Button(isSaving ? "Saving…" : "Save & Sync") {
+                        Task { await saveCustomSettings() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isSaving || isTesting)
+                }
+            } header: {
+                Text("Custom Provider Endpoint")
+            } footer: {
+                Text("Supports any public HTTPS endpoint speaking the OpenAI Chat Completions or Anthropic Messages API format.")
+            }
+        }
+    }
+
+    private func loadFromEngine() {
+        let s = engine.llmSettings
+        mode = s.mode
+        provider = s.provider
+        baseUrl = s.baseUrl
+        model = s.model
+        embeddingModel = s.embeddingModel
+    }
+
+    private func saveModeImmediately(_ newMode: String) async {
+        do {
+            try await engine.updateLLMSettings(UpdateLLMSettingsPayload(mode: newMode))
+            statusIsSuccess = true
+            statusMessage = nil
+        } catch {
+            statusIsSuccess = false
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    private func saveCustomSettings() async {
+        isSaving = true
+        statusMessage = nil
+        defer { isSaving = false }
+
+        let trimmedKey = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveUrl = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultBaseUrlPlaceholder
+            : baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultModelPlaceholder
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        do {
+            try await engine.updateLLMSettings(
+                UpdateLLMSettingsPayload(
+                    mode: "custom",
+                    provider: provider,
+                    baseUrl: effectiveUrl,
+                    model: effectiveModel,
+                    embeddingModel: provider == "openai_compatible" ? embeddingModel.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+                    apiKey: trimmedKey.isEmpty ? nil : trimmedKey
+                )
+            )
+            baseUrl = effectiveUrl
+            model = effectiveModel
+            apiKeyDraft = ""
+            statusIsSuccess = true
+            statusMessage = "Saved and synced across your devices."
+        } catch {
+            statusIsSuccess = false
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    private func clearSavedKey() async {
+        isSaving = true
+        statusMessage = nil
+        defer { isSaving = false }
+        do {
+            try await engine.updateLLMSettings(UpdateLLMSettingsPayload(clearApiKey: true))
+            apiKeyDraft = ""
+            statusIsSuccess = true
+            statusMessage = "Cleared saved API key."
+        } catch {
+            statusIsSuccess = false
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    private func runConnectionTest() async {
+        isTesting = true
+        statusMessage = nil
+        defer { isTesting = false }
+
+        let trimmedKey = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveUrl = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultBaseUrlPlaceholder
+            : baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultModelPlaceholder
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        do {
+            let res = try await engine.testLLMConnection(
+                provider: provider,
+                baseUrl: effectiveUrl,
+                model: effectiveModel,
+                apiKey: trimmedKey.isEmpty ? nil : trimmedKey
+            )
+            statusIsSuccess = true
+            statusMessage = "Connected (\(res.model))."
+        } catch {
+            statusIsSuccess = false
+            statusMessage = error.localizedDescription
         }
     }
 }

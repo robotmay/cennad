@@ -147,6 +147,8 @@ defmodule Cennad.Runtime.ImapIdleWorker do
          state <- sync_uid_validity(state, select_info.uid_validity),
          {:ok, client, state} <- discover_unseen_uids(client, state),
          {:ok, client} <- Client.enter_idle(client) do
+      {backfill_attrs, state} = Map.pop(state, :pending_backfill_attrs, %{})
+
       state =
         %{state | client: client, backoff_ms: @initial_backoff_ms}
         |> schedule_idle_refresh()
@@ -156,7 +158,8 @@ defmodule Cennad.Runtime.ImapIdleWorker do
           state.user_id,
           state.account_id,
           state.uid_validity || 1,
-          state.last_uid
+          state.last_uid,
+          backfill_attrs
         )
 
       Phoenix.PubSub.broadcast(
@@ -207,11 +210,28 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
         was_initial_connect? = state.last_uid == 0
 
-        new_uids =
-          if was_initial_connect? and length(sorted_new) > @initial_backfill_limit do
-            Enum.take(sorted_new, -@initial_backfill_limit)
-          else
-            sorted_new
+        {new_uids, backfill_attrs} =
+          cond do
+            was_initial_connect? and length(sorted_new) > @initial_backfill_limit ->
+              {
+                Enum.take(sorted_new, -@initial_backfill_limit),
+                %{
+                  backfill_status: "awaiting_confirmation",
+                  backfill_pending_count: length(sorted_new) - @initial_backfill_limit
+                }
+              }
+
+            was_initial_connect? ->
+              {
+                sorted_new,
+                %{
+                  backfill_status: "completed",
+                  backfill_pending_count: 0
+                }
+              }
+
+            true ->
+              {sorted_new, %{}}
           end
 
         state =
@@ -219,6 +239,13 @@ defmodule Cennad.Runtime.ImapIdleWorker do
             max_uid = List.last(sorted_new)
             if new_uids != [], do: emit_new_uids(state, new_uids, was_initial_connect?)
             %{state | last_uid: max_uid}
+          else
+            state
+          end
+
+        state =
+          if backfill_attrs != %{} do
+            Map.put(state, :pending_backfill_attrs, backfill_attrs)
           else
             state
           end

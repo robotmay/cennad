@@ -8,6 +8,7 @@ defmodule Cennad.Mail.MailAccount do
   @timestamps_opts [type: :utc_datetime_usec]
 
   @statuses ~w(active paused error)
+  @backfill_statuses ~w(none awaiting_confirmation running completed dismissed)
 
   schema "mail_accounts" do
     field :label, :string
@@ -21,6 +22,8 @@ defmodule Cennad.Mail.MailAccount do
     field :last_error, :string
     field :inbox_uid_validity, :integer
     field :inbox_last_uid, :integer
+    field :backfill_status, :string, default: "none"
+    field :backfill_pending_count, :integer, default: 0
     field :junk_mailbox, :string, default: "Junk"
     field :sent_mailbox, :string, default: "Sent"
     field :archive_mailbox, :string, default: "Archive"
@@ -47,6 +50,8 @@ defmodule Cennad.Mail.MailAccount do
       :last_error,
       :inbox_uid_validity,
       :inbox_last_uid,
+      :backfill_status,
+      :backfill_pending_count,
       :junk_mailbox,
       :sent_mailbox,
       :archive_mailbox,
@@ -65,6 +70,8 @@ defmodule Cennad.Mail.MailAccount do
     ])
     |> update_change(:email_address, &(String.trim(&1) |> String.downcase()))
     |> validate_inclusion(:status, @statuses)
+    |> validate_inclusion(:backfill_status, @backfill_statuses)
+    |> validate_number(:backfill_pending_count, greater_than_or_equal_to: 0)
     |> validate_number(:imap_port, greater_than: 0, less_than: 65_536)
     |> validate_number(:smtp_port, greater_than: 0, less_than: 65_536)
     |> validate_credentials()

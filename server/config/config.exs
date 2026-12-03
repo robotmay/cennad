@@ -17,10 +17,11 @@ config :cennad, Oban,
   repo: Cennad.Repo
 
 config :cennad, :ai,
-  base_url: "https://inference.hetzner.com/v1",
-  chat_model: "z-ai/glm-5.3-flash",
-  distill_model: "z-ai/glm-5.3",
-  embedding_model: "baai/bge-m3"
+  provider_name: "openai_compatible",
+  base_url: "https://api.openai.com/v1",
+  chat_model: "gpt-4o-mini",
+  distill_model: "gpt-4o-mini",
+  embedding_model: "text-embedding-3-small"
 
 # Configure the endpoint
 config :cennad, CennadWeb.Endpoint,

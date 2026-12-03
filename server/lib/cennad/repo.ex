@@ -85,8 +85,20 @@ defmodule Cennad.Repo do
         query!("SET LOCAL ROLE cennad_tenant", [])
         fun.()
       after
-        _ = try do query!("RESET ROLE", []) rescue _ -> :ok end
-        _ = try do query!("SELECT set_config('app.current_user_id', $1, true)", [previous || ""]) rescue _ -> :ok end
+        _ =
+          try do
+            query!("RESET ROLE", [])
+          rescue
+            _ -> :ok
+          end
+
+        _ =
+          try do
+            query!("SELECT set_config('app.current_user_id', $1, true)", [previous || ""])
+          rescue
+            _ -> :ok
+          end
+
         if previous,
           do: Process.put(@tenant_process_key, previous),
           else: Process.delete(@tenant_process_key)

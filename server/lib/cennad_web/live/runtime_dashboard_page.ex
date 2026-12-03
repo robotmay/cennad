@@ -42,7 +42,7 @@ defmodule CennadWeb.RuntimeDashboardPage do
             <ul class="list-unstyled mb-0">
               <li><strong>Inference Endpoint:</strong> <code>{@stats.ai_base_url}</code></li>
               <li><strong>Chat / Distill / Embed Models:</strong> <code>{@stats.chat_model}</code> · <code>{@stats.distill_model}</code> · <code>{@stats.embedding_model}</code></li>
-              <li><strong>API Key Configured:</strong> {if @stats.api_key_present?, do: "Yes", else: "No (set HETZNER_AI_API_KEY)"}</li>
+              <li><strong>Server Default Key:</strong> {if @stats.api_key_present?, do: "Configured", else: "None (users supply own LLM key or set LLM_API_KEY)"}</li>
               <li><strong>Oban Retry Jobs (Pending / Executing):</strong> {@stats.oban_pending} / {@stats.oban_executing}</li>
             </ul>
           </div>
@@ -76,20 +76,18 @@ defmodule CennadWeb.RuntimeDashboardPage do
       )
 
     oban_map = Map.new(oban_rows, fn [st, cnt] -> {st, cnt} end)
-    ai_cfg = Application.get_env(:cennad, :ai, []) |> Map.new()
-
-    api_key =
-      Map.get(ai_cfg, :api_key) || System.get_env("HETZNER_AI_API_KEY")
+    {_mod, resolved_ai} = Cennad.AI.Provider.resolve()
+    api_key = Map.get(resolved_ai, :api_key)
 
     %{
       active_user_trees: Map.get(user_sup_counts, :active, 0),
       active_account_trees: account_trees,
       idle_workers: idle_workers,
       total_users: total_users,
-      ai_base_url: Map.get(ai_cfg, :base_url, "https://inference.hetzner.com/v1"),
-      chat_model: Map.get(ai_cfg, :chat_model, "z-ai/glm-5.3-flash"),
-      distill_model: Map.get(ai_cfg, :distill_model, "z-ai/glm-5.3"),
-      embedding_model: Map.get(ai_cfg, :embedding_model, "baai/bge-m3"),
+      ai_base_url: Map.get(resolved_ai, :base_url, "https://api.openai.com/v1"),
+      chat_model: Map.get(resolved_ai, :chat_model, "gpt-4o-mini"),
+      distill_model: Map.get(resolved_ai, :distill_model, "gpt-4o-mini"),
+      embedding_model: Map.get(resolved_ai, :embedding_model) || "(none)",
       api_key_present?: is_binary(api_key) and api_key != "",
       oban_pending:
         Map.get(oban_map, "available", 0) + Map.get(oban_map, "retryable", 0) +

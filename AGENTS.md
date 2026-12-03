@@ -4,7 +4,7 @@ Privacy-first, AI-triaged email system (`cennad.wales`) built with an Elixir/OTP
 
 ## Layout
 
-- `server/` — Elixir 1.19 / OTP 28 / Phoenix 1.8 server (ephemeral IMAP proxy, true-origin header forensics, spy-pixel & tracker stripping, pluggable Hetzner EU AI triage, per-user OTP trees, AES-256-GCM `Vault`, Postgres RLS).
+- `server/` — Elixir 1.19 / OTP 28 / Phoenix 1.8 server (ephemeral IMAP proxy, true-origin header forensics, spy-pixel & tracker stripping, pluggable multi-provider & user-synced AI triage, per-user OTP trees, AES-256-GCM `Vault`, Postgres RLS).
 - `apple/` — Universal macOS 15+ & iOS 18+ SwiftUI client (`XcodeGen` + `GRDB.swift` 7 + SQLite FTS5).
 
 ## Server Commands (`cd server`)

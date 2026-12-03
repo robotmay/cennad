@@ -50,6 +50,7 @@ public struct SyncDeltaResponse: Codable, Sendable {
     public let hasMore: Bool
     public let messages: [MessageWireDTO]
     public let categories: [CategoryRecord]
+    public let accounts: [MailAccountRecord]?
     public let preferences: SyncedPreferencesDTO?
 
     enum CodingKeys: String, CodingKey {
@@ -57,6 +58,7 @@ public struct SyncDeltaResponse: Codable, Sendable {
         case hasMore = "has_more"
         case messages
         case categories
+        case accounts
         case preferences
     }
 }
@@ -80,6 +82,7 @@ public struct LivePushFrame: Codable, Sendable {
 public enum LiveChannelEvent: Sendable {
     case mailSynced(LivePushFrame)
     case preferencesUpdated(SyncedPreferencesDTO)
+    case accountStatusChanged(AccountStatusEventDTO)
 }
 
 public final class CennadAPIClient: Sendable {
@@ -347,8 +350,31 @@ public final class CennadAPIClient: Sendable {
         _ = try await rawRequest(method: "DELETE", path: "/api/v1/accounts/\(accountId)", token: token)
     }
 
-    public func backfillAccount(token: String, accountId: String) async throws {
-        _ = try await rawRequest(method: "POST", path: "/api/v1/accounts/\(accountId)/backfill", token: token)
+    @discardableResult
+    public func backfillAccount(token: String, accountId: String) async throws -> MailAccountRecord? {
+        struct Wrapper: Decodable {
+            let queued: Bool?
+            let account: MailAccountRecord?
+        }
+        let (data, _) = try await rawRequest(
+            method: "POST",
+            path: "/api/v1/accounts/\(accountId)/backfill",
+            token: token,
+            bodyData: Data("{}".utf8)
+        )
+        return (try? JSONDecoder().decode(Wrapper.self, from: data))?.account
+    }
+
+    @discardableResult
+    public func dismissAccountBackfill(token: String, accountId: String) async throws -> MailAccountRecord? {
+        struct Wrapper: Decodable { let account: MailAccountRecord? }
+        let (data, _) = try await rawRequest(
+            method: "POST",
+            path: "/api/v1/accounts/\(accountId)/dismiss_backfill",
+            token: token,
+            bodyData: Data("{}".utf8)
+        )
+        return (try? JSONDecoder().decode(Wrapper.self, from: data))?.account
     }
 
     public struct CreateCategoryPayload: Encodable, Sendable {
@@ -610,20 +636,56 @@ public final class CennadAPIClient: Sendable {
     public func patchPreferences(
         token: String,
         senderFormats: [String: String]? = nil,
-        general: [String: String?]? = nil
+        general: [String: String?]? = nil,
+        bucketWatermarks: [String: Double]? = nil,
+        llm: UpdateLLMSettingsPayload? = nil
     ) async throws -> SyncedPreferencesDTO {
         struct Body: Encodable {
             let sender_formats: [String: String]?
             let general: [String: String?]?
+            let bucket_watermarks: [String: Double]?
+            let llm: UpdateLLMSettingsPayload?
         }
         struct Wrapper: Decodable { let preferences: SyncedPreferencesDTO }
         let res: Wrapper = try await requestJSON(
             method: "PATCH",
             path: "/api/v1/preferences",
             token: token,
-            body: Body(sender_formats: senderFormats, general: general)
+            body: Body(
+                sender_formats: senderFormats,
+                general: general,
+                bucket_watermarks: bucketWatermarks,
+                llm: llm
+            )
         )
         return res.preferences
+    }
+
+    public struct TestLLMResult: Decodable, Sendable {
+        public let status: String
+        public let provider: String
+        public let model: String
+    }
+
+    public func testLLMConnection(
+        token: String,
+        provider: String,
+        baseUrl: String,
+        model: String,
+        apiKey: String?
+    ) async throws -> TestLLMResult {
+        struct Body: Encodable {
+            let provider: String
+            let base_url: String
+            let model: String
+            let api_key: String?
+        }
+        return try await requestJSON(
+            method: "POST",
+            path: "/api/v1/preferences/test_llm",
+            token: token,
+            body: Body(provider: provider, base_url: baseUrl, model: model, api_key: apiKey)
+        )
     }
 
     public func patchPreferencesRaw(token: String, bodyData: Data) async throws -> SyncedPreferencesDTO {
@@ -711,6 +773,12 @@ public final class CennadAPIClient: Sendable {
             }
             if let direct = try? JSONDecoder().decode(SyncedPreferencesDTO.self, from: payloadData) {
                 return .preferencesUpdated(direct)
+            }
+            return nil
+
+        case "account_status_changed":
+            if let evt = try? JSONDecoder().decode(AccountStatusEventDTO.self, from: payloadData) {
+                return .accountStatusChanged(evt)
             }
             return nil
 

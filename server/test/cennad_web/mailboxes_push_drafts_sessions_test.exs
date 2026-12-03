@@ -25,11 +25,11 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
 
     {:ok, acct} =
       Mail.create_mail_account(alice.id, %{
-        label: "Shop Migadu",
+        label: "Shop Mail",
         email_address: "shop@cennad.wales",
-        imap_host: "imap.migadu.com",
+        imap_host: "imap.example.com",
         imap_port: 993,
-        smtp_host: "smtp.migadu.com",
+        smtp_host: "smtp.example.com",
         smtp_port: 465,
         encrypted_credentials: %{"username" => "shop@cennad.wales", "password" => "secret"}
       })
@@ -97,7 +97,8 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
       })
       |> json_response(200)
 
-    assert [%{"mailbox" => "Trash", "previous_mailbox" => "Archive"}] = resp_trash_arch["messages"]
+    assert [%{"mailbox" => "Trash", "previous_mailbox" => "Archive"}] =
+             resp_trash_arch["messages"]
 
     resp_restore_arch =
       mac_conn
@@ -278,7 +279,9 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
 
     sync_res =
       mac_conn
-      |> post("/api/v1/contacts/blind_sync", %{"digests" => [contact_digest_b64, "not-a-valid-32b"]})
+      |> post("/api/v1/contacts/blind_sync", %{
+        "digests" => [contact_digest_b64, "not-a-valid-32b"]
+      })
       |> json_response(200)
 
     assert sync_res["stored_count"] == 1
@@ -286,7 +289,9 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
     refute Mail.device_contact?(alice.id, "stranger@cymru.wales")
 
     # Another tenant cannot match Alice's blind contact digest
-    {:ok, bob} = Accounts.register_user(%{email: "bob-contacts@cennad.wales", password: "bob-password-123"})
+    {:ok, bob} =
+      Accounts.register_user(%{email: "bob-contacts@cennad.wales", password: "bob-password-123"})
+
     refute Mail.device_contact?(bob.id, "friend@cymru.wales")
   end
 end

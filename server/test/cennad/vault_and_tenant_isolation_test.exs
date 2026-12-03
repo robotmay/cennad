@@ -254,37 +254,62 @@ defmodule Cennad.VaultAndTenantIsolationTest do
 
     test "encrypts cross-device user_preferences at rest with Vault.Map and isolates tenants via RLS",
          ctx do
-      assert Accounts.get_preferences(ctx.alice.id) == %{
+      assert %{
                version: 0,
                sender_formats: %{},
-               general: %{}
-             }
+               general: %{},
+               bucket_watermarks: %{},
+               llm: %{mode: "server_default", has_api_key: false, api_key_hint: nil}
+             } = Accounts.get_preferences(ctx.alice.id)
 
       {:ok, p1} =
         Accounts.patch_preferences(ctx.alice.id, %{
           "sender_formats" => %{"Digest@Cymru.Wales" => "plain"},
-          "general" => %{"reader_zoom" => "110"}
+          "general" => %{"reader_zoom" => "110"},
+          "bucket_watermarks" => %{"category:personal" => 1_760_000_100.5},
+          "llm" => %{
+            "mode" => "custom",
+            "provider" => "anthropic",
+            "base_url" => "https://api.anthropic.com/v1",
+            "model" => "claude-haiku-4-5",
+            "api_key" => "sk-ant-super-secret-vault-key-9876"
+          }
         })
 
-      assert p1 == %{
+      assert %{
                version: 1,
                sender_formats: %{"digest@cymru.wales" => "plain"},
-               general: %{"reader_zoom" => "110"}
-             }
+               general: %{"reader_zoom" => "110"},
+               bucket_watermarks: %{"category:personal" => 1_760_000_100.5},
+               llm: %{
+                 mode: "custom",
+                 provider: "anthropic",
+                 base_url: "https://api.anthropic.com/v1",
+                 model: "claude-haiku-4-5",
+                 has_api_key: true,
+                 api_key_hint: hint
+               }
+             } = p1
+
+      assert hint =~ "9876"
+      refute hint =~ "super-secret"
 
       {:ok, p2} =
         Accounts.patch_preferences(ctx.alice.id, %{
-          "sender_formats" => %{"Receipts@Shop.Wales" => "html"}
+          "sender_formats" => %{"Receipts@Shop.Wales" => "html"},
+          "bucket_watermarks" => %{"category:personal" => 1_760_000_050.0}
         })
 
-      assert p2 == %{
+      assert %{
                version: 2,
                sender_formats: %{
                  "digest@cymru.wales" => "plain",
                  "receipts@shop.wales" => "html"
                },
-               general: %{"reader_zoom" => "110"}
-             }
+               general: %{"reader_zoom" => "110"},
+               bucket_watermarks: %{"category:personal" => 1_760_000_100.5},
+               llm: %{mode: "custom", has_api_key: true}
+             } = p2
 
       {:ok, bin_alice_id} = Ecto.UUID.dump(ctx.alice.id)
 
@@ -296,12 +321,16 @@ defmodule Cennad.VaultAndTenantIsolationTest do
 
       refute String.contains?(raw_encrypted, "digest@cymru.wales")
       refute String.contains?(raw_encrypted, "reader_zoom")
+      refute String.contains?(raw_encrypted, "sk-ant-super-secret-vault-key-9876")
+      refute String.contains?(raw_encrypted, "category:personal")
 
-      assert Accounts.get_preferences(ctx.bob.id) == %{
+      assert %{
                version: 0,
                sender_formats: %{},
-               general: %{}
-             }
+               general: %{},
+               bucket_watermarks: %{},
+               llm: %{mode: "server_default", has_api_key: false}
+             } = Accounts.get_preferences(ctx.bob.id)
 
       {:ok, bob_visible_rows} =
         Repo.with_tenant(ctx.bob.id, fn ->

@@ -195,6 +195,7 @@ defmodule CennadWeb.ApiController do
       has_more: length(changes) == limit,
       messages: Enum.map(changes, &Ingest.serialize_message_metadata(&1, categories_map)),
       categories: Mail.list_categories(user_id) |> Enum.map(&serialize_category/1),
+      accounts: Mail.list_mail_accounts(user_id) |> Enum.map(&serialize_account/1),
       preferences: Accounts.get_preferences(user_id)
     })
   end
@@ -397,8 +398,23 @@ defmodule CennadWeb.ApiController do
     user_id = conn.assigns.user_id
 
     with {:ok, _} <- Ecto.UUID.cast(account_id),
-         {:ok, res} <- Ingest.start_full_backfill(user_id, account_id) do
-      conn |> put_status(:accepted) |> json(res)
+         {:ok, %{queued: queued, account: account}} <-
+           Ingest.start_full_backfill(user_id, account_id) do
+      conn
+      |> put_status(:accepted)
+      |> json(%{queued: queued, account: serialize_account(account)})
+    else
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def dismiss_account_backfill(conn, %{"id" => account_id}) do
+    user_id = conn.assigns.user_id
+
+    with {:ok, _} <- Ecto.UUID.cast(account_id),
+         {:ok, account} <- Mail.set_account_backfill_state(user_id, account_id, "dismissed", 0) do
+      json(conn, %{account: serialize_account(account)})
     else
       _ ->
         conn |> put_status(:not_found) |> json(%{error: "not_found"})
@@ -736,8 +752,40 @@ defmodule CennadWeb.ApiController do
       {:error, %Ecto.Changeset{} = cs} ->
         conn |> put_status(:unprocessable_entity) |> json(%{errors: format_changeset_errors(cs)})
 
+      {:error, msg} when is_binary(msg) ->
+        conn |> put_status(:unprocessable_entity) |> json(%{error: msg})
+
       {:error, reason} ->
         conn |> put_status(:unprocessable_entity) |> json(%{error: inspect(reason)})
+    end
+  end
+
+  def test_llm(conn, params) do
+    user_id = conn.assigns.user_id
+    saved_llm = Accounts.get_raw_llm_settings(user_id)
+
+    supplied_key =
+      case params["api_key"] do
+        k when is_binary(k) -> String.trim(k)
+        _ -> ""
+      end
+
+    effective_key =
+      if supplied_key != "", do: supplied_key, else: Map.get(saved_llm, "api_key")
+
+    probe_cfg = %{
+      "provider" => params["provider"] || Map.get(saved_llm, "provider", "openai_compatible"),
+      "base_url" => params["base_url"] || Map.get(saved_llm, "base_url"),
+      "model" => params["model"] || Map.get(saved_llm, "model"),
+      "api_key" => effective_key
+    }
+
+    case Cennad.AI.Provider.test_connection(probe_cfg) do
+      {:ok, info} ->
+        json(conn, Map.put(info, :status, "ok"))
+
+      {:error, human_error} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{error: human_error})
     end
   end
 
@@ -971,6 +1019,8 @@ defmodule CennadWeb.ApiController do
       smtp_port: acc.smtp_port,
       status: acc.status,
       last_error: acc.last_error,
+      backfill_status: acc.backfill_status || "none",
+      backfill_pending_count: acc.backfill_pending_count || 0,
       junk_mailbox: acc.junk_mailbox,
       sent_mailbox: acc.sent_mailbox,
       archive_mailbox: acc.archive_mailbox,

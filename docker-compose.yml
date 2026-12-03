@@ -30,7 +30,12 @@ services:
       PORT: "4000"
       DATABASE_URL: ecto://cennad:${POSTGRES_PASSWORD:-cennad_dev_secret}@postgres/cennad_prod
       SECRET_KEY_BASE: ${SECRET_KEY_BASE:?SECRET_KEY_BASE is required}
-      HETZNER_AI_API_KEY: ${HETZNER_AI_API_KEY:-}
+      VAULT_KEY: ${VAULT_KEY:?VAULT_KEY is required}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai_compatible}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_EMBEDDING_MODEL: ${LLM_EMBEDDING_MODEL:-}
 
 volumes:
   cennad_pgdata:
