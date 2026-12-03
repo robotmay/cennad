@@ -1313,4 +1313,34 @@ struct CennadCoreTests {
         #expect(iphoneEngine.accountsAwaitingBackfillConfirmation.isEmpty)
         #expect(iphoneEngine.accountsActivelyBackfilling.isEmpty)
     }
+
+    @Test("PlainTextQuoteParser classifies attribution, single/nested > quotes, and Original Message separators")
+    func plainTextQuoteParserClassifiesRepliesAndNestedQuotes() {
+        let sample = """
+        Thanks for sending that over!
+
+        On 3 Dec 2026, Elen <elen@cymru.wales> wrote:
+        > Did you get the contract?
+        > > Yes, signed this morning.
+        >> All looks good.
+
+        Back to top-level reply.
+
+        -----Original Message-----
+        From: Alice <alice@example.com>
+        Sent: 03 December 2026 10:00
+        Body in trailing Outlook quote.
+        """
+
+        let lines = PlainTextQuoteParser.classifyLines(sample)
+        #expect(lines[0].quoteDepth == 0 && !lines[0].isAttributionOrSeparator)
+        #expect(lines[2].isAttributionOrSeparator == true)
+        #expect(lines[3].quoteDepth == 1)
+        #expect(lines[4].quoteDepth == 2)
+        #expect(lines[5].quoteDepth == 2)
+        #expect(lines[7].quoteDepth == 0 && !lines[7].isAttributionOrSeparator)
+        #expect(lines[9].isAttributionOrSeparator == true)
+        #expect(lines[10].quoteDepth == 1)
+        #expect(lines[12].quoteDepth == 1)
+    }
 }

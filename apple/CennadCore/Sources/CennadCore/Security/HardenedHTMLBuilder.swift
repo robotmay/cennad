@@ -348,3 +348,126 @@ public enum HardenedHTMLBuilder {
         return out
     }
 }
+
+/// Classifies plain-text email lines into top-level content, attribution/separator lines,
+/// and quoted reply depths so readers can visually distinguish quoted history from new text.
+public enum PlainTextQuoteParser {
+    public struct ClassifiedLine: Equatable, Sendable {
+        public let text: String
+        public let quoteDepth: Int
+        public let isAttributionOrSeparator: Bool
+
+        public init(text: String, quoteDepth: Int, isAttributionOrSeparator: Bool) {
+            self.text = text
+            self.quoteDepth = quoteDepth
+            self.isAttributionOrSeparator = isAttributionOrSeparator
+        }
+    }
+
+    public static func classifyLines(_ text: String) -> [ClassifiedLine] {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let rawDepths = rawLines.map(leadingQuoteDepth)
+
+        var inTrailingQuotedBlock = false
+        var seenNonEmptyBody = false
+        var results: [ClassifiedLine] = []
+        results.reserveCapacity(rawLines.count)
+
+        for idx in rawLines.indices {
+            let line = rawLines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawDepth = rawDepths[idx]
+
+            var isAttrOrSep = false
+
+            if !inTrailingQuotedBlock && seenNonEmptyBody && isTrailingBlockSeparator(trimmed, lines: rawLines, index: idx) {
+                inTrailingQuotedBlock = true
+                isAttrOrSep = true
+            } else if rawDepth == 0 && isAttributionLine(trimmed, rawLines: rawLines, rawDepths: rawDepths, index: idx) {
+                isAttrOrSep = true
+            }
+
+            if !trimmed.isEmpty {
+                seenNonEmptyBody = true
+            }
+
+            let effectiveDepth = inTrailingQuotedBlock ? max(rawDepth, 1) : rawDepth
+            results.append(
+                ClassifiedLine(
+                    text: line,
+                    quoteDepth: effectiveDepth,
+                    isAttributionOrSeparator: isAttrOrSep
+                )
+            )
+        }
+
+        // Also mark the leading "On ..." line of a wrapped 2-line attribution ("On ...\n... wrote:")
+        for idx in results.indices where idx + 1 < results.count {
+            let next = results[idx + 1]
+            let trimmed = rawLines[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+            if next.isAttributionOrSeparator &&
+                rawDepths[idx] == 0 &&
+                trimmed.lowercased().hasPrefix("on ") &&
+                rawLines[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasSuffix("wrote:") {
+                results[idx] = ClassifiedLine(text: results[idx].text, quoteDepth: results[idx].quoteDepth, isAttributionOrSeparator: true)
+            }
+        }
+
+        return results
+    }
+
+    private static func leadingQuoteDepth(_ line: String) -> Int {
+        var depth = 0
+        for ch in line {
+            if ch == ">" {
+                depth += 1
+            } else if ch == " " || ch == "\t" {
+                continue
+            } else {
+                break
+            }
+        }
+        return depth
+    }
+
+    private static func isTrailingBlockSeparator(_ trimmed: String, lines: [String], index: Int) -> Bool {
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("-----original message-----") ||
+            lower.hasPrefix("begin forwarded message:") ||
+            lower.hasPrefix("---------- forwarded message") {
+            return true
+        }
+        if trimmed.count >= 10 && trimmed.allSatisfy({ $0 == "_" }) {
+            return true
+        }
+        if lower.hasPrefix("from:") {
+            let upper = min(lines.count - 1, index + 3)
+            if index < upper {
+                for j in (index + 1)...upper {
+                    let candidate = lines[j].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if candidate.hasPrefix("sent:") || candidate.hasPrefix("date:") {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isAttributionLine(_ trimmed: String, rawLines: [String], rawDepths: [Int], index: Int) -> Bool {
+        let lower = trimmed.lowercased()
+        guard lower.hasSuffix("wrote:") else { return false }
+        let lookaheadEnd = min(rawDepths.count - 1, index + 2)
+        guard index < lookaheadEnd else { return false }
+        for j in (index + 1)...lookaheadEnd {
+            if rawDepths[j] > 0 {
+                return true
+            }
+            if !rawLines[j].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                break
+            }
+        }
+        return false
+    }
+}

@@ -100,7 +100,7 @@ struct MessageReaderView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 48)
                     } else if showingPlainText {
-                        Text(plainBodyDisplayText)
+                        Text(plainBodyAttributedText)
                             .font(.system(size: CGFloat(engine.readerTextSize)))
                             .lineSpacing(4)
                             .textSelection(.enabled)
@@ -163,7 +163,7 @@ struct MessageReaderView: View {
                     } else if showingPlainText {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 20) {
-                                Text(plainBodyDisplayText)
+                                Text(plainBodyAttributedText)
                                     .font(.system(size: CGFloat(engine.readerTextSize)))
                                     .lineSpacing(4)
                                     .textSelection(.enabled)
@@ -371,6 +371,23 @@ struct MessageReaderView: View {
     private var plainBodyDisplayText: String {
         let full = displayedMessage.readablePlainTextBody
         return full.isEmpty ? "(Empty message body)" : full
+    }
+
+    private var plainBodyAttributedText: AttributedString {
+        let classified = PlainTextQuoteParser.classifyLines(plainBodyDisplayText)
+        var result = AttributedString()
+        for (idx, line) in classified.enumerated() {
+            var segment = AttributedString(idx < classified.count - 1 ? line.text + "\n" : line.text)
+            if line.quoteDepth >= 2 {
+                segment.foregroundColor = Color.secondary.opacity(0.75)
+            } else if line.quoteDepth == 1 || line.isAttributionOrSeparator {
+                segment.foregroundColor = Color.secondary
+            } else {
+                segment.foregroundColor = Color.primary
+            }
+            result.append(segment)
+        }
+        return result
     }
 
     private func openQuickLook(attachment: AttachmentItem, data: Data) {
