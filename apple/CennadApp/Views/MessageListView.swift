@@ -652,10 +652,20 @@ struct ReclassifyMessageSheet: View {
 
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedCategorySlug: String = ""
-    @State private var selectedPriority: String = "normal"
+    @State private var selectedCategorySlug: String
+    @State private var selectedPriority: String
     @State private var explanationNote: String = ""
     @State private var isSubmitting: Bool = false
+    #if os(iOS)
+    @FocusState private var isNoteFocused: Bool
+    #endif
+
+    init(engine: SyncEngine, message: StoredMessage) {
+        self.engine = engine
+        self.message = message
+        _selectedCategorySlug = State(initialValue: message.categorySlug)
+        _selectedPriority = State(initialValue: message.priority)
+    }
 
     private var currentCategory: CategoryRecord? {
         engine.categories.first(where: { $0.slug == message.categorySlug })
@@ -683,6 +693,156 @@ struct ReclassifyMessageSheet: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        iosBody
+        #else
+        macOSBody
+        #endif
+    }
+
+    #if os(iOS)
+    @ViewBuilder
+    private var iosBody: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(message.cleanSubject)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            Text(senderSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        HStack(spacing: 6) {
+                            HStack(spacing: 4) {
+                                Image(systemName: currentCategory?.icon ?? "folder")
+                                    .font(.caption2.weight(.semibold))
+                                Text(currentCategoryName)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(currentCategoryColor)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(currentCategoryColor.opacity(0.14), in: Capsule())
+
+                            Text("\(message.priority.capitalized) Priority")
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                                .foregroundStyle(message.priority == "urgent" ? .orange : .secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    (message.priority == "urgent" ? Color.orange : Color.secondary).opacity(0.12),
+                                    in: Capsule()
+                                )
+                        }
+
+                        if let reason = cleanedCurrentReason {
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Section("Move to Category") {
+                    ForEach(engine.categories) { cat in
+                        let isSelected = (selectedCategorySlug == cat.slug)
+                        let accent = CategoryPalette.swiftUIColor(for: cat.color)
+
+                        Button {
+                            selectedCategorySlug = cat.slug
+                            if cat.moveToJunk {
+                                selectedPriority = "low"
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: cat.icon)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(accent)
+                                    .frame(width: 24)
+                                Text(cat.name)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                    }
+                }
+
+                Section("Priority") {
+                    Picker("Priority", selection: $selectedPriority) {
+                        Text("Urgent").tag("urgent")
+                        Text("Normal").tag("normal")
+                        Text("Low").tag("low")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .disabled(selectedCategory?.moveToJunk == true)
+                }
+
+                Section {
+                    TextField(
+                        "Sorting note",
+                        text: $explanationNote,
+                        prompt: Text("e.g. Monthly statements aren't urgent, though payout failures still are."),
+                        axis: .vertical
+                    )
+                    .lineLimit(3...6)
+                    .focused($isNoteFocused)
+                } header: {
+                    Text("Sorting Note (Optional)")
+                } footer: {
+                    Text("Cennad saves this email's subject and content snippet alongside your choice so only similar messages from this sender are matched — not every email they send.")
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Reclassify Message")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        dismiss()
+                    }
+                    .disabled(isSubmitting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSubmitting {
+                        ProgressView()
+                    } else {
+                        Button("Save") {
+                            Task { await submitCorrection() }
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(selectedCategorySlug.isEmpty)
+                    }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        isNoteFocused = false
+                    }
+                }
+            }
+        }
+        .interactiveDismissDisabled(isSubmitting)
+    }
+    #else
+    @ViewBuilder
+    private var macOSBody: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Reclassify Message")
                 .font(.system(size: 19, weight: .semibold))
@@ -864,11 +1024,8 @@ struct ReclassifyMessageSheet: View {
         }
         .padding(24)
         .frame(minWidth: 500, idealWidth: 540)
-        .onAppear {
-            selectedCategorySlug = message.categorySlug
-            selectedPriority = message.priority
-        }
     }
+    #endif
 
     private var cleanedCurrentReason: String? {
         guard let raw = message.aiReasoning?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -879,6 +1036,9 @@ struct ReclassifyMessageSheet: View {
     }
 
     private func submitCorrection() async {
+        #if os(iOS)
+        isNoteFocused = false
+        #endif
         isSubmitting = true
         defer { isSubmitting = false }
 
