@@ -118,6 +118,11 @@ struct SidebarView: View {
         .navigationTitle("Cennad")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            await Task { @MainActor in
+                try? await engine.performFullSync()
+            }.value
+        }
         #endif
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {

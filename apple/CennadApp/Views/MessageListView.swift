@@ -243,6 +243,15 @@ struct MessageListView: View {
         .listSectionSpacing(0)
         .environment(\.defaultMinListRowHeight, 28)
         .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            await Task { @MainActor in
+                if engine.selectedMailboxScope == .inbox {
+                    try? await engine.performFullSync()
+                } else {
+                    await engine.syncSpecialMailbox(engine.selectedMailboxScope.rawValue)
+                }
+            }.value
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 EditButton()

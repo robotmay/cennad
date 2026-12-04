@@ -239,49 +239,45 @@ private struct DraftsListView: View {
     let onOpenDraft: (ComposeDraft) -> Void
 
     var body: some View {
-        Group {
+        List {
+            if !engine.drafts.isEmpty {
+                Section {
+                    ForEach(engine.drafts) { draft in
+                        Button {
+                            onOpenDraft(draft)
+                        } label: {
+                            DraftRowView(
+                                draft: draft,
+                                matchedContact: draft.toRecipients.first.flatMap { engine.localContact(forEmail: $0) },
+                                previewLines: engine.listPreviewLines
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Resume Draft") {
+                                onOpenDraft(draft)
+                            }
+                            Divider()
+                            Button("Discard Draft", role: .destructive) {
+                                engine.deleteDraft(id: draft.id)
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button("Discard", role: .destructive) {
+                                engine.deleteDraft(id: draft.id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .overlay {
             if engine.drafts.isEmpty {
                 ContentUnavailableView(
                     "No Drafts",
                     systemImage: "doc.text",
                     description: Text("Drafts you start composing will appear here automatically.")
                 )
-            } else {
-                List {
-                    Section {
-                        ForEach(engine.drafts) { draft in
-                            Button {
-                                onOpenDraft(draft)
-                            } label: {
-                                DraftRowView(
-                                    draft: draft,
-                                    matchedContact: draft.toRecipients.first.flatMap { engine.localContact(forEmail: $0) },
-                                    previewLines: engine.listPreviewLines
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button("Resume Draft") {
-                                    onOpenDraft(draft)
-                                }
-                                Divider()
-                                Button("Discard Draft", role: .destructive) {
-                                    engine.deleteDraft(id: draft.id)
-                                }
-                            }
-                            .swipeActions(edge: .trailing) {
-                                Button("Discard", role: .destructive) {
-                                    engine.deleteDraft(id: draft.id)
-                                }
-                            }
-                        }
-                    }
-                }
-                #if os(iOS)
-                .listStyle(.plain)
-                .listSectionSpacing(0)
-                .environment(\.defaultMinListRowHeight, 28)
-                #endif
             }
         }
         .navigationTitle("Drafts")
@@ -308,7 +304,15 @@ private struct DraftsListView: View {
             }
         }
         #elseif os(iOS)
+        .listStyle(.plain)
+        .listSectionSpacing(0)
+        .environment(\.defaultMinListRowHeight, 28)
         .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            await Task { @MainActor in
+                try? await engine.performFullSync()
+            }.value
+        }
         #endif
     }
 }
