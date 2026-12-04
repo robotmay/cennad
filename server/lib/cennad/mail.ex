@@ -551,6 +551,61 @@ defmodule Cennad.Mail do
     end)
   end
 
+  @spec update_message_imap_location(
+          Ecto.UUID.t(),
+          Ecto.UUID.t(),
+          String.t(),
+          pos_integer(),
+          pos_integer() | nil
+        ) :: {:ok, Message.t()} | {:error, term()}
+  def update_message_imap_location(
+        user_id,
+        message_id,
+        new_mailbox,
+        new_uid,
+        new_uid_validity \\ nil
+      )
+      when is_binary(user_id) and is_binary(message_id) and is_binary(new_mailbox) and
+             is_integer(new_uid) and new_uid > 0 do
+    Repo.with_tenant(user_id, fn ->
+      case Repo.get(Message, message_id, user_id: user_id) do
+        %Message{} = msg ->
+          eff_uv = new_uid_validity || msg.uid_validity || 1
+
+          if msg.mailbox == new_mailbox and msg.uid == new_uid and msg.uid_validity == eff_uv do
+            {:ok, msg}
+          else
+            seq = Accounts.next_sync_seq!(user_id)
+
+            from(m in Message,
+              where:
+                m.id != ^msg.id and m.account_id == ^msg.account_id and
+                  m.mailbox == ^new_mailbox and m.uid_validity == ^eff_uv and
+                  m.uid == ^new_uid
+            )
+            |> Repo.delete_all(user_id: user_id)
+
+            msg
+            |> Message.changeset(%{
+              mailbox: new_mailbox,
+              uid: new_uid,
+              uid_validity: eff_uv,
+              sync_seq: seq
+            })
+            |> Repo.update(user_id: user_id)
+          end
+
+        nil ->
+          {:error, :not_found}
+      end
+    end)
+    |> case do
+      {:ok, {:ok, updated}} -> {:ok, updated}
+      {:ok, {:error, _} = err} -> err
+      err -> err
+    end
+  end
+
   @spec soft_delete_message(Ecto.UUID.t(), Message.t()) ::
           {:ok, Message.t()} | {:error, Ecto.Changeset.t()}
   def soft_delete_message(user_id, %Message{} = msg) do
@@ -717,22 +772,38 @@ defmodule Cennad.Mail do
         if from_addr != "" and trust_level != "suspicious" and
              not Cennad.Triage.automated_sender_address?(from_addr) and
              MapSet.member?(digest_set, Vault.device_contact_digest(user_id, from_addr)) do
-          if msg.mailbox != "INBOX" and msg.uid > 0 do
-            _ =
-              Cennad.Runtime.move_messages(
-                user_id,
-                msg.account_id,
-                msg.mailbox,
-                [msg.uid],
-                "INBOX"
-              )
-          end
+          moved_loc =
+            if msg.mailbox != "INBOX" and msg.uid > 0 do
+              case Cennad.Runtime.move_messages(
+                     user_id,
+                     msg.account_id,
+                     msg.mailbox,
+                     [msg.uid],
+                     "INBOX"
+                   ) do
+                {:ok, %{uid_validity: dv, uid_map: uid_map}} ->
+                  {Map.get(uid_map, msg.uid), dv}
+
+                _ ->
+                  {nil, nil}
+              end
+            else
+              {nil, nil}
+            end
 
           seq = Accounts.next_sync_seq!(user_id)
+
+          {new_uid, new_uv} =
+            case moved_loc do
+              {u, dv} when is_integer(u) and u > 0 -> {u, dv || msg.uid_validity}
+              _ -> {msg.uid, msg.uid_validity}
+            end
 
           msg
           |> Message.changeset(%{
             mailbox: "INBOX",
+            uid: new_uid,
+            uid_validity: new_uv,
             category_id: personal_cat.id,
             spam_score: 0.0,
             triage_status: "classified",

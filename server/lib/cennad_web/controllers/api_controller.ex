@@ -730,13 +730,40 @@ defmodule CennadWeb.ApiController do
 
           final_msg =
             if (target_cat && target_cat.move_to_junk) and updated.mailbox == "INBOX" do
-              if acct && updated.uid > 0 do
-                _ = Runtime.move_messages(user_id, acct.id, "INBOX", [updated.uid], junk_box)
-              end
+              moved_loc =
+                if acct && updated.uid > 0 do
+                  case Runtime.move_messages(user_id, acct.id, "INBOX", [updated.uid], junk_box) do
+                    {:ok, %{uid_validity: dv, uid_map: uid_map}} ->
+                      {Map.get(uid_map, updated.uid), dv}
+
+                    _ ->
+                      {nil, nil}
+                  end
+                else
+                  {nil, nil}
+                end
 
               case Mail.move_message_mailbox(user_id, updated, junk_box) do
-                {:ok, moved} -> moved
-                _ -> updated
+                {:ok, moved} ->
+                  case moved_loc do
+                    {new_uid, dv} when is_integer(new_uid) and new_uid > 0 ->
+                      case Mail.update_message_imap_location(
+                             user_id,
+                             moved.id,
+                             junk_box,
+                             new_uid,
+                             dv
+                           ) do
+                        {:ok, loc_updated} -> loc_updated
+                        _ -> moved
+                      end
+
+                    _ ->
+                      moved
+                  end
+
+                _ ->
+                  updated
               end
             else
               updated
@@ -856,7 +883,7 @@ defmodule CennadWeb.ApiController do
       with {:ok, _} <- Ecto.UUID.cast(msg_id),
            %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
            {:ok, raw_part} when is_binary(raw_part) <-
-             Runtime.fetch_part(user_id, msg.account_id, msg.mailbox, msg.uid, part_id) do
+             fetch_part_with_self_heal(user_id, msg, part_id) do
         if byte_size(raw_part) > 26_214_400 do
           conn |> put_status(:request_entity_too_large) |> json(%{error: "attachment_too_large"})
         else
@@ -941,9 +968,11 @@ defmodule CennadWeb.ApiController do
              record_in_guide: params["record_in_guide"] == true
            ) do
       # Sync upstream mailbox move on Junk or Rescue without blocking HTTP response
-      if target_mailbox != msg.mailbox and msg.uid > 0 do
+      if target_mailbox != msg.mailbox and (msg.uid > 0 or is_binary(msg.message_id_header)) do
         run_imap_mutation(user_id, fn ->
-          _ = Runtime.move_messages(user_id, account.id, msg.mailbox, [msg.uid], target_mailbox)
+          Ingest.sync_imap_move_and_update_uids(user_id, account, msg.mailbox, target_mailbox, [
+            msg
+          ])
         end)
       end
 
@@ -1191,13 +1220,19 @@ defmodule CennadWeb.ApiController do
     if imap_ops != [] do
       run_imap_mutation(user_id, fn ->
         imap_ops
-        |> Enum.group_by(fn {op, acct_id, src, dst, _uid} -> {op, acct_id, src, dst} end, fn {_, _, _, _, uid} -> uid end)
+        |> Enum.group_by(
+          fn {op, acct_id, src, dst, _msg} -> {op, acct_id, src, dst} end,
+          fn {_, _, _, _, msg} -> msg end
+        )
         |> Enum.each(fn
-          {{:expunge, acct_id, mailbox, _}, uids} ->
-            _ = Runtime.expunge_messages(user_id, acct_id, mailbox, Enum.uniq(uids))
+          {{:expunge, acct_id, mailbox, _}, group_msgs} ->
+            uids = group_msgs |> Enum.map(& &1.uid) |> Enum.filter(&(&1 > 0)) |> Enum.uniq()
+            if uids != [], do: _ = Runtime.expunge_messages(user_id, acct_id, mailbox, uids)
 
-          {{:move, acct_id, src, dst}, uids} ->
-            _ = Runtime.move_messages(user_id, acct_id, src, Enum.uniq(uids), dst)
+          {{:move, acct_id, src, dst}, group_msgs} ->
+            if acct = Map.get(accounts_map, acct_id) do
+              Ingest.sync_imap_move_and_update_uids(user_id, acct, src, dst, group_msgs)
+            end
         end)
       end)
     end
@@ -1332,7 +1367,7 @@ defmodule CennadWeb.ApiController do
   defp apply_single_move(_user_id, _msg, nil, _dest), do: {[], nil}
 
   defp apply_single_move(user_id, msg, acct, "delete_permanent") do
-    imap_op = if msg.uid > 0, do: {:expunge, acct.id, msg.mailbox, nil, msg.uid}, else: nil
+    imap_op = if msg.uid > 0, do: {:expunge, acct.id, msg.mailbox, nil, msg}, else: nil
 
     case Mail.soft_delete_message(user_id, msg) do
       {:ok, deleted_msg} -> {[deleted_msg], imap_op}
@@ -1363,8 +1398,8 @@ defmodule CennadWeb.ApiController do
       end
 
     imap_op =
-      if msg.mailbox != target_mailbox and msg.uid > 0 do
-        {:move, acct.id, msg.mailbox, target_mailbox, msg.uid}
+      if msg.mailbox != target_mailbox and (msg.uid > 0 or is_binary(msg.message_id_header)) do
+        {:move, acct.id, msg.mailbox, target_mailbox, msg}
       else
         nil
       end
@@ -1383,6 +1418,25 @@ defmodule CennadWeb.ApiController do
     else
       _ = Runtime.async_in_user_tree(user_id, fun)
       :ok
+    end
+  end
+
+  defp fetch_part_with_self_heal(user_id, %Message{} = msg, part_id) do
+    case Runtime.fetch_part(user_id, msg.account_id, msg.mailbox, msg.uid, part_id) do
+      {:ok, raw} when is_binary(raw) ->
+        {:ok, raw}
+
+      _ ->
+        with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, msg.account_id),
+             {:ok, %{mailbox: found_box, uid: found_uid, uid_validity: found_uv}} <-
+               Ingest.locate_message_on_imap(user_id, account, msg),
+             {:ok, raw} when is_binary(raw) <-
+               Runtime.fetch_part(user_id, account.id, found_box, found_uid, part_id) do
+          _ = Mail.update_message_imap_location(user_id, msg.id, found_box, found_uid, found_uv)
+          {:ok, raw}
+        else
+          _ -> {:ok, nil}
+        end
     end
   end
 

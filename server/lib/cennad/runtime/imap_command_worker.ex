@@ -110,10 +110,35 @@ defmodule Cennad.Runtime.ImapCommandWorker do
   def handle_call({:move_uids, _user_id, {source_mailbox, uids, dest_mailbox}}, _from, state) do
     run_with_mailbox(state, source_mailbox, fn client ->
       case Client.uid_move(client, uids, dest_mailbox) do
-        {:ok, client} -> {:ok, client, :ok}
+        {:ok, client, copyuid} -> {:ok, client, copyuid}
         {:error, reason} -> {:error, reason}
       end
     end)
+  end
+
+  def handle_call({:find_by_message_id, _user_id, {mailboxes, message_id_header}}, _from, state) do
+    clean_id =
+      (message_id_header || "")
+      |> String.replace(["\r", "\n"], "")
+      |> String.trim()
+
+    if clean_id == "" do
+      {:reply, {:ok, nil}, state, :hibernate}
+    else
+      case ensure_connected(state) do
+        {:ok, client, state} ->
+          boxes =
+            mailboxes
+            |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
+            |> Enum.uniq()
+
+          {final_client, found} = search_mailboxes_for_message_id(client, boxes, clean_id)
+          {:reply, {:ok, found}, bump_inactivity_timer(%{state | client: final_client}), :hibernate}
+
+        {:error, reason} ->
+          {:reply, {:error, reason}, reset_connection(state), :hibernate}
+      end
+    end
   end
 
   def handle_call({:expunge_uids, _user_id, {mailbox, uids}}, _from, state) do
@@ -195,6 +220,29 @@ defmodule Cennad.Runtime.ImapCommandWorker do
     case Client.select(client, mailbox) do
       {:ok, client, _info} -> {:ok, client}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp search_mailboxes_for_message_id(client, [], _clean_id), do: {client, nil}
+
+  defp search_mailboxes_for_message_id(client, [box | rest], clean_id) do
+    case ensure_selected(client, box) do
+      {:ok, client} ->
+        criteria = "HEADER Message-ID #{Cennad.IMAP.Wire.quote_astring(clean_id)}"
+
+        case Client.uid_search(client, criteria) do
+          {:ok, client, uids} when uids != [] ->
+            {client, %{mailbox: box, uid: List.last(uids), uid_validity: client.uid_validity}}
+
+          {:ok, client, _empty} ->
+            search_mailboxes_for_message_id(client, rest, clean_id)
+
+          {:error, _reason} ->
+            search_mailboxes_for_message_id(client, rest, clean_id)
+        end
+
+      {:error, _reason} ->
+        search_mailboxes_for_message_id(client, rest, clean_id)
     end
   end
 

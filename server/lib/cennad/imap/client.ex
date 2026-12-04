@@ -296,14 +296,17 @@ defmodule Cennad.IMAP.Client do
   Moves UIDs to `dest_mailbox` using RFC 6851 `UID MOVE` when supported by the server,
   transparently creating missing destination folders (`TRYCREATE`) and falling back to
   `UID COPY` + `+FLAGS.SILENT (\\Deleted)` + `UID EXPUNGE`/`EXPUNGE`.
+
+  Returns `{:ok, client, %{uid_validity: integer() | nil, uid_map: %{pos_integer() => pos_integer()}}}`.
   """
-  @spec uid_move(t(), [pos_integer()], String.t()) :: {:ok, t()} | {:error, term()}
-  def uid_move(%__MODULE__{} = client, [], _dest_mailbox), do: {:ok, client}
+  @spec uid_move(t(), [pos_integer()], String.t()) :: {:ok, t(), map()} | {:error, term()}
+  def uid_move(%__MODULE__{} = client, [], _dest_mailbox),
+    do: {:ok, client, %{uid_validity: nil, uid_map: %{}}}
 
   def uid_move(%__MODULE__{} = client, uids, dest_mailbox) when is_binary(dest_mailbox) do
     case do_uid_move(client, uids, dest_mailbox) do
-      {:ok, client} ->
-        {:ok, client}
+      {:ok, client, copyuid} ->
+        {:ok, client, copyuid}
 
       {:error, {:no, _}} ->
         with {:ok, client} <- create_mailbox(client, dest_mailbox) do
@@ -321,18 +324,39 @@ defmodule Cennad.IMAP.Client do
 
     if MapSet.member?(client.capabilities, "MOVE") do
       case execute_command(client, "UID MOVE #{uid_set} #{quoted_dest}") do
-        {:ok, client, _untagged, _text} -> {:ok, client}
-        {:error, reason, _client} -> {:error, reason}
+        {:ok, client, untagged, text} ->
+          {:ok, client, extract_copyuid(untagged, text)}
+
+        {:error, reason, _client} ->
+          {:error, reason}
       end
     else
-      with {:ok, client, _, _} <- execute_command(client, "UID COPY #{uid_set} #{quoted_dest}"),
+      with {:ok, client, untagged, text} <-
+             execute_command(client, "UID COPY #{uid_set} #{quoted_dest}"),
+           copyuid = extract_copyuid(untagged, text),
            {:ok, client} <- uid_expunge(client, uids) do
-        {:ok, client}
+        {:ok, client, copyuid}
       else
         {:error, reason, _client} -> {:error, reason}
         {:error, reason} -> {:error, reason}
       end
     end
+  end
+
+  defp extract_copyuid(untagged, text) do
+    from_untagged =
+      Enum.find_value(untagged, fn
+        {:ok, %{copyuid: cu}, _} -> cu
+        _ -> nil
+      end)
+
+    from_text =
+      case Wire.parse_response_code(text || "") do
+        {%{copyuid: cu}, _} -> cu
+        _ -> nil
+      end
+
+    from_untagged || from_text || %{uid_validity: nil, uid_map: %{}}
   end
 
   @doc """
@@ -577,16 +601,8 @@ defmodule Cennad.IMAP.Client do
     do: %{client | capabilities: MapSet.union(client.capabilities, caps)}
 
   defp parse_inline_ok_code(text) do
-    case Regex.run(~r/^\[CAPABILITY\s+([^\]]+)\]/i, text) do
-      [_, raw] ->
-        caps =
-          raw |> String.split(~r/\s+/, trim: true) |> Enum.map(&String.upcase/1) |> MapSet.new()
-
-        {%{capabilities: caps}, text}
-
-      nil ->
-        {%{}, text}
-    end
+    {code_map, _human} = Wire.parse_response_code(text || "")
+    {code_map, text}
   end
 
   defp next_tag(%__MODULE__{next_tag: n} = client) do

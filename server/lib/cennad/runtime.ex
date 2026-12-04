@@ -220,13 +220,35 @@ defmodule Cennad.Runtime do
   end
 
   @spec move_messages(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), [pos_integer()], String.t()) ::
-          {:ok, :ok} | {:error, term()}
+          {:ok, map()} | {:error, term()}
   def move_messages(user_id, account_id, source_mailbox, uids, dest_mailbox) do
     call_cmd_worker(
       user_id,
       account_id,
       {:move_uids, user_id, {source_mailbox, uids, dest_mailbox}},
       15_000
+    )
+  end
+
+  @spec find_message_by_message_id(
+          Ecto.UUID.t(),
+          Ecto.UUID.t(),
+          [String.t()],
+          String.t(),
+          timeout()
+        ) :: {:ok, map() | nil} | {:error, term()}
+  def find_message_by_message_id(
+        user_id,
+        account_id,
+        mailboxes,
+        message_id_header,
+        timeout \\ 20_000
+      ) do
+    call_cmd_worker(
+      user_id,
+      account_id,
+      {:find_by_message_id, user_id, {mailboxes, message_id_header}},
+      timeout
     )
   end
 

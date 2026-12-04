@@ -220,7 +220,11 @@ defmodule Cennad.IMAP.Wire do
     end
   end
 
-  defp parse_response_code(text) do
+  @doc """
+  Parses an IMAP response code prefix like `[UIDVALIDITY 42] ...` or `[COPYUID 42 10 1001] ...`.
+  """
+  @spec parse_response_code(String.t()) :: {map(), String.t()}
+  def parse_response_code(text) do
     trimmed = String.trim(text)
 
     case Regex.run(~r/^\[([^\]]+)\]\s*(.*)\z/s, trimmed) do
@@ -246,6 +250,13 @@ defmodule Cennad.IMAP.Wire do
         [_, n] = match
         %{unseen: String.to_integer(n)}
 
+      match = Regex.run(~r/^COPYUID\s+(\d+)\s+([0-9,:]+)\s+([0-9,:]+)/i, inner) ->
+        [_, uid_val_str, src_set, dest_set] = match
+        src_uids = expand_uid_sequence_set(src_set)
+        dest_uids = expand_uid_sequence_set(dest_set)
+        uid_map = Enum.zip(src_uids, dest_uids) |> Map.new()
+        %{copyuid: %{uid_validity: String.to_integer(uid_val_str), uid_map: uid_map}}
+
       Regex.match?(~r/^CAPABILITY\b/i, inner) ->
         caps =
           inner
@@ -259,6 +270,32 @@ defmodule Cennad.IMAP.Wire do
       true ->
         %{raw_code: inner}
     end
+  end
+
+  @doc """
+  Expands an IMAP UID sequence set string (e.g. `"10,12:14,18"`) into a flat list of integer UIDs.
+  """
+  @spec expand_uid_sequence_set(String.t()) :: [pos_integer()]
+  def expand_uid_sequence_set(seq_str) when is_binary(seq_str) do
+    seq_str
+    |> String.split(",", trim: true)
+    |> Enum.flat_map(fn part ->
+      case String.split(part, ":", parts: 2) do
+        [a_str, b_str] ->
+          with {a, ""} <- Integer.parse(a_str),
+               {b, ""} <- Integer.parse(b_str) do
+            if a <= b, do: Enum.to_list(a..b), else: Enum.to_list(b..a)
+          else
+            _ -> []
+          end
+
+        [a_str] ->
+          case Integer.parse(a_str) do
+            {a, ""} -> [a]
+            _ -> []
+          end
+      end
+    end)
   end
 
   # Parses FETCH attribute key-value pairs across text and literal segments.

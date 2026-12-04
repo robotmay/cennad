@@ -1794,4 +1794,35 @@ struct CennadCoreTests {
         try store.setGeneralPreference(nil, forKey: "global_triage_context", queueOffline: false)
         #expect(try store.allGeneralPreferences()["global_triage_context"] == nil)
     }
+
+    @Test("Thread-collapsed rows expand to all constituent message IDs in the active scope")
+    @MainActor
+    func threadExpansionForBulkRescue() throws {
+        let store = try MailStore()
+        let engine = SyncEngine(store: store, credentials: InMemoryCredentialStore())
+        engine.groupByThread = true
+        engine.selectedMailboxScope = .inbox
+        engine.selectedCategorySlug = "quarantine"
+
+        var q1a = sampleWireMessage(id: "q-1a", uid: 101, subject: "Thread Alpha", categorySlug: "quarantine", syncSeq: 1)
+        q1a.mailbox = "Junk"
+        q1a.threadKey = "<thread-alpha@example.org>"
+        var q1b = sampleWireMessage(id: "q-1b", uid: 102, subject: "Re: Thread Alpha", categorySlug: "quarantine", syncSeq: 2)
+        q1b.mailbox = "Junk"
+        q1b.threadKey = "<thread-alpha@example.org>"
+        var q2a = sampleWireMessage(id: "q-2a", uid: 103, subject: "Thread Beta", categorySlug: "quarantine", syncSeq: 3)
+        q2a.mailbox = "Junk"
+        q2a.threadKey = "<thread-beta@example.org>"
+        // Same threadKey in INBOX (personal) must NOT be included when acting on Quarantine
+        var inbox1c = sampleWireMessage(id: "inbox-1c", uid: 104, subject: "Re: Thread Alpha", categorySlug: "personal", syncSeq: 4)
+        inbox1c.mailbox = "INBOX"
+        inbox1c.threadKey = "<thread-alpha@example.org>"
+
+        try store.upsertMessagesFromWire([q1a, q1b, q2a, inbox1c], newSyncSeq: 4)
+        engine.reloadFromLocalStore()
+
+        #expect(engine.messageRows.count == 2)
+        let expanded = Set(engine.expandThreadMessageIds(engine.messageRows.map(\.id)))
+        #expect(expanded == Set(["q-1a", "q-1b", "q-2a"]))
+    }
 }

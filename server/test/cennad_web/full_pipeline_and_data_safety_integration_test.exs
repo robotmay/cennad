@@ -256,9 +256,11 @@ defmodule CennadWeb.FullPipelineAndDataSafetyIntegrationTest do
     assert spam_meta.tracker_count == 1
     refute spam_hyd.html_sanitized =~ "instantly.ai"
 
-    # Upstream IMAP INBOX had spam UID 2 moved automatically to Junk!
+    # Upstream IMAP INBOX had spam UID 2 moved automatically to Junk with a new UID!
     assert [%{uid: 1}] = FakeImapServer.mailbox_messages(alice_imap, "INBOX")
-    assert [%{uid: 2}] = FakeImapServer.mailbox_messages(alice_imap, "Junk")
+    assert [%{uid: junk_uid}] = FakeImapServer.mailbox_messages(alice_imap, "Junk")
+    assert junk_uid != 2
+    assert Repo.get!(Cennad.Mail.Message, spam_meta.id, user_id: alice_id).uid == junk_uid
 
     # 4. Simulate AI 503 Outage on UID 3 -> verify Oban retry job stores ZERO email content -> recover!
     Agent.update(ai_mode_agent, fn _ -> :outage end)

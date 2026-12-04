@@ -637,7 +637,8 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
 
       moved_to_junk = Repo.get!(Cennad.Mail.Message, digest_msg["id"], user_id: user_id)
       assert moved_to_junk.mailbox == "Junk"
-      assert Enum.any?(FakeImapServer.mailbox_messages(imap, "Junk"), &(&1.uid == 3))
+      assert moved_to_junk.uid != 3
+      assert Enum.any?(FakeImapServer.mailbox_messages(imap, "Junk"), &(&1.uid == moved_to_junk.uid))
 
       base_conn
       |> auth_conn(token)
@@ -649,7 +650,7 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
 
       rescued_from_junk = Repo.get!(Cennad.Mail.Message, digest_msg["id"], user_id: user_id)
       assert rescued_from_junk.mailbox == "INBOX"
-      assert Enum.any?(FakeImapServer.mailbox_messages(imap, "INBOX"), &(&1.uid == 3))
+      assert Enum.any?(FakeImapServer.mailbox_messages(imap, "INBOX"), &(&1.uid == rescued_from_junk.uid))
 
       # Bulk flags + Archive -> Trash -> Restore -> Delete Permanent
       bulk_res =
@@ -1308,7 +1309,8 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
 
         assert updated101.triage_status == "triaged"
         assert updated101.mailbox == "Junk"
-        assert Enum.any?(FakeImapServer.mailbox_messages(imap, "Junk"), &(&1.uid == 101))
+        assert updated101.uid != 101
+        assert Enum.any?(FakeImapServer.mailbox_messages(imap, "Junk"), &(&1.uid == updated101.uid))
         assert updated102.priority == "normal"
         assert updated103.triage_status == "manual"
 
@@ -1566,6 +1568,310 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
                "shop@retaildemo.example",
                "orders@retaildemo.example"
              ]
+    end
+
+    test "mailbox moves, feedback rescue, device_triage, and stale-UID self-healing preserve IMAP hydration",
+         %{conn: base_conn} do
+      reg =
+        base_conn
+        |> post("/api/v1/auth/register", %{
+          "email" => "move-copyuid@cennad.wales",
+          "password" => "strong-password-123",
+          "device_name" => "Mac"
+        })
+        |> json_response(201)
+
+      user_id = reg["user"]["id"]
+      token = reg["token"]
+      on_exit(fn -> Runtime.stop_user(user_id) end)
+
+      raw_body =
+        "From: Maxwell <sender@example.org>\r\n" <>
+          "To: move-copyuid@cennad.wales\r\n" <>
+          "Message-ID: <maxwell-copyuid-1@example.org>\r\n" <>
+          "Subject: Repair quote\r\n\r\n" <>
+          "Full body payload for move + hydrate verification.\r\n"
+
+      {:ok, imap} =
+        FakeImapServer.start_link(
+          username: "move-copyuid@cennad.wales",
+          password: "imap-secret-password",
+          messages: %{
+            "INBOX" => [%{uid: 101, flags: [], parts: %{}, raw: raw_body}],
+            "Junk" => [],
+            "Archive" => [],
+            "Trash" => []
+          }
+        )
+
+      imap_port = FakeImapServer.port(imap)
+
+      acc_resp =
+        base_conn
+        |> auth_conn(token)
+        |> post("/api/v1/accounts", %{
+          "label" => "Test IMAP",
+          "email_address" => "move-copyuid@cennad.wales",
+          "imap_host" => "127.0.0.1",
+          "imap_port" => imap_port,
+          "smtp_host" => "127.0.0.1",
+          "smtp_port" => 2525,
+          "password" => "imap-secret-password"
+        })
+        |> json_response(201)
+
+      acc_id = acc_resp["account"]["id"]
+      acc = Mail.get_mail_account(user_id, acc_id)
+
+      {:ok, _} =
+        Runtime.ensure_account_started(user_id, acc,
+          transport: Transport.TCP,
+          on_new_uids: fn _ -> :ok end
+        )
+
+      {:ok, [ingested]} =
+        Ingest.process_new_uids(
+          %{
+            user_id: user_id,
+            account_id: acc_id,
+            mailbox: "INBOX",
+            uid_validity: 424_242,
+            uids: [101]
+          },
+          enqueue_retry_on_ai_error: false
+        )
+
+      # 1. device_triage -> quarantine updates UID via COPYUID and hydrates in Junk
+      base_conn
+      |> auth_conn(token)
+      |> post("/api/v1/messages/device_triage", %{
+        "verdicts" => [
+          %{
+            "message_id" => ingested.id,
+            "category_slug" => "quarantine",
+            "priority" => "low",
+            "spam_score" => 0.95,
+            "reasoning" => "Test quarantine move"
+          }
+        ]
+      })
+      |> json_response(200)
+
+      in_junk = Repo.get!(Cennad.Mail.Message, ingested.id, user_id: user_id)
+      assert in_junk.mailbox == "Junk"
+      assert in_junk.uid != 101
+
+      hyd_junk =
+        base_conn
+        |> auth_conn(token)
+        |> post("/api/v1/messages/hydrate", %{"message_ids" => [ingested.id]})
+        |> json_response(200)
+
+      assert [%{"text_plain" => txt1}] = hyd_junk["hydrated"]
+      assert txt1 =~ "Full body payload for move + hydrate verification."
+
+      # 2. Rescue from Junk via feedback ("keep") updates UID via COPYUID and hydrates in INBOX
+      base_conn
+      |> auth_conn(token)
+      |> post("/api/v1/messages/#{ingested.id}/feedback", %{
+        "verdict" => "keep",
+        "category_slug" => "personal"
+      })
+      |> json_response(200)
+
+      rescued = Repo.get!(Cennad.Mail.Message, ingested.id, user_id: user_id)
+      assert rescued.mailbox == "INBOX"
+      assert Enum.any?(FakeImapServer.mailbox_messages(imap, "INBOX"), &(&1.uid == rescued.uid))
+
+      hyd_inbox =
+        base_conn
+        |> auth_conn(token)
+        |> post("/api/v1/messages/hydrate", %{"message_ids" => [ingested.id]})
+        |> json_response(200)
+
+      assert [%{"text_plain" => txt2}] = hyd_inbox["hydrated"]
+      assert txt2 =~ "Full body payload for move + hydrate verification."
+
+      # 3. Move Archive -> Trash -> Restore updates UID every time and hydrates cleanly
+      for dest <- ["archive", "trash", "restore"] do
+        base_conn
+        |> auth_conn(token)
+        |> post("/api/v1/messages/move", %{"message_ids" => [ingested.id], "destination" => dest})
+        |> json_response(200)
+
+        hyd =
+          base_conn
+          |> auth_conn(token)
+          |> post("/api/v1/messages/hydrate", %{"message_ids" => [ingested.id]})
+          |> json_response(200)
+
+        assert [%{"text_plain" => txt}] = hyd["hydrated"]
+        assert txt =~ "Full body payload for move + hydrate verification."
+      end
+
+      # 4. Stale-UID self-healing: corrupt UID to 999999 in Postgres, then hydrate & move
+      Repo.update_all(
+        from(m in Cennad.Mail.Message, where: m.id == ^ingested.id),
+        [set: [uid: 999_999]],
+        user_id: user_id
+      )
+
+      hyd_healed =
+        base_conn
+        |> auth_conn(token)
+        |> post("/api/v1/messages/hydrate", %{"message_ids" => [ingested.id]})
+        |> json_response(200)
+
+      assert [%{"text_plain" => txt_healed}] = hyd_healed["hydrated"]
+      assert txt_healed =~ "Full body payload for move + hydrate verification."
+
+      healed_msg = Repo.get!(Cennad.Mail.Message, ingested.id, user_id: user_id)
+      assert healed_msg.uid != 999_999
+    end
+
+    test "initial-connect backfill and historical TriageRetryWorker jobs never hit the cloud LLM",
+         %{conn: base_conn} do
+      reg =
+        base_conn
+        |> post("/api/v1/auth/register", %{
+          "email" => "backfill-routing-#{System.unique_integer([:positive])}@cennad.wales",
+          "password" => "strong-password-123",
+          "device_name" => "Mac"
+        })
+        |> json_response(201)
+
+      user_id = reg["user"]["id"]
+      token = reg["token"]
+
+      on_exit(fn -> Runtime.stop_user(user_id) end)
+
+      {:ok, imap} =
+        FakeImapServer.start_link(
+          username: "backfill@cennad.wales",
+          password: "imap-secret-password",
+          messages: %{
+            "INBOX" => [
+              %{
+                uid: 1,
+                flags: [],
+                parts: %{},
+                raw:
+                  "From: Vendor <billing@vendor.example>\r\n" <>
+                    "To: backfill@cennad.wales\r\n" <>
+                    "Subject: Invoice #1001\r\n\r\n" <>
+                    "Your invoice is attached.\r\n"
+              }
+            ],
+            "Junk" => [],
+            "Sent" => []
+          }
+        )
+
+      imap_port = FakeImapServer.port(imap)
+
+      acc_resp =
+        base_conn
+        |> auth_conn(token)
+        |> post("/api/v1/accounts", %{
+          "label" => "Backfill Mail",
+          "email_address" => "backfill@cennad.wales",
+          "imap_host" => "127.0.0.1",
+          "imap_port" => imap_port,
+          "smtp_host" => "127.0.0.1",
+          "smtp_port" => 2525,
+          "password" => "imap-secret-password"
+        })
+        |> json_response(201)
+
+      acc_id = acc_resp["account"]["id"]
+      acc_struct = Mail.get_mail_account(user_id, acc_id)
+
+      {:ok, _} =
+        Runtime.ensure_account_started(user_id, acc_struct,
+          transport: Transport.TCP,
+          on_new_uids: fn _ev -> :ok end
+        )
+
+      {:ok, llm_calls} = Agent.start_link(fn -> 0 end)
+      prev_prefer = Application.get_env(:cennad, :prefer_on_device_backfill)
+      prev_ai = Application.get_env(:cennad, :ai)
+
+      Application.put_env(:cennad, :prefer_on_device_backfill, true)
+
+      Application.put_env(:cennad, :ai,
+        base_url: "https://api.openai.com/v1",
+        api_key: "test-key",
+        chat_model: "gpt-4o-mini",
+        embedding_model: "text-embedding-3-small",
+        req_options: [
+          plug: fn conn ->
+            Agent.update(llm_calls, &(&1 + 1))
+            Req.Test.json(conn, %{"error" => "should_not_be_called"})
+          end
+        ]
+      )
+
+      try do
+        {:ok, [msg]} =
+          Ingest.process_new_uids(%{
+            user_id: user_id,
+            account_id: acc_id,
+            mailbox: "INBOX",
+            uid_validity: 1,
+            uids: [1],
+            is_backfill: true
+          })
+
+        assert msg.triage_status == "awaiting_device_ai"
+        assert Agent.get(llm_calls, & &1) == 0
+
+        # TriageRetryWorker skips non-pending messages without calling LLM
+        assert :ok =
+                 Cennad.Workers.TriageRetryWorker.perform(%Oban.Job{
+                   args: %{
+                     "user_id" => user_id,
+                     "account_id" => acc_id,
+                     "mailbox" => "INBOX",
+                     "uid" => 1,
+                     "uid_validity" => 1
+                   }
+                 })
+
+        assert Agent.get(llm_calls, & &1) == 0
+
+        # Historical (>6h old) pending message is moved to awaiting_device_ai by TriageRetryWorker
+        old_date = DateTime.add(DateTime.utc_now(), -12 * 3_600, :second)
+
+        {:ok, _} =
+          Mail.upsert_message_metadata(user_id, %{
+            account_id: acc_id,
+            mailbox: "INBOX",
+            uid: 2,
+            uid_validity: 1,
+            flags: [],
+            internal_date: old_date,
+            triage_status: "pending",
+            encrypted_envelope: %{"subject" => "Old Pending", "from_address" => "old@example.org"}
+          })
+
+        assert :ok =
+                 Cennad.Workers.TriageRetryWorker.perform(%Oban.Job{
+                   args: %{
+                     "user_id" => user_id,
+                     "account_id" => acc_id,
+                     "mailbox" => "INBOX",
+                     "uid" => 2,
+                     "uid_validity" => 1
+                   }
+                 })
+
+        reloaded = Mail.get_message_by_uid(user_id, acc_id, "INBOX", 2)
+        assert reloaded.triage_status == "awaiting_device_ai"
+        assert Agent.get(llm_calls, & &1) == 0
+      after
+        Application.put_env(:cennad, :prefer_on_device_backfill, prev_prefer)
+        Application.put_env(:cennad, :ai, prev_ai)
+      end
     end
   end
 

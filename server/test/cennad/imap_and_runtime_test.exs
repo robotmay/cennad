@@ -157,10 +157,11 @@ defmodule Cennad.ImapAndRuntimeTest do
                Runtime.fetch_part(ctx.alice.id, ctx.alice_acc.id, "INBOX", 10, "2")
 
       # Move UID 11 to Junk and append outbound message to Sent
-      assert {:ok, :ok} =
+      assert {:ok, %{uid_map: %{11 => junk_uid}}} =
                Runtime.move_messages(ctx.alice.id, ctx.alice_acc.id, "INBOX", [11], "Junk")
 
-      assert [%{uid: 11}] = FakeImapServer.mailbox_messages(ctx.imap_server, "Junk")
+      assert junk_uid != 11
+      assert [%{uid: ^junk_uid}] = FakeImapServer.mailbox_messages(ctx.imap_server, "Junk")
       assert [%{uid: 10}] = FakeImapServer.mailbox_messages(ctx.imap_server, "INBOX")
 
       sent_raw =
@@ -228,11 +229,12 @@ defmodule Cennad.ImapAndRuntimeTest do
           auto_connect: false
         )
 
-      assert {:ok, :ok} =
+      assert {:ok, %{uid_map: %{77 => junk_uid}}} =
                Runtime.move_messages(ctx.alice.id, legacy_acc.id, "INBOX", [77], "Junk")
 
+      assert junk_uid != 77
       assert FakeImapServer.mailbox_messages(legacy_imap, "INBOX") == []
-      assert [%{uid: 77}] = FakeImapServer.mailbox_messages(legacy_imap, "Junk")
+      assert [%{uid: ^junk_uid}] = FakeImapServer.mailbox_messages(legacy_imap, "Junk")
     end
 
     test "Client.uid_fetch drops unsolicited flag-only FETCH frames without :uid and Message clamps >255-byte headers",

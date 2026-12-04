@@ -1700,6 +1700,9 @@ public final class MailStore: Sendable {
 
             if let existingIdx = indexByThreadKey[trimmedKey] {
                 result[existingIdx].threadCount += 1
+                if !result[existingIdx].threadMessageIds.contains(row.id) {
+                    result[existingIdx].threadMessageIds.append(row.id)
+                }
                 if row.isUnread { result[existingIdx].isUnread = true }
                 if row.isFlagged { result[existingIdx].isFlagged = true }
                 if row.hasAttachments { result[existingIdx].hasAttachments = true }
@@ -1709,6 +1712,33 @@ public final class MailStore: Sendable {
             }
         }
         return result
+    }
+
+    public func messageIdsInSameThreadAndScope(
+        messageId: String,
+        mailboxScope: MailboxScope,
+        categorySlug: String?
+    ) throws -> [String] {
+        try dbWriter.read { db in
+            guard let msg = try StoredMessage.fetchOne(db, key: messageId) else { return [messageId] }
+            let key = (msg.threadKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { return [messageId] }
+
+            var sql = """
+                SELECT id FROM messages
+                WHERE deletedAt IS NULL AND threadKey = ? AND mailbox = ?
+                """
+            let args: [DatabaseValueConvertible] = [key, msg.mailbox]
+            if mailboxScope == .inbox {
+                if categorySlug == "quarantine" {
+                    sql += " AND categorySlug = 'quarantine'"
+                } else {
+                    sql += " AND categorySlug != 'quarantine'"
+                }
+            }
+            let ids = try String.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+            return ids.isEmpty ? [messageId] : ids
+        }
     }
 
     public func messagesInThread(for message: StoredMessage) throws -> [StoredMessage] {

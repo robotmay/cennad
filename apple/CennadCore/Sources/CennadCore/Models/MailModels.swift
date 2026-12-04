@@ -834,6 +834,7 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
     public let previousMailbox: String?
     public let threadKey: String?
     public var threadCount: Int
+    public var threadMessageIds: [String]
     public let cleanSubject: String
     public let senderPrimaryLabel: String
     public let domainSubtitle: String?
@@ -857,6 +858,7 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
         previousMailbox: String? = nil,
         threadKey: String? = nil,
         threadCount: Int = 1,
+        threadMessageIds: [String]? = nil,
         cleanSubject: String,
         fromName: String?,
         fromAddress: String,
@@ -878,6 +880,7 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
         self.previousMailbox = previousMailbox
         self.threadKey = threadKey
         self.threadCount = threadCount
+        self.threadMessageIds = threadMessageIds ?? [id]
         self.cleanSubject = cleanSubject.isEmpty ? "(No Subject)" : cleanSubject
         let trimmedName = fromName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.senderPrimaryLabel = trimmedName.isEmpty ? fromAddress : trimmedName

@@ -93,14 +93,14 @@ private struct MessageMenuCommands: View {
         Divider()
 
         Button("Archive") {
-            let ids = selectedIds
+            let ids = engine.expandThreadMessageIds(selectedIds)
             Task { await engine.moveMessages(ids, to: "archive") }
         }
         .keyboardShortcut("a", modifiers: [.command, .control])
         .disabled(selectedIds.isEmpty)
 
         Button("Move to Trash") {
-            let ids = selectedIds
+            let ids = engine.expandThreadMessageIds(selectedIds)
             let dest = engine.selectedMailboxScope == .trash ? "delete_permanent" : "trash"
             Task { await engine.moveMessages(ids, to: dest) }
         }
@@ -110,7 +110,7 @@ private struct MessageMenuCommands: View {
         Divider()
 
         Button("Toggle Read / Unread") {
-            let ids = selectedIds
+            let ids = engine.expandThreadMessageIds(selectedIds)
             let markRead = engine.selectedMessage?.isUnread ?? true
             Task { await engine.setReadBulk(ids, read: markRead) }
         }
@@ -118,7 +118,7 @@ private struct MessageMenuCommands: View {
         .disabled(selectedIds.isEmpty)
 
         Button("Toggle Flag") {
-            let ids = selectedIds
+            let ids = engine.expandThreadMessageIds(selectedIds)
             let addFlag = !(engine.selectedMessage?.isFlagged ?? false)
             Task { await engine.setFlaggedBulk(ids, flagged: addFlag) }
         }
@@ -126,7 +126,7 @@ private struct MessageMenuCommands: View {
         .disabled(selectedIds.isEmpty)
 
         Button("Mark as Junk") {
-            let ids = selectedIds
+            let ids = engine.expandThreadMessageIds(selectedIds)
             Task { await engine.markVerdictBulk(ids, verdict: "junk", categorySlug: "quarantine") }
         }
         .keyboardShortcut("j", modifiers: [.command, .shift])

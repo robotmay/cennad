@@ -220,7 +220,10 @@ defmodule Cennad.Ingest do
                     [format_hydrated_payload(user_id, msg, raw)]
 
                   _ ->
-                    []
+                    case recover_and_hydrate_by_message_id(user_id, msg) do
+                      {:ok, hydrated_payload} -> [hydrated_payload]
+                      :miss -> []
+                    end
                 end
               end)
 
@@ -229,12 +232,170 @@ defmodule Cennad.Ingest do
                 "IMAP hydrate_messages failed for client account_id=#{account_id} batch_count=#{length(batch_msgs)} reason=#{inspect(reason)}"
               )
 
-              []
+              Enum.flat_map(batch_msgs, fn msg ->
+                case recover_and_hydrate_by_message_id(user_id, msg) do
+                  {:ok, hydrated_payload} -> [hydrated_payload]
+                  :miss -> []
+                end
+              end)
           end
         end)
       end)
 
     {:ok, synthetic_hydrated ++ hydrated}
+  end
+
+  @doc """
+  Executes an upstream IMAP mailbox move and updates each moved message's `uid`,
+  `uid_validity`, and `mailbox` in PostgreSQL from the server's `COPYUID` response.
+  If a message's stored `uid` is already stale on IMAP, falls back to searching by
+  `Message-ID` across the account's mailboxes, moving the located message, and
+  repairing its PostgreSQL UID.
+  """
+  @spec sync_imap_move_and_update_uids(
+          Ecto.UUID.t(),
+          Mail.MailAccount.t(),
+          String.t(),
+          String.t(),
+          [map()]
+        ) :: :ok
+  def sync_imap_move_and_update_uids(user_id, %Mail.MailAccount{} = account, source_mailbox, dest_mailbox, msgs)
+      when is_binary(user_id) and is_binary(source_mailbox) and is_binary(dest_mailbox) and
+             is_list(msgs) do
+    uids = msgs |> Enum.map(& &1.uid) |> Enum.filter(&is_integer(&1) and &1 > 0) |> Enum.uniq()
+
+    uid_map_info =
+      if uids != [] and source_mailbox != dest_mailbox do
+        case Runtime.move_messages(user_id, account.id, source_mailbox, uids, dest_mailbox) do
+          {:ok, %{uid_map: uid_map, uid_validity: dv}} -> {uid_map, dv}
+          _ -> {%{}, nil}
+        end
+      else
+        {%{}, nil}
+      end
+
+    {uid_map, dest_uv} = uid_map_info
+
+    Enum.each(msgs, fn msg ->
+      case Map.get(uid_map, msg.uid) do
+        new_uid when is_integer(new_uid) and new_uid > 0 ->
+          _ = Mail.update_message_imap_location(user_id, msg.id, dest_mailbox, new_uid, dest_uv)
+
+        _ ->
+          if is_binary(msg.message_id_header) and String.trim(msg.message_id_header) != "" do
+            recover_and_move_by_message_id(user_id, account, msg, source_mailbox, dest_mailbox)
+          end
+      end
+    end)
+
+    :ok
+  end
+
+  @doc """
+  Searches `account`'s IMAP mailboxes by `Message-ID` for `msg` and returns
+  `{:ok, %{mailbox: box, uid: uid, uid_validity: uv}}` or `:miss`.
+  """
+  @spec locate_message_on_imap(Ecto.UUID.t(), Mail.MailAccount.t(), Message.t()) ::
+          {:ok, map()} | :miss
+  def locate_message_on_imap(user_id, %Mail.MailAccount{} = account, %Message{} = msg) do
+    mid = (msg.message_id_header || "") |> String.trim()
+
+    if mid == "" do
+      :miss
+    else
+      boxes =
+        [
+          msg.mailbox,
+          "INBOX",
+          account.junk_mailbox || "Junk",
+          account.archive_mailbox || "Archive",
+          account.trash_mailbox || "Trash",
+          account.sent_mailbox || "Sent"
+        ]
+        |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
+        |> Enum.uniq()
+
+      case Runtime.find_message_by_message_id(user_id, account.id, boxes, mid) do
+        {:ok, %{uid: uid, mailbox: box} = found} when is_integer(uid) and is_binary(box) ->
+          {:ok, found}
+
+        _ ->
+          :miss
+      end
+    end
+  end
+
+  defp recover_and_move_by_message_id(user_id, account, msg, source_mailbox, dest_mailbox) do
+    boxes =
+      [
+        source_mailbox,
+        dest_mailbox,
+        "INBOX",
+        account.junk_mailbox || "Junk",
+        account.archive_mailbox || "Archive",
+        account.trash_mailbox || "Trash"
+      ]
+      |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
+      |> Enum.uniq()
+
+    case Runtime.find_message_by_message_id(
+           user_id,
+           account.id,
+           boxes,
+           msg.message_id_header
+         ) do
+      {:ok, %{mailbox: ^dest_mailbox, uid: found_uid, uid_validity: found_uv}}
+      when is_integer(found_uid) and found_uid > 0 ->
+        _ = Mail.update_message_imap_location(user_id, msg.id, dest_mailbox, found_uid, found_uv)
+
+      {:ok, %{mailbox: found_box, uid: found_uid, uid_validity: found_uv}}
+      when is_integer(found_uid) and found_uid > 0 ->
+        case Runtime.move_messages(user_id, account.id, found_box, [found_uid], dest_mailbox) do
+          {:ok, %{uid_validity: dv, uid_map: uid_map}} ->
+            new_uid = Map.get(uid_map, found_uid, found_uid)
+            _ = Mail.update_message_imap_location(user_id, msg.id, dest_mailbox, new_uid, dv || found_uv)
+
+          _ ->
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp recover_and_hydrate_by_message_id(user_id, %Message{} = msg) do
+    with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, msg.account_id),
+         {:ok, %{mailbox: found_box, uid: found_uid, uid_validity: found_uv}} <-
+           locate_message_on_imap(user_id, account, msg),
+         {:ok, [%{bodies: %{"BODY[]" => raw}} | _]} <-
+           Runtime.hydrate_messages(
+             user_id,
+             account.id,
+             found_box,
+             [found_uid],
+             ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[]"],
+             45_000
+           ) do
+      if found_box == msg.mailbox do
+        _ = Mail.update_message_imap_location(user_id, msg.id, found_box, found_uid, found_uv)
+      else
+        _ =
+          Runtime.async_in_user_tree(user_id, fn ->
+            sync_imap_move_and_update_uids(
+              user_id,
+              account,
+              found_box,
+              msg.mailbox,
+              [%{id: msg.id, uid: found_uid, message_id_header: msg.message_id_header}]
+            )
+          end)
+      end
+
+      {:ok, format_hydrated_payload(user_id, msg, raw)}
+    else
+      _ -> :miss
+    end
   end
 
   @spec serialize_message_metadata(Message.t(), %{optional(Ecto.UUID.t()) => Category.t()}) ::
@@ -413,14 +574,17 @@ defmodule Cennad.Ingest do
            }, false, "none"}
       end
 
-    effective_mailbox =
+    {effective_mailbox, effective_uid, effective_uid_validity} =
       if allow_move_to_junk? and move_to_junk? and mailbox == "INBOX" do
         case Runtime.move_messages(user_id, account.id, "INBOX", [uid], account.junk_mailbox) do
-          {:ok, :ok} -> account.junk_mailbox
-          _ -> mailbox
+          {:ok, %{uid_validity: dv, uid_map: uid_map}} ->
+            {account.junk_mailbox, Map.get(uid_map, uid, uid), dv || uid_validity}
+
+          _ ->
+            {mailbox, uid, uid_validity}
         end
       else
-        mailbox
+        {mailbox, uid, uid_validity}
       end
 
     msg_attrs =
@@ -428,8 +592,8 @@ defmodule Cennad.Ingest do
         %{
           account_id: account.id,
           mailbox: effective_mailbox,
-          uid: uid,
-          uid_validity: uid_validity,
+          uid: effective_uid,
+          uid_validity: effective_uid_validity,
           message_id_header: mime.envelope.message_id,
           thread_key: mime.envelope.thread_key,
           flags: Map.get(fetched, :flags, []),

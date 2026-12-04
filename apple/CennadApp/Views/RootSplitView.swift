@@ -419,7 +419,7 @@ private struct BulkSelectionDetailView: View {
     @Bindable var engine: SyncEngine
 
     private var ids: [String] {
-        Array(engine.selectedMessageIds)
+        engine.expandThreadMessageIds(Array(engine.selectedMessageIds))
     }
 
     var body: some View {

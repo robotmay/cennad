@@ -69,6 +69,7 @@ public final class SyncEngine {
     public var drafts: [ComposeDraft] = []
     public var activeSessions: [ActiveSessionDTO] = []
     public var pendingAPNsTokenHex: String?
+    private var failedAttachmentPrefetchKeys: Set<String> = []
     public var privacyStats = PrivacyStatsResponse()
     public var blockingRules: [BlockingRuleDTO] = []
     public var playbook: TriagePlaybookDTO?
@@ -914,6 +915,9 @@ public final class SyncEngine {
         for target in targets {
             guard !Task.isCancelled, isAuthenticated else { return }
             let cacheKey = Self.attachmentCacheKey(messageId: target.messageId, partId: target.partId)
+            if failedAttachmentPrefetchKeys.contains(cacheKey) {
+                continue
+            }
             if let data = try? await client.downloadAttachment(token: token, messageId: target.messageId, partId: target.partId) {
                 try? await Task.detached(priority: .utility) {
                     try storeRef.saveCachedAttachment(
@@ -925,6 +929,8 @@ public final class SyncEngine {
                     )
                 }.value
                 await attachmentCache.set(cacheKey, data: data)
+            } else {
+                failedAttachmentPrefetchKeys.insert(cacheKey)
             }
         }
     }
@@ -1469,6 +1475,35 @@ public final class SyncEngine {
     }
 
     // MARK: - Archive, Trash, Restore, Permanent Delete, Bulk Actions, Drafts, Contacts & Security
+
+    public func expandThreadMessageIds(_ rowIds: [String]) -> [String] {
+        let base = Array(Set(rowIds)).filter { !$0.isEmpty }
+        guard !base.isEmpty else { return [] }
+        guard groupByThread else { return base }
+
+        var seen: Set<String> = []
+        var expanded: [String] = []
+        for id in base {
+            if let row = messageRows.first(where: { $0.id == id }) {
+                for mid in row.threadMessageIds where seen.insert(mid).inserted {
+                    expanded.append(mid)
+                }
+            }
+            if let dbIds = try? store.messageIdsInSameThreadAndScope(
+                messageId: id,
+                mailboxScope: selectedMailboxScope,
+                categorySlug: selectedCategorySlug
+            ) {
+                for mid in dbIds where seen.insert(mid).inserted {
+                    expanded.append(mid)
+                }
+            }
+            if seen.insert(id).inserted {
+                expanded.append(id)
+            }
+        }
+        return expanded
+    }
 
     public func moveMessages(_ messageIds: [String], to destination: String) async {
         let ids = Array(Set(messageIds)).filter { !$0.isEmpty }

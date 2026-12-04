@@ -290,6 +290,28 @@ defmodule Cennad.FakeImapServer do
         :ok = :gen_tcp.send(sock, [search_line, "#{tag} OK UID SEARCH completed\r\n"])
         {:cont, sess}
 
+      match = Regex.run(~r/^UID SEARCH HEADER Message-ID (?:"((?:[^"\\]|\\.)*)"|(\S+))$/i, rest) ->
+        needle =
+          case match do
+            [_, quoted] -> quoted |> String.replace("\\\"", "\"") |> String.replace("\\\\", "\\")
+            [_, "", bare] -> bare
+          end
+          |> String.downcase()
+
+        msgs = Map.get(cfg.mailboxes, sess.selected, [])
+
+        uids =
+          msgs
+          |> Enum.filter(fn m ->
+            String.contains?(String.downcase(m.raw || ""), needle)
+          end)
+          |> Enum.map(& &1.uid)
+          |> Enum.join(" ")
+
+        search_line = if uids == "", do: "* SEARCH\r\n", else: "* SEARCH #{uids}\r\n"
+        :ok = :gen_tcp.send(sock, [search_line, "#{tag} OK UID SEARCH completed\r\n"])
+        {:cont, sess}
+
       match = Regex.run(~r/^UID SEARCH TEXT (?:"((?:[^"\\]|\\.)*)"|(\S+))$/i, rest) ->
         needle =
           case match do
@@ -418,15 +440,33 @@ defmodule Cennad.FakeImapServer do
       match = Regex.run(~r/^UID MOVE ([0-9,]+)\s+"([^"]+)"\z/i, rest) ->
         [_, uid_set, dest] = match
         wanted = parse_uid_set(uid_set)
-        move_between(server, sess.selected, dest, wanted, true)
-        :ok = :gen_tcp.send(sock, "#{tag} OK UID MOVE completed\r\n")
+        {src_uids, dest_uids} = move_between(server, sess.selected, dest, wanted, true)
+
+        copyuid_line =
+          if src_uids != [] do
+            "* OK [COPYUID 424242 #{Enum.join(src_uids, ",")} #{Enum.join(dest_uids, ",")}]\r\n"
+          else
+            ""
+          end
+
+        :ok = :gen_tcp.send(sock, "#{copyuid_line}#{tag} OK UID MOVE completed\r\n")
         {:cont, sess}
 
       match = Regex.run(~r/^UID COPY ([0-9,]+)\s+"([^"]+)"\z/i, rest) ->
         [_, uid_set, dest] = match
         wanted = parse_uid_set(uid_set)
-        move_between(server, sess.selected, dest, wanted, false)
-        :ok = :gen_tcp.send(sock, "#{tag} OK UID COPY completed\r\n")
+        {src_uids, dest_uids} = move_between(server, sess.selected, dest, wanted, false)
+
+        if src_uids != [] do
+          :ok =
+            :gen_tcp.send(
+              sock,
+              "#{tag} OK [COPYUID 424242 #{Enum.join(src_uids, ",")} #{Enum.join(dest_uids, ",")}] UID COPY completed\r\n"
+            )
+        else
+          :ok = :gen_tcp.send(sock, "#{tag} OK UID COPY completed\r\n")
+        end
+
         {:cont, sess}
 
       Regex.match?(~r/^(?:UID )?EXPUNGE/i, rest) ->
@@ -485,7 +525,19 @@ defmodule Cennad.FakeImapServer do
        fn boxes ->
          src_msgs = Map.get(boxes, src, [])
          moving = Enum.filter(src_msgs, &(&1.uid in wanted))
-         dest_msgs = Map.get(boxes, dest, []) ++ moving
+         existing_dest = Map.get(boxes, dest, [])
+         base_uid = max(Enum.map(existing_dest, & &1.uid) |> Enum.max(fn -> 0 end), 1_000)
+
+         {reassigned, pairs} =
+           moving
+           |> Enum.with_index(1)
+           |> Enum.map(fn {m, idx} ->
+             new_uid = base_uid + idx
+             {%{m | uid: new_uid}, {m.uid, new_uid}}
+           end)
+           |> Enum.unzip()
+
+         dest_msgs = existing_dest ++ reassigned
 
          boxes =
            if remove_from_src? do
@@ -495,7 +547,7 @@ defmodule Cennad.FakeImapServer do
            end
            |> Map.put(dest, dest_msgs)
 
-         {:ok, boxes}
+         {Enum.unzip(pairs), boxes}
        end}
     )
   end
