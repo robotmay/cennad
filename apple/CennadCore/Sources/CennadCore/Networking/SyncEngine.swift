@@ -566,9 +566,6 @@ public final class SyncEngine {
         }
         refreshLocalStorageStats()
 
-        // 7. Run on-device Apple Intelligence classification if enabled and pending
-        await runOnDeviceTriageIfNeeded()
-
         // Seed initial "last viewed" baseline after a brand-new sign-in finishes downloading initial history
         if let state = try? store.bucketWatermarksState(), !state.seeded {
             let latest = (try? store.bucketLatestTimestamps()) ?? [:]
@@ -579,6 +576,12 @@ public final class SyncEngine {
         }
 
         reloadFromLocalStore()
+
+        // 7. Run on-device Apple Intelligence classification asynchronously so isSyncing
+        //    is released as soon as network sync and hydration finish.
+        Task { @MainActor [weak self] in
+            await self?.runOnDeviceTriageIfNeeded()
+        }
     }
 
     public func ensureMessageHydrated(_ messageId: String) async {
@@ -800,14 +803,15 @@ public final class SyncEngine {
         let cats = self.categories
         let pbMarkdown = self.playbook?.markdown
         let storeRef = self.store
-        let accountsSnapshot = self.accounts
         let classifier = self.onDeviceClassifierOverride ?? { msg, cats, pb in
             let corrections = (try? storeRef.recentManualCorrections(
                 forFromAddress: msg.fromAddress,
                 fromDomain: msg.fromDomain,
                 limit: 5
             )) ?? []
-            let accountCtx = accountsSnapshot.first(where: { $0.id == msg.accountId })?.formattedTriageContext
+            let accountCtx = (try? storeRef.listAccounts())?
+                .first(where: { $0.id == msg.accountId })?
+                .formattedTriageContext
             return try await OnDeviceTriageClassifier.classify(
                 message: msg,
                 categories: cats,
@@ -1205,7 +1209,9 @@ public final class SyncEngine {
     public func addMailAccount(_ payload: CennadAPIClient.CreateAccountPayload) async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         let client = try makeClient()
-        _ = try await client.createAccount(token: token, payload: payload)
+        let created = try await client.createAccount(token: token, payload: payload)
+        try store.upsertAccount(created)
+        reloadFromLocalStore()
         try await performFullSync()
         scheduleInitialBackfillRefreshes()
     }
@@ -1213,7 +1219,9 @@ public final class SyncEngine {
     public func updateMailAccount(accountId: String, payload: CennadAPIClient.CreateAccountPayload) async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         let client = try makeClient()
-        _ = try await client.updateAccount(token: token, accountId: accountId, payload: payload)
+        let updated = try await client.updateAccount(token: token, accountId: accountId, payload: payload)
+        try store.upsertAccount(updated)
+        reloadFromLocalStore()
         try await performFullSync()
         scheduleInitialBackfillRefreshes()
     }

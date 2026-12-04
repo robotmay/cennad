@@ -184,7 +184,7 @@ private struct CategoryEditorDetailPane: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Category Name")
                         .font(.system(size: 14, weight: .semibold))
-                    TextField("", text: $name, prompt: Text("e.g. Photography Clients, Orders, Hosting Alerts"))
+                    TextField("", text: $name, prompt: Text("e.g. Travel, Orders, Dev Alerts"))
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 14.5))
                         .disabled(existingCategory?.isSystem == true)
@@ -301,7 +301,7 @@ private struct CategoryEditorDetailPane: View {
 
                     ZStack(alignment: .topLeading) {
                         if aiDescription.isEmpty {
-                            Text("e.g. Print enquiries, portrait bookings, gallery delivery replies, and Stripe order notifications for my photography shop.")
+                            Text("e.g. Flight confirmations, hotel bookings, train tickets, and trip itineraries.")
                                 .font(.system(size: 14.5))
                                 .foregroundStyle(.tertiary)
                                 .padding(.horizontal, 10)

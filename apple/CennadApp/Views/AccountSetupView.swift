@@ -253,7 +253,7 @@ struct MailAccountFormSheet: View {
                 }
 
                 Section("Add Identity") {
-                    TextField("Display Name", text: $newIdentityDisplayName, prompt: Text(verbatim: "Optional (e.g. Cameras Etc)"))
+                    TextField("Display Name", text: $newIdentityDisplayName, prompt: Text(verbatim: "Optional (e.g. Alex Taylor)"))
                     TextField("Email Address", text: $newIdentityEmail, prompt: Text(verbatim: "alias@example.com"))
                         .autocorrectionDisabled()
                         #if os(iOS)
@@ -276,7 +276,7 @@ struct MailAccountFormSheet: View {
                     TextField(
                         "Context",
                         text: $triageContext,
-                        prompt: Text(verbatim: "e.g. Inbox for my vintage camera shop. Customer enquiries are Personal; Square and supplier receipts are Transactional."),
+                        prompt: Text(verbatim: "e.g. Work inbox for client projects. Direct client replies are Personal; billing and automated vendor emails are Transactional."),
                         axis: .vertical
                     )
                     .lineLimit(3...6)
