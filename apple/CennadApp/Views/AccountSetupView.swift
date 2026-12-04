@@ -194,52 +194,64 @@ struct MailAccountFormSheet: View {
                 }
 
                 Section {
-                    ForEach(identities) { ident in
-                        HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(ident.formattedLabel)
-                                        .font(.system(size: 13.5, weight: .medium))
-                                    if ident.isDefault {
-                                        Text("Default")
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                            .foregroundStyle(.green)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(Color.green.opacity(0.14), in: Capsule())
+                    if identities.isEmpty {
+                        Text("No custom identities yet — uses your login email.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(identities) { ident in
+                            HStack(alignment: .top, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(ident.formattedLabel)
+                                            .font(.system(size: 13.5, weight: .medium))
+                                        if ident.isDefault {
+                                            Text("Default")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(.green)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Color.green.opacity(0.14), in: Capsule())
+                                        }
+                                    }
+                                    if let sig = ident.signature?.trimmingCharacters(in: .whitespacesAndNewlines), !sig.isEmpty {
+                                        Text("Signature: \(sig.replacingOccurrences(of: "\n", with: " "))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                     }
                                 }
-                                if let sig = ident.signature?.trimmingCharacters(in: .whitespacesAndNewlines), !sig.isEmpty {
-                                    Text("Signature: \(sig.replacingOccurrences(of: "\n", with: " "))")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            Spacer()
-                            if !ident.isDefault {
-                                Button("Set Default") {
-                                    identities = identities.map { item in
-                                        var copy = item
-                                        copy.isDefault = (item.id == ident.id)
-                                        return copy
+                                Spacer()
+                                if !ident.isDefault {
+                                    Button("Set Default") {
+                                        identities = identities.map { item in
+                                            var copy = item
+                                            copy.isDefault = (item.id == ident.id)
+                                            return copy
+                                        }
                                     }
+                                    .controlSize(.small)
                                 }
-                                .controlSize(.small)
-                            }
-                            Button(role: .destructive) {
-                                identities.removeAll(where: { $0.id == ident.id })
-                                if !identities.isEmpty && !identities.contains(where: \.isDefault) {
-                                    identities[0].isDefault = true
+                                Button(role: .destructive) {
+                                    identities.removeAll(where: { $0.id == ident.id })
+                                    if !identities.isEmpty && !identities.contains(where: \.isDefault) {
+                                        identities[0].isDefault = true
+                                    }
+                                } label: {
+                                    Image(systemName: "trash")
                                 }
-                            } label: {
-                                Image(systemName: "trash")
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.red)
                             }
-                            .buttonStyle(.borderless)
-                            .foregroundStyle(.red)
                         }
                     }
+                } header: {
+                    Text("Identities")
+                } footer: {
+                    Text("Separate from your IMAP/SMTP login. Replies automatically send from whichever identity received the original email.")
+                }
 
+                Section("Add Identity") {
                     TextField("Display Name", text: $newIdentityDisplayName, prompt: Text(verbatim: "Optional (e.g. Cameras Etc)"))
                     TextField("Email Address", text: $newIdentityEmail, prompt: Text(verbatim: "alias@example.com"))
                         .autocorrectionDisabled()
@@ -257,10 +269,6 @@ struct MailAccountFormSheet: View {
                         }
                         .disabled(!canAddIdentity)
                     }
-                } header: {
-                    Text("Identities (Sending & Receiving)")
-                } footer: {
-                    Text("Separate from your IMAP/SMTP login. Replies automatically match the identity that received the original email.")
                 }
 
                 if let errorMessage {
