@@ -91,7 +91,8 @@ public enum OnDeviceTriageClassifier {
         categories: [CategoryRecord],
         playbookMarkdown: String?,
         manualCorrections: [String] = [],
-        accountContext: String? = nil
+        accountContext: String? = nil,
+        globalContext: String? = nil
     ) -> String {
         let catLines = categories.map { cat in
             "- \(cat.slug): \(cat.aiDescription)"
@@ -111,6 +112,11 @@ public enum OnDeviceTriageClassifier {
             "- spamScore must be between 0.0 (legitimate) and 1.0 (spam/cold pitch/phishing).",
             "- reasoning must be 1 concise plain-English sentence."
         ]
+
+        if let gctx = globalContext?.trimmingCharacters(in: .whitespacesAndNewlines), !gctx.isEmpty {
+            parts.append("Global Context (Applies to All Accounts):")
+            parts.append(String(gctx.prefix(1_200)))
+        }
 
         if let ctx = accountContext?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
             parts.append("Account Context:")
@@ -215,7 +221,8 @@ public enum OnDeviceTriageClassifier {
         categories: [CategoryRecord],
         playbookMarkdown: String?,
         manualCorrections: [String] = [],
-        accountContext: String? = nil
+        accountContext: String? = nil,
+        globalContext: String? = nil
     ) async throws -> OnDeviceTriageResult {
         let availability = currentAvailability()
         guard availability.isAvailable else {
@@ -228,7 +235,8 @@ public enum OnDeviceTriageClassifier {
                 categories: categories,
                 playbookMarkdown: playbookMarkdown,
                 manualCorrections: manualCorrections,
-                accountContext: accountContext
+                accountContext: accountContext,
+                globalContext: globalContext
             )
         }
         #endif
@@ -242,13 +250,15 @@ public enum OnDeviceTriageClassifier {
         categories: [CategoryRecord],
         playbookMarkdown: String?,
         manualCorrections: [String],
-        accountContext: String?
+        accountContext: String?,
+        globalContext: String?
     ) async throws -> OnDeviceTriageResult {
         let instructions = buildInstructions(
             categories: categories,
             playbookMarkdown: playbookMarkdown,
             manualCorrections: manualCorrections,
-            accountContext: accountContext
+            accountContext: accountContext,
+            globalContext: globalContext
         )
         let prompt = buildUserPrompt(for: message)
         let session = LanguageModelSession(model: .default, instructions: instructions)

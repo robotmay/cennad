@@ -11,12 +11,25 @@ defmodule Cennad.AI.Prompts do
   - Strict output normalization and URL/HTML stripping on `reasoning`
   """
 
-  @spec build_triage_system_prompt([map()], String.t() | nil, String.t() | nil) :: String.t()
-  def build_triage_system_prompt(categories, playbook_markdown, account_context \\ nil) do
+  @spec build_triage_system_prompt([map()], String.t() | nil, String.t() | nil, String.t() | nil) ::
+          String.t()
+  def build_triage_system_prompt(
+        categories,
+        playbook_markdown,
+        account_context \\ nil,
+        global_context \\ nil
+      ) do
     cats_text =
       Enum.map_join(categories, "\n", fn c ->
         "- `#{c.slug}` (#{c.name}): #{c.ai_description}"
       end)
+
+    global_section =
+      if is_binary(global_context) and String.trim(global_context) != "" do
+        "\n\n## Global Context (Applies to All Accounts)\n" <> String.trim(global_context)
+      else
+        ""
+      end
 
     account_section =
       if is_binary(account_context) and String.trim(account_context) != "" do
@@ -52,7 +65,7 @@ defmodule Cennad.AI.Prompts do
     8. Default `"priority"` is `"normal"`. Reserve `"urgent"` strictly for genuinely time-sensitive emergencies, active 2FA/verification codes, account security alerts, payment failures/declines, or direct human requests needing immediate action. Routine automated notifications — including courier/parcel/delivery notifications (e.g., DHL On Demand Delivery, signature-required delivery notices, out-for-delivery, tracking, dispatched, shipped), receipts, order confirmations, balance transfers, payouts, and newsletters — MUST be `"normal"` or `"low"`, NEVER `"urgent"`.
 
     ## Allowed Categories
-    #{cats_text}#{account_section}#{playbook_section}
+    #{cats_text}#{global_section}#{account_section}#{playbook_section}
     """
     |> String.trim()
   end

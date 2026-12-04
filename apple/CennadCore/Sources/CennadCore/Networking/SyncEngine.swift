@@ -820,12 +820,14 @@ public final class SyncEngine {
             let accountCtx = (try? storeRef.listAccounts())?
                 .first(where: { $0.id == msg.accountId })?
                 .formattedTriageContext
+            let globalCtx = (try? storeRef.allGeneralPreferences())?["global_triage_context"]
             return try await OnDeviceTriageClassifier.classify(
                 message: msg,
                 categories: cats,
                 playbookMarkdown: pb,
                 manualCorrections: corrections,
-                accountContext: accountCtx
+                accountContext: accountCtx,
+                globalContext: globalCtx
             )
         }
 
@@ -1085,6 +1087,19 @@ public final class SyncEngine {
         set {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             setGeneralPreference(trimmed.isEmpty ? nil : String(newValue.prefix(1500)), forKey: "default_signature")
+        }
+    }
+
+    /// Global AI sorting context applied across every connected mail account (max 1,500 chars).
+    public var globalTriageContext: String {
+        get { generalPreference(forKey: "global_triage_context") ?? "" }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized: String? = trimmed.isEmpty ? nil : String(trimmed.prefix(1500))
+            if (generalPreference(forKey: "global_triage_context") ?? "") == (normalized ?? "") {
+                return
+            }
+            setGeneralPreference(normalized, forKey: "global_triage_context")
         }
     }
 

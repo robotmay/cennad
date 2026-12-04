@@ -354,6 +354,22 @@ defmodule Cennad.Accounts do
   end
 
   @doc """
+  Returns the user's configured global AI triage context applied across all connected accounts,
+  or `nil` when unset or blank.
+  """
+  @spec global_triage_context(Ecto.UUID.t()) :: String.t() | nil
+  def global_triage_context(user_id) when is_binary(user_id) do
+    case get_preferences(user_id) |> Map.get(:general, %{}) |> Map.get("global_triage_context") do
+      val when is_binary(val) ->
+        trimmed = String.trim(val)
+        if trimmed == "", do: nil, else: String.slice(trimmed, 0, 1_500)
+
+      _ ->
+        nil
+    end
+  end
+
+  @doc """
   Atomically deep-merges a partial preferences update (`sender_formats`, `general`,
   `bucket_watermarks`, and/or `llm`) into the user's AES-256-GCM encrypted preferences
   document, bumps `version` + `sync_seq`, and broadcasts `"preferences_updated"` over the
@@ -674,7 +690,7 @@ defmodule Cennad.Accounts do
         is_binary(raw_val) or is_boolean(raw_val) or is_number(raw_val) ->
           str_val = to_string(raw_val)
 
-          if byte_size(str_val) <= 2_048 and
+          if byte_size(str_val) <= 4_096 and
                (map_size(acc) < @max_general_entries or Map.has_key?(acc, key)) do
             Map.put(acc, key, str_val)
           else

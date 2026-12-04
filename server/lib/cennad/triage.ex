@@ -700,10 +700,12 @@ defmodule Cennad.Triage do
           end
 
         playbook = Mail.latest_playbook(user_id)
+        global_context = Cennad.Accounts.global_triage_context(user_id)
 
         bundle = %{
           categories: categories,
           playbook_markdown: playbook && playbook.encrypted_markdown,
+          global_context: global_context,
           account_context: account_context,
           signals: signals,
           similar_examples: similar_examples,

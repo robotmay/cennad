@@ -1755,4 +1755,43 @@ struct CennadCoreTests {
         #expect(d6.fromAddress == "hello@cambriaphoto.example")
         #expect(d6.ccRecipients == ["partner@example.org"])
     }
+
+    @Test("Global AI triage context round-trips in MailStore and injects into on-device instructions")
+    func globalTriageContextRoundTripAndInstructions() throws {
+        let store = try MailStore()
+        try store.setGeneralPreference("Treat recurring vendor payouts as routine.", forKey: "global_triage_context", queueOffline: false)
+        let saved = try store.allGeneralPreferences()["global_triage_context"]
+        #expect(saved == "Treat recurring vendor payouts as routine.")
+
+        let categories = [
+            CategoryRecord(
+                id: "cat-1",
+                slug: "personal",
+                name: "Personal",
+                icon: "person",
+                color: "#007AFF",
+                aiDescription: "Direct human messages",
+                notifyPolicy: "always",
+                moveToJunk: false,
+                isSystem: true,
+                sortOrder: 1
+            )
+        ]
+
+        let instructions = OnDeviceTriageClassifier.buildInstructions(
+            categories: categories,
+            playbookMarkdown: nil,
+            manualCorrections: [],
+            accountContext: "Account-specific note",
+            globalContext: saved
+        )
+
+        #expect(instructions.contains("Global Context (Applies to All Accounts):"))
+        #expect(instructions.contains("Treat recurring vendor payouts as routine."))
+        #expect(instructions.contains("Account Context:"))
+        #expect(instructions.contains("Account-specific note"))
+
+        try store.setGeneralPreference(nil, forKey: "global_triage_context", queueOffline: false)
+        #expect(try store.allGeneralPreferences()["global_triage_context"] == nil)
+    }
 }

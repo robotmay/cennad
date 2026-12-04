@@ -50,6 +50,7 @@ public struct AppSettingsView: View {
                 ComposingSettingsSections(engine: engine)
                 SecuritySettingsSections(engine: engine)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Settings")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -457,6 +458,10 @@ private struct AISortingSettingsSections: View {
     @State private var statusMessage: String?
     @State private var statusIsSuccess: Bool = false
     @State private var didLoadInitial: Bool = false
+    @State private var globalContextDraft: String = ""
+    @State private var globalContextDebounce: Task<Void, Never>?
+    @State private var globalContextSavedFlash: Bool = false
+    @FocusState private var isGlobalContextFocused: Bool
 
     private var defaultBaseUrlPlaceholder: String {
         provider == "anthropic" ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"
@@ -538,10 +543,100 @@ private struct AISortingSettingsSections: View {
         }
         .onAppear {
             loadFromEngine()
+            globalContextDraft = engine.globalTriageContext
             didLoadInitial = true
         }
         .onChange(of: engine.llmSettings) { _, _ in
             loadFromEngine()
+        }
+        .onChange(of: engine.globalTriageContext) { _, syncedValue in
+            if !isGlobalContextFocused && globalContextDraft != syncedValue {
+                globalContextDraft = syncedValue
+            }
+        }
+        .onChange(of: isGlobalContextFocused) { _, focused in
+            if !focused {
+                flushGlobalContextSave()
+            }
+        }
+        .onDisappear {
+            globalContextDebounce?.cancel()
+            flushGlobalContextSave()
+        }
+
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack(alignment: .topLeading) {
+                    if globalContextDraft.isEmpty {
+                        Text("Optional context applied to every account (e.g. your role, recurring automated senders to treat as routine, or what counts as urgent for you)…")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 8)
+                            .allowsHitTesting(false)
+                    }
+
+                    TextEditor(text: $globalContextDraft)
+                        .font(.system(size: 13))
+                        .scrollContentBackground(.hidden)
+                        .focused($isGlobalContextFocused)
+                        .padding(2)
+                        .onChange(of: globalContextDraft) { _, newValue in
+                            if newValue.count > 1500 {
+                                globalContextDraft = String(newValue.prefix(1500))
+                                return
+                            }
+                            globalContextSavedFlash = false
+                            globalContextDebounce?.cancel()
+                            globalContextDebounce = Task {
+                                try? await Task.sleep(for: .milliseconds(450))
+                                guard !Task.isCancelled else { return }
+                                flushGlobalContextSave(showFlash: false)
+                            }
+                        }
+                }
+                .frame(minHeight: 88, maxHeight: 140)
+
+                HStack(spacing: 10) {
+                    Text("\(globalContextDraft.count)/1500")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+
+                    if globalContextSavedFlash {
+                        Label("Saved", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+
+                    Spacer()
+
+                    if !globalContextDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Clear") {
+                            globalContextDebounce?.cancel()
+                            globalContextDraft = ""
+                            engine.globalTriageContext = ""
+                            globalContextSavedFlash = true
+                        }
+                        .controlSize(.small)
+                    }
+
+                    let hasUnsavedChanges = globalContextDraft.trimmingCharacters(in: .whitespacesAndNewlines) != engine.globalTriageContext
+                    Button("Save") {
+                        globalContextDebounce?.cancel()
+                        flushGlobalContextSave(showFlash: true)
+                        isGlobalContextFocused = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!hasUnsavedChanges)
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("Global AI Context")
+        } footer: {
+            Text("Applied across every connected mail account alongside any per-account context. Encrypted and synced across your signed-in devices.")
         }
 
         if mode == "custom" {
@@ -642,6 +737,19 @@ private struct AISortingSettingsSections: View {
         baseUrl = s.baseUrl
         model = s.model
         embeddingModel = s.embeddingModel
+    }
+
+    private func flushGlobalContextSave(showFlash: Bool = false) {
+        let trimmed = globalContextDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = trimmed.isEmpty ? "" : String(trimmed.prefix(1500))
+        if engine.globalTriageContext != normalized {
+            engine.globalTriageContext = normalized
+            if showFlash {
+                globalContextSavedFlash = true
+            }
+        } else if showFlash {
+            globalContextSavedFlash = true
+        }
     }
 
     private func saveModeImmediately(_ newMode: String) async {

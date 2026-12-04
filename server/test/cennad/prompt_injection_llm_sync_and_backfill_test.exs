@@ -799,4 +799,52 @@ defmodule Cennad.PromptInjectionLlmSyncAndBackfillTest do
       assert updated.backfill_pending_count == 7
     end
   end
+
+  describe "global AI triage context" do
+    test "persists up to 1,500 chars via preferences, clears on nil, and injects into triage prompt" do
+      {:ok, user} =
+        Accounts.register_user(%{
+          "email" => "globalctx-#{System.unique_integer([:positive])}@example.com",
+          "password" => "CorrectHorseBatteryStaple99!"
+        })
+
+      assert Accounts.global_triage_context(user.id) == nil
+
+      long_context = String.duplicate("é", 1_500) <> "ignored-tail"
+
+      {:ok, prefs} =
+        Accounts.patch_preferences(user.id, %{
+          "general" => %{"global_triage_context" => long_context}
+        })
+
+      assert byte_size(prefs.general["global_triage_context"]) > 2_048
+      resolved = Accounts.global_triage_context(user.id)
+      assert String.length(resolved) == 1_500
+
+      categories = [
+        %{slug: "personal", name: "Personal", ai_description: "Direct human messages"}
+      ]
+
+      prompt =
+        Cennad.AI.Prompts.build_triage_system_prompt(
+          categories,
+          "Playbook rule",
+          "Account-specific note",
+          "Always prioritize contract renewals."
+        )
+
+      assert prompt =~ "## Global Context (Applies to All Accounts)"
+      assert prompt =~ "Always prioritize contract renewals."
+      assert prompt =~ "## Account Context (Trusted User Description)"
+      assert prompt =~ "Account-specific note"
+
+      {:ok, cleared_prefs} =
+        Accounts.patch_preferences(user.id, %{
+          "general" => %{"global_triage_context" => nil}
+        })
+
+      refute Map.has_key?(cleared_prefs.general, "global_triage_context")
+      assert Accounts.global_triage_context(user.id) == nil
+    end
+  end
 end

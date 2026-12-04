@@ -25,7 +25,8 @@ defmodule Cennad.AI.Anthropic do
       Prompts.build_triage_system_prompt(
         bundle.categories,
         bundle.playbook_markdown,
-        bundle[:account_context]
+        bundle[:account_context],
+        bundle[:global_context]
       )
 
     user_prompt = Prompts.build_triage_user_prompt(bundle)
