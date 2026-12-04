@@ -1228,6 +1228,7 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
     public var inReplyTo: String?
     public var references: [String]
     public var isReply: Bool
+    public var updatedAt: Date?
 
     public init(
         id: UUID = UUID(),
@@ -1242,7 +1243,8 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
         bodyText: String = "",
         inReplyTo: String? = nil,
         references: [String] = [],
-        isReply: Bool = false
+        isReply: Bool = false,
+        updatedAt: Date? = nil
     ) {
         self.id = id
         self.accountId = accountId
@@ -1257,6 +1259,7 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
         self.inReplyTo = inReplyTo
         self.references = references
         self.isReply = isReply
+        self.updatedAt = updatedAt
     }
 
     public static func stripSubaddress(_ email: String) -> String {
@@ -1588,7 +1591,8 @@ public struct ServerDraftDTO: Codable, Sendable, Equatable, Identifiable {
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
-            isReply: payload.isReply
+            isReply: payload.isReply,
+            updatedAt: StoredMessage.parseWireDate(iso: updatedAt, rfc2822: nil)
         )
     }
 }

@@ -132,7 +132,13 @@ public struct ComposeMessageView: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            #if os(iOS)
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            #else
                             .font(.system(size: 12))
+                            #endif
                             .foregroundStyle(.secondary)
                         }
                     }
@@ -169,11 +175,15 @@ public struct ComposeMessageView: View {
                 }
 
                 // Subject row
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     HeaderFieldLabel("Subject:")
                     TextField("", text: $subject)
                         .textFieldStyle(.plain)
+                        #if os(iOS)
+                        .font(.system(size: 16))
+                        #else
                         .font(.system(size: 13.5))
+                        #endif
                         .focused($focusedField, equals: .subject)
                         .onSubmit {
                             focusedField = nil
@@ -181,7 +191,11 @@ public struct ComposeMessageView: View {
                         }
                 }
                 .padding(.horizontal, 16)
+                #if os(iOS)
+                .padding(.vertical, 12)
+                #else
                 .padding(.vertical, 9)
+                #endif
 
                 HeaderHairline()
 
@@ -190,9 +204,33 @@ public struct ComposeMessageView: View {
                     HeaderFieldLabel("From:")
                     if engine.accounts.isEmpty {
                         Text("No IMAP/SMTP account connected")
+                            #if os(iOS)
+                            .font(.system(size: 15))
+                            #else
                             .font(.system(size: 13))
+                            #endif
                             .foregroundStyle(.red)
                     } else {
+                        #if os(iOS)
+                        Menu {
+                            Picker("From", selection: $selectedSenderKey) {
+                                ForEach(senderOptions) { opt in
+                                    Text(opt.identity.formattedLabel).tag(opt.id)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(selectedSenderOption?.identity.formattedLabel ?? selectedFromAddress)
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        #else
                         Picker("From", selection: $selectedSenderKey) {
                             ForEach(senderOptions) { opt in
                                 Text(opt.identity.formattedLabel).tag(opt.id)
@@ -202,14 +240,19 @@ public struct ComposeMessageView: View {
                         .pickerStyle(.menu)
                         .buttonStyle(.borderless)
                         .fixedSize()
-                        .onChange(of: selectedSenderKey) { _, newKey in
-                            applySenderSelection(key: newKey)
-                        }
+                        #endif
                     }
                     Spacer()
                 }
+                .onChange(of: selectedSenderKey) { _, newKey in
+                    applySenderSelection(key: newKey)
+                }
                 .padding(.horizontal, 16)
+                #if os(iOS)
+                .padding(.vertical, 12)
+                #else
                 .padding(.vertical, 7)
+                #endif
 
                 HeaderHairline()
             }
@@ -602,10 +645,17 @@ private struct HeaderFieldLabel: View {
     init(_ text: String) { self.text = text }
 
     var body: some View {
+        #if os(iOS)
+        Text(text)
+            .font(.system(size: 16))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: true, vertical: false)
+        #else
         Text(text)
             .font(.system(size: 13.5))
             .foregroundStyle(.secondary)
             .frame(width: 56, alignment: .trailing)
+        #endif
     }
 }
 
@@ -643,7 +693,11 @@ private struct RecipientHeaderRow<Trailing: View>: View {
                         ForEach(Array(tokens.enumerated()), id: \.offset) { idx, addr in
                             HStack(spacing: 4) {
                                 Text(addr)
+                                    #if os(iOS)
+                                    .font(.system(size: 14))
+                                    #else
                                     .font(.system(size: 12.5))
+                                    #endif
                                     .foregroundStyle(.primary)
                                 Button {
                                     tokens.remove(at: idx)
@@ -654,21 +708,34 @@ private struct RecipientHeaderRow<Trailing: View>: View {
                                 }
                                 .buttonStyle(.plain)
                             }
+                            #if os(iOS)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            #else
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
+                            #endif
                             .background(Color.accentColor.opacity(0.15), in: Capsule())
                         }
 
                         TextField("", text: $inputText)
                             .textFieldStyle(.plain)
+                            #if os(iOS)
+                            .font(.system(size: 16))
+                            #else
                             .font(.system(size: 13.5))
+                            #endif
                             .autocorrectionDisabled()
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             .keyboardType(.emailAddress)
                             #endif
                             .focused(focusedField, equals: field)
+                            #if os(iOS)
+                            .frame(minWidth: 90)
+                            #else
                             .frame(minWidth: 180)
+                            #endif
                             .onChange(of: inputText) { _, newVal in
                                 if newVal.contains(",") || newVal.contains(";") {
                                     let parsed = ComposeDraft.parseRecipientTokens(newVal)
@@ -721,13 +788,21 @@ private struct RecipientHeaderRow<Trailing: View>: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    #if os(iOS)
+                    .padding(.leading, 0)
+                    #else
                     .padding(.leading, 64)
+                    #endif
                     .padding(.bottom, 2)
                 }
             }
         }
         .padding(.horizontal, 16)
+        #if os(iOS)
+        .padding(.vertical, 11)
+        #else
         .padding(.vertical, 7)
+        #endif
     }
 }
 
@@ -748,7 +823,8 @@ private struct ComposeBodyEditor: UIViewRepresentable {
         tv.font = .systemFont(ofSize: 16.5)
         tv.textColor = .label
         tv.backgroundColor = .clear
-        tv.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 20, right: 12)
+        tv.textContainer.lineFragmentPadding = 0
+        tv.textContainerInset = UIEdgeInsets(top: 14, left: 16, bottom: 24, right: 16)
         tv.alwaysBounceVertical = true
         tv.keyboardDismissMode = .interactive
         tv.smartQuotesType = .no

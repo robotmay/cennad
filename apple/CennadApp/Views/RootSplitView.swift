@@ -248,62 +248,166 @@ private struct DraftsListView: View {
                 )
             } else {
                 List {
-                    ForEach(engine.drafts) { draft in
-                        Button {
-                            onOpenDraft(draft)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(draft.toRecipients.isEmpty ? "(No Recipients)" : draft.toRecipients.joined(separator: ", "))
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text("Draft")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(.orange)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.orange.opacity(0.14), in: Capsule())
-                                }
-                                Text(draft.subject.trimmingCharacters(in: .whitespaces).isEmpty ? "(No Subject)" : draft.subject)
-                                    .font(.system(size: 13.5))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                if !draft.bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Text(draft.bodyText.trimmingCharacters(in: .whitespacesAndNewlines))
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            Button("Resume Draft") {
+                    Section {
+                        ForEach(engine.drafts) { draft in
+                            Button {
                                 onOpenDraft(draft)
+                            } label: {
+                                DraftRowView(
+                                    draft: draft,
+                                    matchedContact: draft.toRecipients.first.flatMap { engine.localContact(forEmail: $0) },
+                                    previewLines: engine.listPreviewLines
+                                )
                             }
-                            Divider()
-                            Button("Discard Draft", role: .destructive) {
-                                engine.deleteDraft(id: draft.id)
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("Resume Draft") {
+                                    onOpenDraft(draft)
+                                }
+                                Divider()
+                                Button("Discard Draft", role: .destructive) {
+                                    engine.deleteDraft(id: draft.id)
+                                }
                             }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button("Discard", role: .destructive) {
-                                engine.deleteDraft(id: draft.id)
+                            .swipeActions(edge: .trailing) {
+                                Button("Discard", role: .destructive) {
+                                    engine.deleteDraft(id: draft.id)
+                                }
                             }
                         }
                     }
                 }
+                #if os(iOS)
+                .listStyle(.plain)
+                .listSectionSpacing(0)
+                .environment(\.defaultMinListRowHeight, 28)
+                #endif
             }
         }
         .navigationTitle("Drafts")
-        #if os(iOS)
+        #if os(macOS)
+        .toolbar(removing: .title)
+        .toolbar {
+            if #available(macOS 26.0, *) {
+                ToolbarItem(placement: .navigation) {
+                    Text("Drafts")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .lineLimit(1)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .navigation) {
+                    Text("Drafts")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .lineLimit(1)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
+                }
+            }
+        }
+        #elseif os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+    }
+}
+
+private struct DraftRowView: View {
+    let draft: ComposeDraft
+    var matchedContact: LocalContactEntry? = nil
+    var previewLines: Int = 2
+
+    #if os(iOS)
+    private let recipientFontSize: CGFloat = 17
+    private let subjectFontSize: CGFloat = 16
+    private let previewFontSize: CGFloat = 15
+    private let timestampFontSize: CGFloat = 14
+    private let badgeIconSize: CGFloat = 13
+    private let avatarSize: CGFloat = 34
+    private let verticalRowPadding: CGFloat = 8
+    #else
+    private let recipientFontSize: CGFloat = 14
+    private let subjectFontSize: CGFloat = 13.5
+    private let previewFontSize: CGFloat = 13
+    private let timestampFontSize: CGFloat = 12
+    private let badgeIconSize: CGFloat = 11
+    private let avatarSize: CGFloat = 28
+    private let verticalRowPadding: CGFloat = 6
+    #endif
+
+    private var recipientLabel: String {
+        if draft.toRecipients.isEmpty {
+            return "(No Recipients)"
+        }
+        if draft.toRecipients.count == 1,
+           let contactName = matchedContact?.displayName,
+           !contactName.isEmpty {
+            return contactName
+        }
+        return draft.toRecipients.joined(separator: ", ")
+    }
+
+    private var cleanSubject: String {
+        let trimmed = draft.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "(No Subject)" : trimmed
+    }
+
+    private var cleanPreview: String {
+        draft.bodyText
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            if let firstRecipient = draft.toRecipients.first, matchedContact != nil {
+                SenderAvatarCircle(
+                    name: matchedContact?.displayName ?? firstRecipient,
+                    email: firstRecipient,
+                    thumbnailData: matchedContact?.thumbnailImageData,
+                    size: avatarSize
+                )
+                .padding(.top, 2)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(recipientLabel)
+                        .font(.system(size: recipientFontSize, weight: .medium))
+                        .foregroundStyle(draft.toRecipients.isEmpty ? .secondary : .primary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: badgeIconSize))
+                        .foregroundStyle(.secondary)
+
+                    if let updatedAt = draft.updatedAt {
+                        Text(MailStore.formatListTimestamp(updatedAt))
+                            .font(.system(size: timestampFontSize))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Text(cleanSubject)
+                    .font(.system(size: subjectFontSize, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if previewLines > 0 && !cleanPreview.isEmpty {
+                    Text(cleanPreview)
+                        .font(.system(size: previewFontSize))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(previewLines)
+                }
+            }
+        }
+        .padding(.vertical, verticalRowPadding)
+        .padding(.horizontal, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 

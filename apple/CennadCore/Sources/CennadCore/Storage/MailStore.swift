@@ -1604,6 +1604,27 @@ public final class MailStore: Sendable {
         return f
     }()
 
+    public static func formatListTimestamp(_ date: Date, relativeTo now: Date = Date()) -> String {
+        let cal = Calendar.current
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return formatListTimestampLocked(date, relativeTo: now, calendar: cal)
+    }
+
+    private static func formatListTimestampLocked(
+        _ date: Date,
+        relativeTo now: Date,
+        calendar cal: Calendar
+    ) -> String {
+        if cal.isDateInToday(date) {
+            return sharedTimeFormatter.string(from: date)
+        } else if cal.isDate(date, equalTo: now, toGranularity: .year) {
+            return sharedSameYearFormatter.string(from: date)
+        } else {
+            return sharedFullDateFormatter.string(from: date)
+        }
+    }
+
     private static func mapMessageListRows(_ rows: [Row]) -> [MessageListRow] {
         let cal = Calendar.current
         let now = Date()
@@ -1616,14 +1637,7 @@ public final class MailStore: Sendable {
 
         for row in rows {
             let receivedAt: Date = row["receivedAt"]
-            let formattedTimestamp: String
-            if cal.isDateInToday(receivedAt) {
-                formattedTimestamp = sharedTimeFormatter.string(from: receivedAt)
-            } else if cal.isDate(receivedAt, equalTo: now, toGranularity: .year) {
-                formattedTimestamp = sharedSameYearFormatter.string(from: receivedAt)
-            } else {
-                formattedTimestamp = sharedFullDateFormatter.string(from: receivedAt)
-            }
+            let formattedTimestamp = formatListTimestampLocked(receivedAt, relativeTo: now, calendar: cal)
 
             out.append(
                 MessageListRow(
@@ -2009,8 +2023,11 @@ public final class MailStore: Sendable {
     }
 
     public func saveLocalDraft(_ draft: ComposeDraft, queueOffline: Bool = false) throws {
-        let json = String(data: try JSONEncoder().encode(draft), encoding: .utf8) ?? "{}"
-        let draftId = draft.id.uuidString.lowercased()
+        let now = Date()
+        var stamped = draft
+        stamped.updatedAt = now
+        let json = String(data: try JSONEncoder().encode(stamped), encoding: .utf8) ?? "{}"
+        let draftId = stamped.id.uuidString.lowercased()
         try dbWriter.write { db in
             try db.execute(
                 sql: """
@@ -2018,7 +2035,7 @@ public final class MailStore: Sendable {
                     VALUES (?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET draftJSON = excluded.draftJSON, updatedAt = excluded.updatedAt
                     """,
-                arguments: [draftId, json, Date()]
+                arguments: [draftId, json, now]
             )
             if queueOffline {
                 try PendingMutation
@@ -2049,14 +2066,21 @@ public final class MailStore: Sendable {
 
     public func listLocalDrafts() throws -> [ComposeDraft] {
         try dbWriter.read { db in
-            let jsons = try String.fetchAll(
+            let rows = try Row.fetchAll(
                 db,
-                sql: "SELECT draftJSON FROM compose_drafts_local ORDER BY updatedAt DESC"
+                sql: "SELECT draftJSON, updatedAt FROM compose_drafts_local ORDER BY updatedAt DESC"
             )
             let decoder = JSONDecoder()
-            return jsons.compactMap { raw in
-                guard let data = raw.data(using: .utf8) else { return nil }
-                return try? decoder.decode(ComposeDraft.self, from: data)
+            return rows.compactMap { row in
+                let raw: String = row["draftJSON"]
+                guard let data = raw.data(using: .utf8),
+                      var draft = try? decoder.decode(ComposeDraft.self, from: data) else {
+                    return nil
+                }
+                if draft.updatedAt == nil, let colUpdatedAt: Date = row["updatedAt"] {
+                    draft.updatedAt = colUpdatedAt
+                }
+                return draft
             }
         }
     }
@@ -2096,7 +2120,7 @@ public final class MailStore: Sendable {
                       let json = String(data: data, encoding: .utf8) else { continue }
                 try db.execute(
                     sql: "INSERT INTO compose_drafts_local (id, draftJSON, updatedAt) VALUES (?, ?, ?)",
-                    arguments: [draftId, json, Date()]
+                    arguments: [draftId, json, draft.updatedAt ?? Date()]
                 )
             }
 
