@@ -24,9 +24,16 @@ defmodule Cennad.Triage do
   Evaluates a parsed in-memory email (`mime`, `provenance`, `privacy_scan`) for `user_id`
   and returns `{:ok, verdict_map}` or `{:error, reason}`.
   """
-  @spec evaluate_message(Ecto.UUID.t(), map(), map(), map(), map()) ::
+  @spec evaluate_message(Ecto.UUID.t(), map(), map(), map(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}
-  def evaluate_message(user_id, mime, provenance, privacy_scan, ai_overrides \\ %{}) do
+  def evaluate_message(
+        user_id,
+        mime,
+        provenance,
+        privacy_scan,
+        ai_overrides \\ %{},
+        opts \\ []
+      ) do
     categories = Mail.list_categories(user_id)
     env = mime.envelope
     from_addr = env.from_address || ""
@@ -116,7 +123,8 @@ defmodule Cennad.Triage do
                 privacy_scan,
                 ai_overrides,
                 known_contact?,
-                manipulation_signals
+                manipulation_signals,
+                Keyword.get(opts, :account_context)
               )
             end
         end
@@ -576,7 +584,8 @@ defmodule Cennad.Triage do
          privacy_scan,
          ai_overrides,
          known_contact?,
-         manipulation_signals
+         manipulation_signals,
+         account_context
        ) do
     {provider, config} = Provider.resolve_for_user(user_id, ai_overrides)
     env = mime.envelope
@@ -683,6 +692,7 @@ defmodule Cennad.Triage do
         bundle = %{
           categories: categories,
           playbook_markdown: playbook && playbook.encrypted_markdown,
+          account_context: account_context,
           signals: signals,
           similar_examples: similar_examples,
           from_display: format_from_display(env),

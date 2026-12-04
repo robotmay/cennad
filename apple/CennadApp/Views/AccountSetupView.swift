@@ -122,6 +122,7 @@ struct MailAccountFormSheet: View {
     @State private var newIdentityDisplayName: String = ""
     @State private var newIdentityEmail: String = ""
     @State private var newIdentitySignature: String = ""
+    @State private var triageContext: String = ""
     @State private var busy: Bool = false
     @State private var errorMessage: String?
 
@@ -271,6 +272,20 @@ struct MailAccountFormSheet: View {
                     }
                 }
 
+                Section {
+                    TextField(
+                        "Context",
+                        text: $triageContext,
+                        prompt: Text(verbatim: "e.g. Inbox for my vintage camera shop. Customer enquiries are Personal; Square and supplier receipts are Transactional."),
+                        axis: .vertical
+                    )
+                    .lineLimit(3...6)
+                } header: {
+                    Text("Sorting Context (Optional)")
+                } footer: {
+                    Text("Explains what this account is used for so both server and on-device sorting make better decisions for its mail.")
+                }
+
                 if let errorMessage {
                     Section {
                         HStack(alignment: .top, spacing: 8) {
@@ -344,6 +359,7 @@ struct MailAccountFormSheet: View {
         smtpHost = acc.smtpHost
         smtpPort = acc.smtpPort
         identities = acc.identities
+        triageContext = acc.triageContext ?? ""
         errorMessage = acc.lastError
     }
 
@@ -386,7 +402,8 @@ struct MailAccountFormSheet: View {
             smtpPort: smtpPort,
             username: cleanEmail,
             password: imapPassword,
-            identities: identities
+            identities: identities,
+            triageContext: triageContext.trimmingCharacters(in: .whitespacesAndNewlines)
         )
 
         do {

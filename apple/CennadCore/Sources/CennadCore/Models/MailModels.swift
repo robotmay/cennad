@@ -89,6 +89,7 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
     public var junkMailbox: String
     public var sentMailbox: String
     public var identities: [MailIdentity]
+    public var triageContext: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -105,6 +106,7 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         case junkMailbox = "junk_mailbox"
         case sentMailbox = "sent_mailbox"
         case identities
+        case triageContext = "triage_context"
     }
 
     public init(
@@ -121,7 +123,8 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         backfillPendingCount: Int = 0,
         junkMailbox: String = "Junk",
         sentMailbox: String = "Sent",
-        identities: [MailIdentity] = []
+        identities: [MailIdentity] = [],
+        triageContext: String? = nil
     ) {
         self.id = id
         self.label = label
@@ -137,6 +140,7 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         self.junkMailbox = junkMailbox
         self.sentMailbox = sentMailbox
         self.identities = identities
+        self.triageContext = triageContext
     }
 
     public init(from decoder: any Decoder) throws {
@@ -155,6 +159,14 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         self.junkMailbox = (try? c.decodeIfPresent(String.self, forKey: .junkMailbox)) ?? "Junk"
         self.sentMailbox = (try? c.decodeIfPresent(String.self, forKey: .sentMailbox)) ?? "Sent"
         self.identities = (try? c.decodeIfPresent([MailIdentity].self, forKey: .identities)) ?? []
+        self.triageContext = try? c.decodeIfPresent(String.self, forKey: .triageContext)
+    }
+
+    public var formattedTriageContext: String? {
+        let trimmed = (triageContext ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let addrs = identities.isEmpty ? emailAddress : identities.map(\.email).joined(separator: ", ")
+        return "Account: \(label) (\(addrs))\n\(trimmed)"
     }
 
     public var effectiveIdentities: [MailIdentity] {

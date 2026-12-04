@@ -30,6 +30,7 @@ defmodule Cennad.Mail.MailAccount do
     field :trash_mailbox, :string, default: "Trash"
     field :ai_config, :map, default: %{}
     field :identities, {:array, :map}, default: []
+    field :triage_context, :string
 
     belongs_to :user, Cennad.Accounts.User
 
@@ -58,7 +59,8 @@ defmodule Cennad.Mail.MailAccount do
       :archive_mailbox,
       :trash_mailbox,
       :ai_config,
-      :identities
+      :identities,
+      :triage_context
     ])
     |> validate_required([
       :user_id,
@@ -80,7 +82,44 @@ defmodule Cennad.Mail.MailAccount do
     |> validate_number(:smtp_port, greater_than: 0, less_than: 65_536)
     |> validate_credentials()
     |> normalize_and_validate_identities()
+    |> normalize_triage_context()
     |> unique_constraint(:email_address, name: :mail_accounts_user_email_index)
+  end
+
+  @spec formatted_triage_context(%__MODULE__{}) :: String.t() | nil
+  def formatted_triage_context(%__MODULE__{} = account) do
+    case non_empty_string(account.triage_context) do
+      nil ->
+        nil
+
+      ctx ->
+        addrs =
+          case account.identities || [] do
+            [] ->
+              account.email_address
+
+            list ->
+              Enum.map_join(list, ", ", & &1["email"])
+          end
+
+        "Account: #{account.label} (#{addrs})\n#{ctx}"
+    end
+  end
+
+  defp normalize_triage_context(changeset) do
+    case get_field(changeset, :triage_context) do
+      raw when is_binary(raw) ->
+        clean =
+          raw
+          |> String.replace("\x00", "")
+          |> String.trim()
+          |> String.slice(0, 1_500)
+
+        put_change(changeset, :triage_context, if(clean == "", do: nil, else: clean))
+
+      _ ->
+        changeset
+    end
   end
 
   @email_regex ~r/\A[^\s<>@\r\n\x00]+@[^\s<>@\r\n\x00]+\z/

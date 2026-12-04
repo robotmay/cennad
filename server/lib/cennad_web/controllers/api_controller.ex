@@ -371,6 +371,7 @@ defmodule CennadWeb.ApiController do
           sent_mailbox: params["sent_mailbox"] || "Sent",
           ai_config: %{},
           identities: params["identities"] || [],
+          triage_context: params["triage_context"],
           status: "active",
           last_error: nil,
           encrypted_credentials: %{
@@ -480,6 +481,13 @@ defmodule CennadWeb.ApiController do
               existing.identities || []
             end
 
+          triage_context =
+            if Map.has_key?(params, "triage_context") do
+              params["triage_context"]
+            else
+              existing.triage_context
+            end
+
           attrs = %{
             label: params["label"] || existing.label,
             email_address: email_address,
@@ -488,6 +496,7 @@ defmodule CennadWeb.ApiController do
             smtp_host: smtp_host,
             smtp_port: smtp_port,
             identities: identities,
+            triage_context: triage_context,
             status: "active",
             last_error: nil,
             encrypted_credentials: %{
@@ -666,10 +675,15 @@ defmodule CennadWeb.ApiController do
 
           raw_prio = to_string(item["priority"] || "normal")
 
+          old_message? =
+            is_struct(msg.internal_date, DateTime) and
+              DateTime.diff(DateTime.utc_now(), msg.internal_date, :second) > 7 * 86_400
+
           clamped_prio =
             cond do
               raw_prio not in ["urgent", "normal", "low"] -> "normal"
               trust_level == "suspicious" and raw_prio == "urgent" -> "normal"
+              old_message? and raw_prio == "urgent" -> "normal"
               true -> raw_prio
             end
 
@@ -757,6 +771,7 @@ defmodule CennadWeb.ApiController do
   def requeue_device_triage(conn, params) do
     user_id = conn.assigns.user_id
     all_non_manual? = params["scope"] == "all_non_manual"
+    seven_days_ago = DateTime.add(DateTime.utc_now(), -7 * 86_400, :second)
 
     base_query =
       from(m in Message,
@@ -785,6 +800,8 @@ defmodule CennadWeb.ApiController do
                 "pending_on_device",
                 "unconfigured"
               ] or
+              (m.ai_model == "apple_foundation_models" and m.priority == "urgent") or
+              (m.priority == "urgent" and m.internal_date < ^seven_days_ago) or
               is_nil(m.ai_model)
         )
       end
@@ -795,6 +812,15 @@ defmodule CennadWeb.ApiController do
       Enum.reduce(messages, 0, fn msg, acc ->
         cat = Cennad.Triage.reclassify_with_local_heuristics(user_id, msg)
 
+        old_message? =
+          is_struct(msg.internal_date, DateTime) and
+            DateTime.compare(msg.internal_date, seven_days_ago) == :lt
+
+        effective_prio =
+          if old_message? or msg.ai_model == "apple_foundation_models",
+            do: "normal",
+            else: msg.priority || "normal"
+
         case Mail.upsert_message_metadata(user_id, %{
                account_id: msg.account_id,
                mailbox: msg.mailbox,
@@ -803,7 +829,7 @@ defmodule CennadWeb.ApiController do
                category_id: cat && cat.id,
                flags: msg.flags,
                encrypted_envelope: msg.encrypted_envelope,
-               priority: msg.priority || "normal",
+               priority: effective_prio,
                spam_score: msg.spam_score,
                triage_status: "awaiting_device_ai",
                ai_model: "pending_on_device",
@@ -1363,7 +1389,8 @@ defmodule CennadWeb.ApiController do
       sent_mailbox: acc.sent_mailbox,
       archive_mailbox: acc.archive_mailbox,
       trash_mailbox: acc.trash_mailbox,
-      identities: acc.identities || []
+      identities: acc.identities || [],
+      triage_context: acc.triage_context
     }
   end
 

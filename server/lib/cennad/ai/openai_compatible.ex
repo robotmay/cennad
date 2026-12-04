@@ -21,7 +21,11 @@ defmodule Cennad.AI.OpenAICompatible do
     model = non_empty(Map.get(config, :chat_model)) || @default_chat_model
 
     system_prompt =
-      Prompts.build_triage_system_prompt(bundle.categories, bundle.playbook_markdown)
+      Prompts.build_triage_system_prompt(
+        bundle.categories,
+        bundle.playbook_markdown,
+        bundle[:account_context]
+      )
 
     user_prompt = Prompts.build_triage_user_prompt(bundle)
 

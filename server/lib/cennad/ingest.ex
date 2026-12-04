@@ -322,15 +322,29 @@ defmodule Cennad.Ingest do
           backfill_cap_days
         )
       else
-        Triage.evaluate_message(user_id, mime, prov_with_links, privacy, ai_cfg)
+        Triage.evaluate_message(
+          user_id,
+          mime,
+          prov_with_links,
+          privacy,
+          ai_cfg,
+          account_context: Mail.MailAccount.formatted_triage_context(account)
+        )
       end
+
+    old_message? = DateTime.diff(DateTime.utc_now(), true_date, :second) > 7 * 86_400
 
     {triage_attrs, move_to_junk?, notify_policy} =
       case triage_outcome do
         {:ok, verdict} ->
+          effective_prio =
+            if verdict.priority == "urgent" and old_message?,
+              do: "normal",
+              else: verdict.priority
+
           {%{
              category_id: verdict.category_id,
-             priority: verdict.priority,
+             priority: effective_prio,
              spam_score: verdict.spam_score,
              triage_status: Map.get(verdict, :triage_status, "triaged"),
              ai_model: verdict.ai_model,

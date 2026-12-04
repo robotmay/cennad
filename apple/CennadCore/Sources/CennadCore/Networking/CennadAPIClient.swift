@@ -418,6 +418,7 @@ public final class CennadAPIClient: Sendable {
         public let username: String
         public let password: String
         public let identities: [MailIdentity]?
+        public let triageContext: String?
 
         enum CodingKeys: String, CodingKey {
             case label
@@ -429,6 +430,7 @@ public final class CennadAPIClient: Sendable {
             case username
             case password
             case identities
+            case triageContext = "triage_context"
         }
 
         public init(
@@ -440,7 +442,8 @@ public final class CennadAPIClient: Sendable {
             smtpPort: Int = 465,
             username: String,
             password: String,
-            identities: [MailIdentity]? = nil
+            identities: [MailIdentity]? = nil,
+            triageContext: String? = nil
         ) {
             self.label = label
             self.emailAddress = emailAddress
@@ -451,6 +454,7 @@ public final class CennadAPIClient: Sendable {
             self.username = username
             self.password = password
             self.identities = identities
+            self.triageContext = triageContext
         }
     }
 

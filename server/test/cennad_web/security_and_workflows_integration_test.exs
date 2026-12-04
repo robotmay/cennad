@@ -1366,6 +1366,53 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
 
         assert Repo.get!(Cennad.Mail.Message, msg103.id, user_id: user_id).triage_status ==
                  "manual"
+
+        # Old (>7d) message submitted with urgent from device triage is clamped to normal
+        thirty_days_ago = DateTime.add(DateTime.utc_now(), -30 * 86_400, :second)
+
+        {:ok, old_sq} =
+          Cennad.Mail.upsert_message_metadata(user_id, %{
+            account_id: acc_id,
+            mailbox: "INBOX",
+            uid: 105,
+            uid_validity: 1,
+            internal_date: thirty_days_ago,
+            category_id: trans_cat.id,
+            flags: [],
+            encrypted_envelope: %{
+              "subject" => "Square balance transfer",
+              "from_address" => "noreply@messaging.squareup.com",
+              "from_domain" => "messaging.squareup.com",
+              "to" => [%{"address" => "ondevice@cennad.wales"}],
+              "cc" => [],
+              "reply_to" => [],
+              "preview" => "Transfer initiated"
+            },
+            priority: "normal",
+            spam_score: 0.0,
+            triage_status: "awaiting_device_ai",
+            ai_model: "pending_on_device",
+            provenance: %{"trust_level" => "verified"},
+            tracker_count: 0,
+            unsubscribe_info: %{}
+          })
+
+        base_conn
+        |> auth_conn(token)
+        |> post("/api/v1/messages/device_triage", %{
+          "verdicts" => [
+            %{
+              "message_id" => old_sq.id,
+              "category_slug" => "transactional",
+              "priority" => "urgent",
+              "spam_score" => 0.0,
+              "reasoning" => "Test old urgent clamp"
+            }
+          ]
+        })
+        |> json_response(200)
+
+        assert Repo.get!(Cennad.Mail.Message, old_sq.id, user_id: user_id).priority == "normal"
       after
         if prev_tr,
           do: Application.put_env(:cennad, :imap_transport, prev_tr),
@@ -1400,6 +1447,7 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
           "username" => "alex@studio.example",
           "password" => "secret",
           "skip_verify" => true,
+          "triage_context" => "Inbox for my vintage camera shop.",
           "identities" => [
             %{
               "id" => "id-photo",
@@ -1420,17 +1468,23 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
 
       account_id = acc_resp["account"]["id"]
       assert length(acc_resp["account"]["identities"]) == 2
+      assert acc_resp["account"]["triage_context"] == "Inbox for my vintage camera shop."
 
       # Updating identities without connection changes saves cleanly without IMAP verify
       upd_resp =
         base_conn
         |> auth_conn(token)
         |> put("/api/v1/accounts/#{account_id}", %{
-          "identities" => acc_resp["account"]["identities"]
+          "identities" => acc_resp["account"]["identities"],
+          "triage_context" => "Updated vintage camera shop context"
         })
         |> json_response(200)
 
       assert length(upd_resp["account"]["identities"]) == 2
+      assert upd_resp["account"]["triage_context"] == "Updated vintage camera shop context"
+
+      assert Cennad.AI.Prompts.build_triage_system_prompt([], nil, "Vintage camera shop") =~
+               "Account Context"
 
       test_pid = self()
 

@@ -11,12 +11,19 @@ defmodule Cennad.AI.Prompts do
   - Strict output normalization and URL/HTML stripping on `reasoning`
   """
 
-  @spec build_triage_system_prompt([map()], String.t() | nil) :: String.t()
-  def build_triage_system_prompt(categories, playbook_markdown) do
+  @spec build_triage_system_prompt([map()], String.t() | nil, String.t() | nil) :: String.t()
+  def build_triage_system_prompt(categories, playbook_markdown, account_context \\ nil) do
     cats_text =
       Enum.map_join(categories, "\n", fn c ->
         "- `#{c.slug}` (#{c.name}): #{c.ai_description}"
       end)
+
+    account_section =
+      if is_binary(account_context) and String.trim(account_context) != "" do
+        "\n\n## Account Context (Trusted User Description)\n" <> String.trim(account_context)
+      else
+        ""
+      end
 
     playbook_section =
       if is_binary(playbook_markdown) and String.trim(playbook_markdown) != "" do
@@ -44,7 +51,7 @@ defmodule Cennad.AI.Prompts do
     7. Past user decisions and Playbook examples apply to emails with a matching subject/body topic — never assume every email from the same provider domain shares the same priority or category.
 
     ## Allowed Categories
-    #{cats_text}#{playbook_section}
+    #{cats_text}#{account_section}#{playbook_section}
     """
     |> String.trim()
   end

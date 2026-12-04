@@ -210,7 +210,8 @@ private struct SmoothSyncIcon: View {
 
     var body: some View {
         TimelineView(.animation(paused: !isAnimating)) { context in
-            Image(systemName: "arrow.clockwise")
+            Image(systemName: "arrow.2.circlepath")
+                .frame(width: 16, height: 16)
                 .rotationEffect(.degrees(angle))
                 .onChange(of: context.date) { oldDate, newDate in
                     let dt = min(max(newDate.timeIntervalSince(oldDate), 0), 0.05)

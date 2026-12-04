@@ -464,8 +464,8 @@ public final class SyncEngine {
         // right before delta sync so Step 3 pulls the updated categories & awaiting_device_ai statuses cleanly.
         let canUseOnDevice = (onDeviceClassifierOverride != nil) || onDeviceAIAvailability.isAvailable
         if llmSettings.mode != "disabled", canUseOnDevice,
-           store.localSetting(forKey: "requeued_backfill_for_on_device_v2") != "1" {
-            try? store.setLocalSetting("1", forKey: "requeued_backfill_for_on_device_v2")
+           store.localSetting(forKey: "requeued_backfill_for_on_device_v3") != "1" {
+            try? store.setLocalSetting("1", forKey: "requeued_backfill_for_on_device_v3")
             _ = try? await client.requeueDeviceTriage(token: token, scope: "heuristic_and_capped")
         }
 
@@ -799,8 +799,22 @@ public final class SyncEngine {
 
         let cats = self.categories
         let pbMarkdown = self.playbook?.markdown
+        let storeRef = self.store
+        let accountsSnapshot = self.accounts
         let classifier = self.onDeviceClassifierOverride ?? { msg, cats, pb in
-            try await OnDeviceTriageClassifier.classify(message: msg, categories: cats, playbookMarkdown: pb)
+            let corrections = (try? storeRef.recentManualCorrections(
+                forFromAddress: msg.fromAddress,
+                fromDomain: msg.fromDomain,
+                limit: 5
+            )) ?? []
+            let accountCtx = accountsSnapshot.first(where: { $0.id == msg.accountId })?.formattedTriageContext
+            return try await OnDeviceTriageClassifier.classify(
+                message: msg,
+                categories: cats,
+                playbookMarkdown: pb,
+                manualCorrections: corrections,
+                accountContext: accountCtx
+            )
         }
 
         var failedIds: Set<String> = []

@@ -291,6 +291,12 @@ public final class MailStore: Sendable {
             }
         }
 
+        migrator.registerMigration("v10_account_triage_context") { db in
+            try db.alter(table: "mail_accounts") { t in
+                t.add(column: "triage_context", .text)
+            }
+        }
+
         return migrator
     }
 
@@ -1070,6 +1076,45 @@ public final class MailStore: Sendable {
                 db,
                 sql: "SELECT COUNT(*) FROM messages WHERE mailbox = 'INBOX' AND triageStatus IN ('awaiting_device_ai', 'skipped_age_cap')"
             ) ?? 0
+        }
+    }
+
+    public func recentManualCorrections(
+        forFromAddress fromAddress: String,
+        fromDomain: String,
+        limit: Int = 5
+    ) throws -> [String] {
+        let cleanAddr = fromAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanDomain = fromDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanAddr.isEmpty || !cleanDomain.isEmpty else { return [] }
+        let safeLimit = max(1, limit)
+        return try dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT fromAddress, subject, categorySlug, priority, aiReasoning
+                    FROM messages
+                    WHERE triageStatus = 'manual'
+                      AND (lower(fromAddress) = ? OR (? != '' AND lower(fromDomain) = ?))
+                    ORDER BY CASE WHEN lower(fromAddress) = ? THEN 0 ELSE 1 END, receivedAt DESC
+                    LIMIT ?
+                    """,
+                arguments: [cleanAddr, cleanDomain, cleanDomain, cleanAddr, safeLimit]
+            )
+            return rows.map { row in
+                let addr: String = row["fromAddress"] ?? ""
+                let subj: String = row["subject"] ?? ""
+                let slug: String = row["categorySlug"] ?? ""
+                let prio: String = row["priority"] ?? "normal"
+                let reason: String? = row["aiReasoning"]
+                let noteSuffix: String
+                if let r = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty {
+                    noteSuffix = " | Note: \(String(r.prefix(160)))"
+                } else {
+                    noteSuffix = ""
+                }
+                return "- From \(addr) | Subject: \"\(String(subj.prefix(100)))\" -> category=\(slug), priority=\(prio)\(noteSuffix)"
+            }
         }
     }
 
@@ -2283,9 +2328,11 @@ public final class MailStore: Sendable {
     public func listUnreadPriorityRows(
         categorySlug: String? = nil,
         groupByThread: Bool = false,
-        limit: Int = 25
+        limit: Int = 25,
+        maxAgeDays: Int = 14
     ) throws -> [MessageListRow] {
         if categorySlug == "quarantine" { return [] }
+        let cutoffDate = Date().addingTimeInterval(-Double(max(1, maxAgeDays)) * 86_400)
         return try dbWriter.read { db in
             let rawRows: [Row]
             if let slug = categorySlug {
@@ -2295,10 +2342,11 @@ public final class MailStore: Sendable {
                         SELECT \(Self.rowProjectionColumns) FROM messages
                         WHERE mailbox = 'INBOX' AND isUnreadFlag = 1
                           AND priority = 'urgent' AND categorySlug = ?
+                          AND receivedAt >= ?
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
                         """,
-                    arguments: [slug, limit]
+                    arguments: [slug, cutoffDate, limit]
                 )
             } else {
                 rawRows = try Row.fetchAll(
@@ -2307,10 +2355,11 @@ public final class MailStore: Sendable {
                         SELECT \(Self.rowProjectionColumns) FROM messages
                         WHERE mailbox = 'INBOX' AND isUnreadFlag = 1
                           AND priority = 'urgent' AND categorySlug != 'quarantine'
+                          AND receivedAt >= ?
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
                         """,
-                    arguments: [limit]
+                    arguments: [cutoffDate, limit]
                 )
             }
             let mapped = Self.mapMessageListRows(rawRows)
