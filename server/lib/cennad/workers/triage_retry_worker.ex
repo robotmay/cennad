@@ -8,7 +8,7 @@ defmodule Cennad.Workers.TriageRetryWorker do
   """
   use Oban.Worker, queue: :triage_retry, max_attempts: 5
 
-  alias Cennad.Ingest
+  alias Cennad.{Ingest, Mail}
 
   @allowed_keys ~w(user_id account_id mailbox uid uid_validity)
 
@@ -20,6 +20,28 @@ defmodule Cennad.Workers.TriageRetryWorker do
     uid = Map.fetch!(args, "uid")
     uid_validity = Map.fetch!(args, "uid_validity")
 
+    case Mail.get_message_by_uid(user_id, account_id, mailbox, uid) do
+      nil ->
+        :ok
+
+      %{triage_status: status} when status != "pending" ->
+        :ok
+
+      %{internal_date: %DateTime{} = idate} = msg ->
+        if Application.get_env(:cennad, :prefer_on_device_backfill, true) and
+             DateTime.diff(DateTime.utc_now(), idate, :second) > 6 * 3_600 do
+          _ = Mail.mark_message_awaiting_device_ai(user_id, msg.id)
+          :ok
+        else
+          retry_ingest(user_id, account_id, mailbox, uid, uid_validity)
+        end
+
+      _msg ->
+        retry_ingest(user_id, account_id, mailbox, uid, uid_validity)
+    end
+  end
+
+  defp retry_ingest(user_id, account_id, mailbox, uid, uid_validity) do
     event = %{
       user_id: user_id,
       account_id: account_id,

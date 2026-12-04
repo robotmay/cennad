@@ -80,6 +80,59 @@ defmodule Cennad.Mail do
     end
   end
 
+  @spec account_backfill_status(Ecto.UUID.t(), Ecto.UUID.t()) :: String.t() | nil
+  def account_backfill_status(user_id, account_id)
+      when is_binary(user_id) and is_binary(account_id) do
+    from(ma in MailAccount,
+      where: ma.id == ^account_id,
+      select: ma.backfill_status
+    )
+    |> Repo.one(user_id: user_id)
+  end
+
+  @spec get_message_by_uid(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), non_neg_integer()) ::
+          Message.t() | nil
+  def get_message_by_uid(user_id, account_id, mailbox, uid)
+      when is_binary(user_id) and is_binary(account_id) and is_binary(mailbox) and
+             is_integer(uid) do
+    from(m in Message,
+      where:
+        m.account_id == ^account_id and m.mailbox == ^mailbox and m.uid == ^uid and
+          is_nil(m.deleted_at),
+      limit: 1
+    )
+    |> Repo.one(user_id: user_id)
+  end
+
+  @spec mark_message_awaiting_device_ai(Ecto.UUID.t(), Ecto.UUID.t()) ::
+          {:ok, Message.t()} | {:error, term()}
+  def mark_message_awaiting_device_ai(user_id, message_id)
+      when is_binary(user_id) and is_binary(message_id) do
+    Repo.with_tenant(user_id, fn ->
+      case Repo.get(Message, message_id, user_id: user_id) do
+        %Message{} = msg ->
+          seq = Accounts.next_sync_seq!(user_id)
+
+          msg
+          |> Message.changeset(%{
+            triage_status: "awaiting_device_ai",
+            ai_model: "pending_on_device",
+            ai_reasoning_encrypted:
+              "Historical message queued for on-device Apple Intelligence classification",
+            sync_seq: seq
+          })
+          |> Repo.update(user_id: user_id)
+
+        nil ->
+          {:error, :not_found}
+      end
+    end)
+    |> case do
+      {:ok, res} -> res
+      err -> err
+    end
+  end
+
   @spec record_inbox_cursor(
           Ecto.UUID.t(),
           Ecto.UUID.t(),

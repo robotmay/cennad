@@ -251,7 +251,13 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
   defp discover_and_reconcile_uids(client, state) do
     with {:ok, client, state} <- discover_unseen_uids(client, state) do
-      if state.last_uid > 0 and state.backfill_status in ["completed", "running"] do
+      live_status =
+        Cennad.Mail.account_backfill_status(state.user_id, state.account_id) ||
+          state.backfill_status
+
+      state = %{state | backfill_status: live_status}
+
+      if state.last_uid > 0 and live_status == "completed" do
         reconcile_recent_uid_gaps(client, state)
       else
         {:ok, client, state}
@@ -275,7 +281,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
           |> Enum.sort()
 
         if missing != [] do
-          emit_new_uids(state, missing, false)
+          emit_new_uids(state, missing, false, gap_reconcile: true)
           next_in_flight = mark_in_flight(in_flight, missing, now_ms)
           next_last_uid = max(state.last_uid, List.last(missing))
           {:ok, client, %{state | in_flight_uids: next_in_flight, last_uid: next_last_uid}}
@@ -457,14 +463,15 @@ defmodule Cennad.Runtime.ImapIdleWorker do
     end
   end
 
-  defp emit_new_uids(state, new_uids, is_backfill?) do
+  defp emit_new_uids(state, new_uids, is_backfill?, opts \\ []) do
     event = %{
       user_id: state.user_id,
       account_id: state.account_id,
       mailbox: state.mailbox,
       uid_validity: state.uid_validity,
       uids: new_uids,
-      is_backfill: is_backfill?
+      is_backfill: is_backfill?,
+      gap_reconcile: Keyword.get(opts, :gap_reconcile, false)
     }
 
     Phoenix.PubSub.broadcast(

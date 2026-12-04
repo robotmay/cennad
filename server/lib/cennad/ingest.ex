@@ -34,6 +34,7 @@ defmodule Cennad.Ingest do
     enqueue_retry? = Keyword.get(opts, :enqueue_retry_on_ai_error, true)
     ai_overrides = Keyword.get(opts, :ai_config)
     is_backfill? = Keyword.get(opts, :is_backfill, Map.get(event, :is_backfill, false))
+    gap_reconcile? = Keyword.get(opts, :gap_reconcile, Map.get(event, :gap_reconcile, false))
     cap_days = if is_backfill?, do: Cennad.Accounts.backfill_classify_days(user_id), else: 0
 
     with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, account_id) do
@@ -70,7 +71,8 @@ defmodule Cennad.Ingest do
                 enqueue_retry?,
                 not is_backfill?,
                 cap_days,
-                false
+                is_backfill?,
+                gap_reconcile?
               )
 
             {:error, reason} ->
@@ -283,7 +285,8 @@ defmodule Cennad.Ingest do
          enqueue_retry?,
          allow_move_to_junk?,
          backfill_cap_days,
-         historical_backfill?
+         historical_backfill?,
+         gap_reconcile?
        ) do
     uid = fetched.uid
     mime = MIME.parse(raw)
@@ -319,12 +322,15 @@ defmodule Cennad.Ingest do
         Map.put(prov, :disguised_links, [])
       end
 
+    age_seconds = DateTime.diff(DateTime.utc_now(), true_date, :second)
+
     exceeds_backfill_cap? =
       is_integer(backfill_cap_days) and backfill_cap_days > 0 and
-        DateTime.diff(DateTime.utc_now(), true_date, :second) > backfill_cap_days * 86_400
+        age_seconds > backfill_cap_days * 86_400
 
     prefer_on_device_backfill? =
-      historical_backfill? and Application.get_env(:cennad, :prefer_on_device_backfill, true)
+      Application.get_env(:cennad, :prefer_on_device_backfill, true) and
+        (historical_backfill? or (gap_reconcile? and age_seconds > 6 * 3_600))
 
     triage_outcome =
       cond do
@@ -443,7 +449,8 @@ defmodule Cennad.Ingest do
         _ = Mail.record_tracker_detections(user_id, msg.id, privacy.detections)
       end
 
-      if msg.triage_status == "pending" and msg.ai_model != "unconfigured" and enqueue_retry? do
+      if msg.triage_status == "pending" and msg.ai_model != "unconfigured" and enqueue_retry? and
+           not historical_backfill? do
         _ =
           TriageRetryWorker.enqueue_safe(%{
             user_id: user_id,
@@ -538,7 +545,8 @@ defmodule Cennad.Ingest do
          enqueue_retry?,
          allow_move_to_junk?,
          backfill_cap_days,
-         historical_backfill?
+         historical_backfill?,
+         gap_reconcile? \\ false
        ) do
     fetched_list
     |> Enum.filter(&is_integer(&1[:uid]))
@@ -559,7 +567,8 @@ defmodule Cennad.Ingest do
             enqueue_retry?,
             allow_move_to_junk?,
             backfill_cap_days,
-            historical_backfill?
+            historical_backfill?,
+            gap_reconcile?
           )
         rescue
           exception ->
