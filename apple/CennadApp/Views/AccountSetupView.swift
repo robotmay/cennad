@@ -158,7 +158,7 @@ struct MailAccountFormSheet: View {
                 }
 
                 Section("IMAP / SMTP Login") {
-                    TextField("Login Email", text: $imapEmail, prompt: Text("you@example.com"))
+                    TextField("Login Email", text: $imapEmail, prompt: Text(verbatim: "you@example.com"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -176,7 +176,7 @@ struct MailAccountFormSheet: View {
                 }
 
                 Section("Mail Servers (TLS)") {
-                    TextField("IMAP Server", text: $imapHost, prompt: Text("imap.example.com"))
+                    TextField("IMAP Server", text: $imapHost, prompt: Text(verbatim: "imap.example.com"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -184,7 +184,7 @@ struct MailAccountFormSheet: View {
 
                     TextField("IMAP Port", value: $imapPort, format: .number)
 
-                    TextField("SMTP Server", text: $smtpHost, prompt: Text("smtp.example.com"))
+                    TextField("SMTP Server", text: $smtpHost, prompt: Text(verbatim: "smtp.example.com"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -240,26 +240,23 @@ struct MailAccountFormSheet: View {
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        TextField("Display Name (optional)", text: $newIdentityDisplayName, prompt: Text("e.g. Cameras Etc"))
-                        TextField("Sending / Receiving Email", text: $newIdentityEmail, prompt: Text("e.g. shop@retaildemo.example"))
-                            .autocorrectionDisabled()
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            .keyboardType(.emailAddress)
-                            #endif
-                            .onSubmit { addIdentityFromDraft() }
-                        TextField("Custom Signature (optional)", text: $newIdentitySignature, prompt: Text("Overrides global signature for this identity"), axis: .vertical)
-                            .lineLimit(1...3)
-                        HStack {
-                            Spacer()
-                            Button("Add Identity") {
-                                addIdentityFromDraft()
-                            }
-                            .disabled(!canAddIdentity)
+                    TextField("Display Name", text: $newIdentityDisplayName, prompt: Text(verbatim: "Optional (e.g. Cameras Etc)"))
+                    TextField("Email Address", text: $newIdentityEmail, prompt: Text(verbatim: "alias@example.com"))
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.emailAddress)
+                        #endif
+                        .onSubmit { addIdentityFromDraft() }
+                    TextField("Signature", text: $newIdentitySignature, prompt: Text(verbatim: "Optional override"), axis: .vertical)
+                        .lineLimit(1...3)
+                    HStack {
+                        Spacer()
+                        Button("Add Identity") {
+                            addIdentityFromDraft()
                         }
+                        .disabled(!canAddIdentity)
                     }
-                    .padding(.vertical, 2)
                 } header: {
                     Text("Identities (Sending & Receiving)")
                 } footer: {

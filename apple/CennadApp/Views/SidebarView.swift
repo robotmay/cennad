@@ -39,6 +39,8 @@ struct SidebarView: View {
                     onAddCategory()
                 } label: {
                     Label("Add Category…", systemImage: "plus")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -77,6 +79,8 @@ struct SidebarView: View {
                             Image(systemName: account.status == "error" ? "exclamationmark.triangle.fill" : "at")
                                 .foregroundStyle(account.status == "error" ? .red : .accentColor)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(
@@ -104,6 +108,8 @@ struct SidebarView: View {
                     showingAddAccount = true
                 } label: {
                     Label("Add Account…", systemImage: "plus")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -130,8 +136,7 @@ struct SidebarView: View {
                     Label {
                         Text("Sync")
                     } icon: {
-                        Image(systemName: "arrow.clockwise")
-                            .symbolEffect(.rotate, isActive: engine.isSyncing)
+                        SmoothSyncIcon(isSyncing: engine.isSyncing)
                     }
                 }
                 .help(
@@ -193,6 +198,57 @@ private struct SidebarMailboxRow: View {
             }
         }
         .unreadCountBadge(unreadCount)
+    }
+}
+
+private struct SmoothSyncIcon: View {
+    let isSyncing: Bool
+
+    @State private var angle: Double = 0
+    @State private var velocity: Double = 0
+    @State private var isAnimating: Bool = false
+
+    var body: some View {
+        TimelineView(.animation(paused: !isAnimating)) { context in
+            Image(systemName: "arrow.clockwise")
+                .rotationEffect(.degrees(angle))
+                .onChange(of: context.date) { oldDate, newDate in
+                    let dt = min(max(newDate.timeIntervalSince(oldDate), 0), 0.05)
+                    advance(dt: dt)
+                }
+        }
+        .onAppear {
+            if isSyncing { isAnimating = true }
+        }
+        .onChange(of: isSyncing) { _, syncing in
+            if syncing { isAnimating = true }
+        }
+    }
+
+    private func advance(dt: Double) {
+        guard dt > 0 else { return }
+        if isSyncing {
+            velocity = min(420.0, velocity + 1400.0 * dt)
+            angle = (angle + velocity * dt).truncatingRemainder(dividingBy: 360.0)
+        } else {
+            let remaining = angle <= 0.5 ? 0.0 : (360.0 - angle)
+            if remaining <= 0.5 {
+                angle = 0
+                velocity = 0
+                isAnimating = false
+                return
+            }
+            let targetSpeed = max(45.0, min(velocity, remaining * 4.5))
+            let step = targetSpeed * dt
+            if step >= remaining {
+                angle = 0
+                velocity = 0
+                isAnimating = false
+            } else {
+                angle += step
+                velocity = targetSpeed
+            }
+        }
     }
 }
 
