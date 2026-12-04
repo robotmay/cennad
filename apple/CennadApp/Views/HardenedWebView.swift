@@ -42,7 +42,6 @@ public struct HardenedWebView: View {
     }
 
     public var body: some View {
-        #if os(iOS)
         if embedsInOuterScrollView {
             PlatformHardenedWebView(
                 htmlDocument: wrappedHTML,
@@ -56,7 +55,7 @@ public struct HardenedWebView: View {
             )
             .frame(maxWidth: .infinity, minHeight: measuredContentHeight, maxHeight: measuredContentHeight)
             .onChange(of: wrappedHTML) { _, _ in
-                measuredContentHeight = 24
+                measuredContentHeight = 44
             }
         } else {
             PlatformHardenedWebView(
@@ -65,19 +64,16 @@ public struct HardenedWebView: View {
                 onContentHeightChange: nil
             )
         }
-        #else
-        PlatformHardenedWebView(htmlDocument: wrappedHTML)
-        #endif
     }
 }
 
 @MainActor
 final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
     var lastLoadedHTML: String = ""
-    #if os(iOS)
-    var contentSizeObservation: NSKeyValueObservation?
     var lastReportedHeight: CGFloat = 0
     var onHeightChange: ((CGFloat) -> Void)?
+    #if os(iOS)
+    var contentSizeObservation: NSKeyValueObservation?
     #endif
 
     func webView(
@@ -107,8 +103,8 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
         decisionHandler(.cancel)
     }
 
-    #if os(iOS)
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        #if os(iOS)
         reportScrollContentHeight(of: webView)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak webView] in
             guard let self, let webView else { return }
@@ -118,8 +114,46 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
             guard let self, let webView else { return }
             self.reportScrollContentHeight(of: webView)
         }
+        #elseif os(macOS)
+        measureMacContentHeight(of: webView)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak webView] in
+            guard let self, let webView else { return }
+            self.measureMacContentHeight(of: webView)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self, weak webView] in
+            guard let self, let webView else { return }
+            self.measureMacContentHeight(of: webView)
+        }
+        #endif
     }
 
+    #if os(macOS)
+    func measureMacContentHeight(of webView: WKWebView) {
+        guard let onHeightChange else { return }
+        let js = """
+        (function() {
+          var docEl = document.documentElement;
+          var body = document.body;
+          var rectH = docEl ? Math.ceil(docEl.getBoundingClientRect().height) : 0;
+          var bodyScrollH = body ? Math.ceil(body.scrollHeight) + 32 : 0;
+          return Math.max(rectH, bodyScrollH);
+        })()
+        """
+        webView.evaluateJavaScript(js, in: nil, in: .defaultClient) { [weak self] result in
+            guard let self,
+                  case .success(let value) = result,
+                  let raw = value as? NSNumber else { return }
+            let h = ceil(CGFloat(raw.doubleValue))
+            Task { @MainActor in
+                guard h > 12, abs(h - self.lastReportedHeight) > 1 else { return }
+                self.lastReportedHeight = h
+                onHeightChange(h)
+            }
+        }
+    }
+    #endif
+
+    #if os(iOS)
     func reportScrollContentHeight(of webView: WKWebView) {
         guard let onHeightChange else { return }
         webView.setNeedsLayout()
@@ -131,7 +165,7 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
     }
     #endif
 
-    static func makeLockedDownWebView() -> WKWebView {
+    static func makeLockedDownWebView(embedsInOuterScrollView: Bool = false) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.preferences.minimumFontSize = 14
@@ -140,10 +174,13 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
         pagePrefs.allowsContentJavaScript = false
         config.defaultWebpagePreferences = pagePrefs
 
-        let webView = WKWebView(frame: .zero, configuration: config)
         #if os(macOS)
+        let wk = NonScrollingHardenedWKWebView(frame: .zero, configuration: config)
+        wk.embedsInOuterScrollView = embedsInOuterScrollView
+        let webView: WKWebView = wk
         webView.setValue(false, forKey: "drawsBackground")
         #elseif os(iOS)
+        let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
         webView.backgroundColor = .clear
         #endif
@@ -174,22 +211,57 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
 #if os(macOS)
 import AppKit
 
+final class NonScrollingHardenedWKWebView: WKWebView {
+    var embedsInOuterScrollView: Bool = false
+    var onWidthChanged: (() -> Void)?
+    private var lastMeasuredWidth: CGFloat = 0
+
+    override func scrollWheel(with event: NSEvent) {
+        if embedsInOuterScrollView && abs(event.scrollingDeltaX) <= abs(event.scrollingDeltaY) {
+            nextResponder?.scrollWheel(with: event)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+
+    override func layout() {
+        super.layout()
+        if embedsInOuterScrollView, bounds.width > 10, abs(bounds.width - lastMeasuredWidth) > 2 {
+            lastMeasuredWidth = bounds.width
+            onWidthChanged?()
+        }
+    }
+}
+
 struct PlatformHardenedWebView: NSViewRepresentable {
     let htmlDocument: String
+    let embedsInOuterScrollView: Bool
+    let onContentHeightChange: ((CGFloat) -> Void)?
 
     func makeCoordinator() -> HardenedNavigationCoordinator {
         HardenedNavigationCoordinator()
     }
 
     func makeNSView(context: Context) -> WKWebView {
-        let webView = HardenedNavigationCoordinator.makeLockedDownWebView()
+        let webView = HardenedNavigationCoordinator.makeLockedDownWebView(
+            embedsInOuterScrollView: embedsInOuterScrollView
+        )
         webView.navigationDelegate = context.coordinator
+        context.coordinator.onHeightChange = onContentHeightChange
+        if let nonScrolling = webView as? NonScrollingHardenedWKWebView {
+            nonScrolling.onWidthChanged = { [weak coordinator = context.coordinator, weak webView] in
+                guard let coordinator, let webView else { return }
+                coordinator.measureMacContentHeight(of: webView)
+            }
+        }
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        context.coordinator.onHeightChange = onContentHeightChange
         guard context.coordinator.lastLoadedHTML != htmlDocument else { return }
         context.coordinator.lastLoadedHTML = htmlDocument
+        context.coordinator.lastReportedHeight = 0
         webView.loadHTMLString(htmlDocument, baseURL: nil)
     }
 }

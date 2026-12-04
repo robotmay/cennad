@@ -61,76 +61,7 @@ struct MessageReaderView: View {
     }
 
     var body: some View {
-        Group {
-            #if os(iOS)
-            // Apple Mail-style unified scrolling document on iOS:
-            // Thread selector + Header + Message body + Attachments at bottom all scroll together
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if threadMessages.count > 1 {
-                        ThreadConversationStripView(
-                            messages: threadMessages,
-                            activeMessageId: displayedMessage.id,
-                            onSelect: selectThreadMember
-                        )
-                        Divider()
-                    }
-
-                    MessageHeaderView(
-                        engine: engine,
-                        message: displayedMessage,
-                        hasHTMLBody: hasHTMLBody,
-                        showingPlainText: showingPlainText,
-                        hasUnloadedRemoteImages: displayedMessage.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
-                        preferPlainText: effectivePlainTextBinding,
-                        showDetails: $showProvenanceDetails,
-                        unsubscribeStatus: $unsubscribeStatus,
-                        onReclassify: { onReclassify(displayedMessage) }
-                    )
-
-                    Divider()
-
-                    if !displayedMessage.isHydrated {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Loading message…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 48)
-                    } else if showingPlainText {
-                        Text(plainBodyAttributedText)
-                            .font(.system(size: CGFloat(engine.readerTextSize)))
-                            .lineSpacing(4)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 16)
-                    } else if let html = displayedMessage.htmlSanitized {
-                        HardenedWebView(
-                            sanitizedHTML: html,
-                            resolvedProxyImages: resolvedImages,
-                            fontSizePx: engine.readerTextSize,
-                            embedsInOuterScrollView: true
-                        )
-                    }
-
-                    if displayedMessage.isHydrated && !displayedMessage.attachments.isEmpty {
-                        Divider()
-                            .padding(.horizontal, 18)
-                        InlineAttachmentDeckView(
-                            engine: engine,
-                            messageId: displayedMessage.id,
-                            attachments: displayedMessage.attachments,
-                            onQuickLook: openQuickLook
-                        )
-                        .padding(18)
-                    }
-                }
-            }
-            #else
+        ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 if threadMessages.count > 1 {
                     ThreadConversationStripView(
@@ -155,40 +86,45 @@ struct MessageReaderView: View {
 
                 Divider()
 
-                Group {
-                    if !displayedMessage.isHydrated {
-                        ProgressView("Fetching message over IMAP…")
-                            .font(.system(size: 14))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if showingPlainText {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 20) {
-                                Text(plainBodyAttributedText)
-                                    .font(.system(size: CGFloat(engine.readerTextSize)))
-                                    .lineSpacing(4)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                                if !displayedMessage.attachments.isEmpty {
-                                    Divider()
-                                    InlineAttachmentDeckView(
-                                        engine: engine,
-                                        messageId: displayedMessage.id,
-                                        attachments: displayedMessage.attachments,
-                                        onQuickLook: openQuickLook
-                                    )
-                                }
-                            }
-                            .padding(20)
-                        }
-                    } else if let html = displayedMessage.htmlSanitized {
-                        htmlReaderWithAttachmentsMac(html: html)
+                if !displayedMessage.isHydrated {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Fetching message over IMAP…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
+                } else if showingPlainText {
+                    Text(plainBodyAttributedText)
+                        .font(.system(size: CGFloat(engine.readerTextSize)))
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 16)
+                } else if let html = displayedMessage.htmlSanitized {
+                    HardenedWebView(
+                        sanitizedHTML: html,
+                        resolvedProxyImages: resolvedImages,
+                        fontSizePx: engine.readerTextSize,
+                        embedsInOuterScrollView: true
+                    )
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if displayedMessage.isHydrated && !displayedMessage.attachments.isEmpty {
+                    Divider()
+                        .padding(.horizontal, 18)
+                    InlineAttachmentDeckView(
+                        engine: engine,
+                        messageId: displayedMessage.id,
+                        attachments: displayedMessage.attachments,
+                        onQuickLook: openQuickLook
+                    )
+                    .padding(18)
+                }
             }
-            #endif
         }
         .quickLookPreview($quickLookURL)
         .onChange(of: message.id) { _, _ in
@@ -335,38 +271,6 @@ struct MessageReaderView: View {
             }
         }
     }
-
-    #if os(macOS)
-    @ViewBuilder
-    private func htmlReaderWithAttachmentsMac(html: String) -> some View {
-        let webView = HardenedWebView(
-            sanitizedHTML: html,
-            resolvedProxyImages: resolvedImages,
-            fontSizePx: engine.readerTextSize
-        )
-
-        if displayedMessage.attachments.isEmpty {
-            webView
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            VSplitView {
-                webView
-                    .frame(minHeight: 170, maxHeight: .infinity)
-
-                ScrollView {
-                    InlineAttachmentDeckView(
-                        engine: engine,
-                        messageId: displayedMessage.id,
-                        attachments: displayedMessage.attachments,
-                        onQuickLook: openQuickLook
-                    )
-                    .padding(18)
-                }
-                .frame(minHeight: 220, idealHeight: 340, maxHeight: .infinity)
-            }
-        }
-    }
-    #endif
 
     private var plainBodyDisplayText: String {
         let full = displayedMessage.readablePlainTextBody
@@ -1241,44 +1145,44 @@ private struct InlineAttachmentCard: View {
                 }
 
         case .pdf(let pdfDoc):
-            #if os(iOS)
             if let firstPage = pdfDoc.page(at: 0) {
-                let thumb = firstPage.thumbnail(of: CGSize(width: 720, height: 960), for: .mediaBox)
-                Image(uiImage: thumb)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: 420)
-                    .padding(12)
-                    .onTapGesture {
-                        onQuickLook(attachment, item.rawData)
+                VStack(alignment: .leading, spacing: 6) {
+                    #if os(iOS)
+                    let thumb = firstPage.thumbnail(of: CGSize(width: 720, height: 960), for: .mediaBox)
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: 420)
+                    #else
+                    let thumb = firstPage.thumbnail(of: CGSize(width: 960, height: 1280), for: .mediaBox)
+                    Image(nsImage: thumb)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: 520, alignment: .leading)
+                    #endif
+                    if pdfDoc.pageCount > 1 {
+                        Text("Page 1 of \(pdfDoc.pageCount) — click to open Quick Look")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+                }
+                .padding(12)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onQuickLook(attachment, item.rawData)
+                }
             }
-            #else
-            InlinePDFPreviewView(attachmentKey: cacheKey, document: pdfDoc)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 380, idealHeight: 460)
-            #endif
 
         case .text(let snippet):
-            #if os(iOS)
             Text(snippet)
                 .font(.system(size: 13.5, design: .monospaced))
-                .lineLimit(16)
+                .lineLimit(20)
+                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(14)
                 .onTapGesture {
                     onQuickLook(attachment, item.rawData)
                 }
-            #else
-            ScrollView {
-                Text(snippet)
-                    .font(.system(size: 13.5, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-            }
-            .frame(maxHeight: 300)
-            #endif
 
         case .binary:
             HStack(spacing: 10) {
@@ -1354,37 +1258,6 @@ private struct RawDataFileDocument: FileDocument {
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: data)
-    }
-}
-#endif
-
-// MARK: - Zero-Reallocation PDFKit Viewer
-
-#if os(macOS)
-private struct InlinePDFPreviewView: NSViewRepresentable {
-    let attachmentKey: String
-    let document: PDFDocument
-
-    final class Coordinator {
-        var loadedKey: String = ""
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> PDFView {
-        let pdfView = PDFView()
-        pdfView.autoScales = true
-        pdfView.displayMode = .singlePageContinuous
-        pdfView.displaysPageBreaks = true
-        pdfView.document = document
-        context.coordinator.loadedKey = attachmentKey
-        return pdfView
-    }
-
-    func updateNSView(_ pdfView: PDFView, context: Context) {
-        guard context.coordinator.loadedKey != attachmentKey else { return }
-        context.coordinator.loadedKey = attachmentKey
-        pdfView.document = document
     }
 }
 #endif
