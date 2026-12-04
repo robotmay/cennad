@@ -277,6 +277,42 @@ defmodule Cennad.AiTriageAndLearningTest do
 
     assert Accounts.backfill_classify_days(user.id) == 0
 
+    # When user is in on_device mode (default without server key), backfilled mail is queued
+    # for on-device Apple Intelligence rather than permanently capped
+    {:ok, on_device_verdict} =
+      Triage.evaluate_backfill_capped_message(user.id, mime_sq, prov_sq, priv_sq, 90)
+
+    assert on_device_verdict.category_slug == "transactional"
+    assert on_device_verdict.triage_status == "awaiting_device_ai"
+    assert on_device_verdict.ai_model == "pending_on_device"
+
+    # Explicitly transactional receipts with List-Unsubscribe stay in transactional (not newsletters)
+    receipt_unsub_raw =
+      Enum.join(
+        [
+          "Authentication-Results: mx; spf=pass; dkim=pass header.d=messaging.squareup.com; dmarc=pass",
+          "From: Square <receipts@messaging.squareup.com>",
+          "List-Unsubscribe: <https://squareup.com/unsub>",
+          "Subject: Your Square receipt #4412",
+          "",
+          "Thanks for your purchase."
+        ],
+        "\r\n"
+      )
+
+    mime_rec = MIME.parse(receipt_unsub_raw)
+    prov_rec = Provenance.analyze(mime_rec)
+    priv_rec = TrackerInspector.inspect_and_sanitize(mime_rec.html_raw, user_id: user.id)
+
+    {:ok, rec_verdict} =
+      Triage.evaluate_backfill_capped_message(user.id, mime_rec, prov_rec, priv_rec, 90)
+
+    assert rec_verdict.category_slug == "transactional"
+    assert rec_verdict.triage_status == "awaiting_device_ai"
+
+    # When user is in disabled/cloud mode, backfill cap falls back to skipped_age_cap / backfill_cap
+    {:ok, _} = Accounts.patch_preferences(user.id, %{"llm" => %{"mode" => "disabled"}})
+
     {:ok, capped_verdict} =
       Triage.evaluate_backfill_capped_message(user.id, mime_sq, prov_sq, priv_sq, 90)
 

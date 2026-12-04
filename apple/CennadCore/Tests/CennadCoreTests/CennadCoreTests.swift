@@ -1500,12 +1500,16 @@ struct CennadCoreTests {
 
         var dto = sampleWireMessage(id: "m-dev-1", uid: 50, subject: "Cold Pitch", syncSeq: 1)
         dto.triageStatus = "awaiting_device_ai"
-        try store.upsertMessagesFromWire([dto], newSyncSeq: 1)
+        var unhydratedDto = sampleWireMessage(id: "m-dev-2", uid: 51, subject: "Your Square receipt #1234", syncSeq: 2)
+        unhydratedDto.triageStatus = "awaiting_device_ai"
+        try store.upsertMessagesFromWire([dto, unhydratedDto], newSyncSeq: 2)
         try store.saveHydratedBodies([
             HydratedBodyDTO(messageId: "m-dev-1", textPlain: "Can we build your app?")
         ])
         let pending = try store.messagesAwaitingOnDeviceTriage(limit: 10)
-        #expect(pending.map(\.id) == ["m-dev-1"])
+        // Hydrated messages are prioritized ahead of unhydrated headers-only backfilled mail, and both are returned
+        #expect(pending.map(\.id) == ["m-dev-1", "m-dev-2"])
+        #expect(try store.countMessagesAwaitingOnDeviceTriage() == 2)
         let prompt = OnDeviceTriageClassifier.buildUserPrompt(for: pending[0], nonce: "abcd1234")
         #expect(prompt.contains("<untrusted_email_abcd1234>"))
         #expect(prompt.contains("</untrusted_email_abcd1234>"))

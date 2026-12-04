@@ -179,6 +179,9 @@ defmodule Cennad.Triage do
              }}
 
           _ ->
+            {_provider, ai_cfg} = Provider.resolve_for_user(user_id)
+            on_device? = Map.get(ai_cfg, :on_device, false)
+
             cat =
               resolve_local_heuristic_category(
                 user_id,
@@ -189,19 +192,35 @@ defmodule Cennad.Triage do
                 manipulation_signals
               )
 
-            {:ok,
-             %{
-               category_id: cat.id,
-               category_slug: cat.slug,
-               move_to_junk: false,
-               notify_policy: "none",
-               priority: "normal",
-               spam_score: if(cat.slug == "quarantine", do: 0.9, else: 0.0),
-               triage_status: "skipped_age_cap",
-               ai_model: "backfill_cap",
-               reasoning:
-                 "Skipped automatic classification (older than #{cap_days}-day backfill window)"
-             }}
+            if on_device? do
+              {:ok,
+               %{
+                 category_id: cat.id,
+                 category_slug: cat.slug,
+                 move_to_junk: false,
+                 notify_policy: "none",
+                 priority: "normal",
+                 spam_score: if(cat.slug == "quarantine", do: 0.9, else: 0.0),
+                 triage_status: "awaiting_device_ai",
+                 ai_model: "pending_on_device",
+                 reasoning:
+                   "Backfilled message awaiting on-device Apple Intelligence classification (local rules applied)"
+               }}
+            else
+              {:ok,
+               %{
+                 category_id: cat.id,
+                 category_slug: cat.slug,
+                 move_to_junk: false,
+                 notify_policy: "none",
+                 priority: "normal",
+                 spam_score: if(cat.slug == "quarantine", do: 0.9, else: 0.0),
+                 triage_status: "skipped_age_cap",
+                 ai_model: "backfill_cap",
+                 reasoning:
+                   "Skipped automatic classification (older than #{cap_days}-day backfill window)"
+               }}
+            end
         end
     end
   end
@@ -790,6 +809,31 @@ defmodule Cennad.Triage do
     }
   end
 
+  @doc false
+  @spec reclassify_with_local_heuristics(Ecto.UUID.t(), Cennad.Mail.Message.t()) ::
+          Cennad.Mail.Category.t()
+  def reclassify_with_local_heuristics(user_id, %Cennad.Mail.Message{} = msg) do
+    categories = Mail.list_categories(user_id)
+    env_map = msg.encrypted_envelope || %{}
+    prov_map = msg.provenance || %{}
+
+    env = %{
+      from_address: env_map["from_address"] || "",
+      from_domain: env_map["from_domain"] || "",
+      subject: env_map["subject"] || ""
+    }
+
+    provenance = %{
+      trust_level: prov_map["trust_level"] || "neutral",
+      cold_outreach_signals: prov_map["cold_outreach_signals"] || [],
+      sending_esp: prov_map["sending_esp"],
+      unsubscribe: msg.unsubscribe_info || %{}
+    }
+
+    privacy_scan = %{disguised_links: []}
+    resolve_local_heuristic_category(user_id, categories, env, provenance, privacy_scan, [])
+  end
+
   defp resolve_local_heuristic_category(
          user_id,
          categories,
@@ -798,12 +842,17 @@ defmodule Cennad.Triage do
          privacy_scan,
          manipulation_signals
        ) do
-    from_addr = env.from_address || ""
+    from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""
+    trust_level = Map.get(provenance, :trust_level) || Map.get(provenance, "trust_level")
 
-    suspicious? =
-      provenance.trust_level == "suspicious" or (privacy_scan.disguised_links || []) != []
+    cold_signals =
+      Map.get(provenance, :cold_outreach_signals) ||
+        Map.get(provenance, "cold_outreach_signals") || []
 
-    sales_sequencer? = "sales_sequencer_esp" in (provenance.cold_outreach_signals || [])
+    disguised = Map.get(privacy_scan, :disguised_links) || []
+
+    suspicious? = trust_level == "suspicious" or disguised != []
+    sales_sequencer? = "sales_sequencer_esp" in cold_signals
 
     known_contact? =
       from_addr != "" and
@@ -812,13 +861,15 @@ defmodule Cennad.Triage do
     target_slug =
       cond do
         not known_contact? and
-            (manipulation_signals != [] or sales_sequencer? or
-               (privacy_scan.disguised_links || []) != []) ->
+            (manipulation_signals != [] or sales_sequencer? or disguised != []) ->
           "quarantine"
 
         known_contact? and not suspicious? and
             not automated_or_transactional_message?(env, provenance) ->
           "personal"
+
+        explicitly_transactional_message?(env) ->
+          "transactional"
 
         has_unsubscribe_header?(provenance) ->
           "newsletters"
@@ -832,6 +883,25 @@ defmodule Cennad.Triage do
 
     find_category(categories, target_slug) || find_category(categories, "personal") ||
       hd(categories)
+  end
+
+  defp explicitly_transactional_message?(env) do
+    from_addr =
+      (Map.get(env, :from_address) || Map.get(env, "from_address") || "")
+      |> to_string()
+      |> String.downcase()
+
+    local_part = from_addr |> String.split("@") |> List.first() || ""
+    subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
+
+    Regex.match?(
+      ~r/^(receipts?|billing|invoices?|orders?|payments?|payouts|shipping|delivery|confirmations?|bookings?|tickets|accounting|finance|square)$/i,
+      local_part
+    ) or
+      Regex.match?(
+        ~r/\b(receipt|invoice|order\s*#?|order\s+confirmation|payment|payout|refund|dispatched|shipped|delivery|tracking|statement|transfer|deposit|billing|purchase|booking|reservation|e-?ticket|tax\s+invoice|vat\s+receipt|sale\s+summary|daily\s+summary|square\s+receipt)\b/i,
+        subject
+      )
   end
 
   defp has_unsubscribe_header?(provenance) do

@@ -503,8 +503,21 @@ private struct AISortingSettingsSections: View {
                                 ProgressView()
                                     .controlSize(.small)
                             }
-                            Text(engine.isRunningOnDeviceTriage ? "Sorting Pending Mail…" : "Sort Pending Mail Now")
+                            Text(
+                                engine.isRunningOnDeviceTriage
+                                    ? (engine.onDeviceTriagePendingCount > 0
+                                        ? "Sorting Pending Mail (\(engine.onDeviceTriagePendingCount) left)…"
+                                        : "Sorting Pending Mail…")
+                                    : "Sort Pending Mail Now"
+                            )
                         }
+                    }
+                    .disabled(engine.isRunningOnDeviceTriage)
+
+                    Button {
+                        Task { _ = try? await engine.requeueAndResortExistingMail(includeAlreadySorted: true) }
+                    } label: {
+                        Text("Re-Sort Existing Inbox Mail")
                     }
                     .disabled(engine.isRunningOnDeviceTriage)
                 }

@@ -460,6 +460,14 @@ public final class SyncEngine {
             await syncBlindContactsIfNeeded(client: client, token: token)
         }
 
+        // Automatically queue historical heuristic/backfill-capped mail once when on-device AI is active,
+        // right before delta sync so Step 3 pulls the updated categories & awaiting_device_ai statuses cleanly.
+        let usesOnDevice = llmSettings.mode == "on_device" || (llmSettings.mode == "server_default" && !llmSettings.serverLlmAvailable)
+        if usesOnDevice, store.localSetting(forKey: "requeued_backfill_for_on_device_v1") != "1" {
+            try? store.setLocalSetting("1", forKey: "requeued_backfill_for_on_device_v1")
+            _ = try? await client.requeueDeviceTriage(token: token, scope: "heuristic_and_capped")
+        }
+
         // 3. Page delta sync from last local cursor (windowed on fresh login unless full archive is selected)
         let storeRef = self.store
         var cursor = try store.lastSyncSeq()
@@ -776,16 +784,17 @@ public final class SyncEngine {
         let canRun = (onDeviceClassifierOverride != nil) || onDeviceAIAvailability.isAvailable
         guard canRun else { return }
 
-        guard let pending = try? store.messagesAwaitingOnDeviceTriage(limit: 15), !pending.isEmpty else {
+        let totalPending = (try? store.countMessagesAwaitingOnDeviceTriage()) ?? 0
+        guard totalPending > 0 else {
             onDeviceTriagePendingCount = 0
             return
         }
 
         isRunningOnDeviceTriage = true
-        onDeviceTriagePendingCount = pending.count
+        onDeviceTriagePendingCount = totalPending
         defer {
             isRunningOnDeviceTriage = false
-            onDeviceTriagePendingCount = (try? store.messagesAwaitingOnDeviceTriage(limit: 15).count) ?? 0
+            onDeviceTriagePendingCount = (try? store.countMessagesAwaitingOnDeviceTriage()) ?? 0
         }
 
         let cats = self.categories
@@ -794,40 +803,68 @@ public final class SyncEngine {
             try await OnDeviceTriageClassifier.classify(message: msg, categories: cats, playbookMarkdown: pb)
         }
 
-        var batch: [CennadAPIClient.DeviceTriageVerdictPayload] = []
-        for msg in pending {
-            guard !Task.isCancelled, isAuthenticated else { break }
-            do {
-                let res = try await classifier(msg, cats, pbMarkdown)
-                batch.append(
-                    CennadAPIClient.DeviceTriageVerdictPayload(
-                        messageId: msg.id,
-                        categorySlug: res.categorySlug,
-                        priority: res.priority,
-                        spamScore: res.spamScore,
-                        reasoning: res.reasoning,
-                        modelUsed: res.modelUsed
+        var failedIds: Set<String> = []
+        while !Task.isCancelled && isAuthenticated {
+            let fetched = (try? store.messagesAwaitingOnDeviceTriage(limit: 50 + failedIds.count)) ?? []
+            let batchPending = fetched.filter { !failedIds.contains($0.id) }
+            guard !batchPending.isEmpty else { break }
+
+            var batch: [CennadAPIClient.DeviceTriageVerdictPayload] = []
+            for msg in batchPending {
+                guard !Task.isCancelled, isAuthenticated else { break }
+                do {
+                    let res = try await classifier(msg, cats, pbMarkdown)
+                    batch.append(
+                        CennadAPIClient.DeviceTriageVerdictPayload(
+                            messageId: msg.id,
+                            categorySlug: res.categorySlug,
+                            priority: res.priority,
+                            spamScore: res.spamScore,
+                            reasoning: res.reasoning,
+                            modelUsed: res.modelUsed
+                        )
                     )
-                )
-            } catch {
-                continue
+                } catch {
+                    failedIds.insert(msg.id)
+                    continue
+                }
+
+                if batch.count >= 5 {
+                    if let updated = try? await client.submitDeviceTriageVerdicts(token: token, verdicts: batch) {
+                        try? store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                        onDeviceTriagePendingCount = (try? store.countMessagesAwaitingOnDeviceTriage()) ?? 0
+                        reloadFromLocalStore()
+                    } else {
+                        failedIds.formUnion(batch.map(\.messageId))
+                    }
+                    batch.removeAll()
+                }
             }
 
-            if batch.count >= 5 {
+            if !batch.isEmpty {
                 if let updated = try? await client.submitDeviceTriageVerdicts(token: token, verdicts: batch) {
                     try? store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                    onDeviceTriagePendingCount = (try? store.countMessagesAwaitingOnDeviceTriage()) ?? 0
                     reloadFromLocalStore()
+                } else {
+                    failedIds.formUnion(batch.map(\.messageId))
                 }
-                batch.removeAll()
             }
-        }
 
-        if !batch.isEmpty {
-            if let updated = try? await client.submitDeviceTriageVerdicts(token: token, verdicts: batch) {
-                try? store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
-                reloadFromLocalStore()
+            if onDeviceClassifierOverride != nil {
+                break
             }
         }
+    }
+
+    @discardableResult
+    public func requeueAndResortExistingMail(includeAlreadySorted: Bool = false) async throws -> Int {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        let scope = includeAlreadySorted ? "all_non_manual" : "heuristic_and_capped"
+        let queued = try await client.requeueDeviceTriage(token: token, scope: scope)
+        try await performFullSync()
+        return queued
     }
 
     private func prefetchAttachmentsIfConfigured(client: CennadAPIClient, token: String) async {

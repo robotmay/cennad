@@ -1311,6 +1311,61 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
         assert Enum.any?(FakeImapServer.mailbox_messages(imap, "Junk"), &(&1.uid == 101))
         assert updated102.priority == "normal"
         assert updated103.triage_status == "manual"
+
+        # Re-queueing heuristic/capped mail reclassifies misfiled Square receipts from newsletters -> transactional
+        # and sets awaiting_device_ai without touching manual rows!
+        news_cat = Cennad.Mail.get_category_by_slug(user_id, "newsletters")
+
+        {:ok, _} =
+          Cennad.Mail.upsert_message_metadata(user_id, %{
+            account_id: acc_id,
+            mailbox: "INBOX",
+            uid: 104,
+            uid_validity: 1,
+            category_id: news_cat.id,
+            flags: [],
+            encrypted_envelope: %{
+              "subject" => "Your Square receipt #9001",
+              "from_address" => "receipts@messaging.squareup.com",
+              "from_domain" => "messaging.squareup.com",
+              "to" => [%{"address" => "ondevice@cennad.wales"}],
+              "cc" => [],
+              "reply_to" => [],
+              "preview" => "Payment received"
+            },
+            priority: "normal",
+            spam_score: 0.0,
+            triage_status: "skipped_age_cap",
+            ai_model: "backfill_cap",
+            ai_reasoning_encrypted: "Old cap",
+            provenance: %{"trust_level" => "verified"},
+            tracker_count: 0,
+            unsubscribe_info: %{"has_list_unsubscribe" => true}
+          })
+
+        requeue_resp =
+          base_conn
+          |> auth_conn(token)
+          |> post("/api/v1/messages/requeue_device_triage", %{
+            "scope" => "heuristic_and_capped"
+          })
+          |> json_response(200)
+
+        assert requeue_resp["queued"] >= 1
+
+        requeued_104 =
+          Repo.one!(
+            from(m in Cennad.Mail.Message, where: m.account_id == ^acc_id and m.uid == 104),
+            user_id: user_id
+          )
+
+        trans_cat = Cennad.Mail.get_category_by_slug(user_id, "transactional")
+        assert requeued_104.category_id == trans_cat.id
+        assert requeued_104.triage_status == "awaiting_device_ai"
+        assert requeued_104.ai_model == "pending_on_device"
+
+        assert Repo.get!(Cennad.Mail.Message, msg103.id, user_id: user_id).triage_status ==
+                 "manual"
       after
         if prev_tr,
           do: Application.put_env(:cennad, :imap_transport, prev_tr),

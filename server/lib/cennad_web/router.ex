@@ -68,6 +68,7 @@ defmodule CennadWeb.Router do
     post "/messages/search", ApiController, :search_messages
     post "/messages/hydrate", ApiController, :hydrate_messages
     post "/messages/device_triage", ApiController, :apply_device_triage
+    post "/messages/requeue_device_triage", ApiController, :requeue_device_triage
     post "/messages/move", ApiController, :move_messages
     post "/messages/bulk_flags", ApiController, :bulk_update_flags
     get "/messages/:id/attachments/:part_id", ApiController, :download_attachment

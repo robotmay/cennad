@@ -754,6 +754,72 @@ defmodule CennadWeb.ApiController do
     conn |> put_status(:bad_request) |> json(%{error: "verdicts_required"})
   end
 
+  def requeue_device_triage(conn, params) do
+    user_id = conn.assigns.user_id
+    all_non_manual? = params["scope"] == "all_non_manual"
+
+    base_query =
+      from(m in Message,
+        where:
+          m.mailbox == "INBOX" and is_nil(m.deleted_at) and
+            m.triage_status != "manual",
+        order_by: [desc: m.internal_date, desc: m.uid],
+        limit: 2_000
+      )
+
+    query =
+      if all_non_manual? do
+        base_query
+      else
+        from(m in base_query,
+          where:
+            m.triage_status in [
+              "skipped_age_cap",
+              "pending",
+              "search_discovered",
+              "awaiting_device_ai"
+            ] or
+              m.ai_model in [
+                "backfill_cap",
+                "local_heuristics",
+                "pending_on_device",
+                "unconfigured"
+              ] or
+              is_nil(m.ai_model)
+        )
+      end
+
+    messages = Repo.all(query, user_id: user_id)
+
+    queued_count =
+      Enum.reduce(messages, 0, fn msg, acc ->
+        cat = Cennad.Triage.reclassify_with_local_heuristics(user_id, msg)
+
+        case Mail.upsert_message_metadata(user_id, %{
+               account_id: msg.account_id,
+               mailbox: msg.mailbox,
+               uid: msg.uid,
+               uid_validity: msg.uid_validity,
+               category_id: cat && cat.id,
+               flags: msg.flags,
+               encrypted_envelope: msg.encrypted_envelope,
+               priority: msg.priority || "normal",
+               spam_score: msg.spam_score,
+               triage_status: "awaiting_device_ai",
+               ai_model: "pending_on_device",
+               ai_reasoning_encrypted:
+                 "Queued for on-device Apple Intelligence re-sorting (local rules applied)",
+               provenance: msg.provenance,
+               tracker_count: msg.tracker_count
+             }) do
+          {:ok, _} -> acc + 1
+          _ -> acc
+        end
+      end)
+
+    json(conn, %{queued: queued_count})
+  end
+
   def download_attachment(conn, %{"id" => msg_id, "part_id" => part_id}) do
     user_id = conn.assigns.user_id
 

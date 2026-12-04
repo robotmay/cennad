@@ -1044,15 +1044,15 @@ public final class MailStore: Sendable {
         }
     }
 
-    public func messagesAwaitingOnDeviceTriage(limit: Int = 15) throws -> [StoredMessage] {
+    public func messagesAwaitingOnDeviceTriage(limit: Int = 50) throws -> [StoredMessage] {
         let safeLimit = max(1, limit)
         return try dbWriter.read { db in
             var list = try StoredMessage.fetchAll(
                 db,
                 sql: """
                     SELECT \(Self.messageWithoutHTMLColumns) FROM messages
-                    WHERE triageStatus = 'awaiting_device_ai' AND isHydrated = 1
-                    ORDER BY receivedAt DESC, syncSeq DESC
+                    WHERE triageStatus = 'awaiting_device_ai'
+                    ORDER BY isHydrated DESC, receivedAt DESC, syncSeq DESC
                     LIMIT ?
                     """,
                 arguments: [safeLimit]
@@ -1061,6 +1061,15 @@ public final class MailStore: Sendable {
                 try Self.attachDecompressedBody(db: db, message: &list[idx])
             }
             return list
+        }
+    }
+
+    public func countMessagesAwaitingOnDeviceTriage() throws -> Int {
+        try dbWriter.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM messages WHERE triageStatus = 'awaiting_device_ai'"
+            ) ?? 0
         }
     }
 

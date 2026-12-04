@@ -693,6 +693,19 @@ public final class CennadAPIClient: Sendable {
         return res.message_id
     }
 
+    @discardableResult
+    public func requeueDeviceTriage(token: String, scope: String = "heuristic_and_capped") async throws -> Int {
+        struct Body: Encodable { let scope: String }
+        struct Resp: Decodable { let queued: Int }
+        let res: Resp = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/messages/requeue_device_triage",
+            token: token,
+            body: Body(scope: scope)
+        )
+        return res.queued
+    }
+
     // MARK: - Privacy Stats, Rules, Proxied Images & Playbook
 
     public func fetchPrivacyStats(token: String) async throws -> PrivacyStatsResponse {
