@@ -319,5 +319,25 @@ defmodule Cennad.AiTriageAndLearningTest do
     assert capped_verdict.category_slug == "transactional"
     assert capped_verdict.triage_status == "skipped_age_cap"
     assert capped_verdict.ai_model == "backfill_cap"
+
+    # 9. Routine courier/delivery notifications (e.g. DHL On Demand Delivery) are clamped from urgent -> normal
+    dhl_raw =
+      Enum.join(
+        [
+          "Authentication-Results: mx; spf=pass; dkim=pass header.d=dhl.com; dmarc=pass",
+          "From: DHL Express <noreply@dhl.com>",
+          "Subject: DHL On Demand Delivery: Signature required for your shipment",
+          "",
+          "Your parcel is scheduled for delivery. Manage delivery preferences online."
+        ],
+        "\r\n"
+      )
+
+    mime_dhl = MIME.parse(dhl_raw)
+    prov_dhl = Provenance.analyze(mime_dhl)
+    priv_dhl = TrackerInspector.inspect_and_sanitize(mime_dhl.html_raw, user_id: user.id)
+
+    assert {:ok, %{category_slug: "transactional", priority: "normal", ai_model: "glm-5.3-flash"}} =
+             Triage.evaluate_message(user.id, mime_dhl, prov_dhl, priv_dhl, test_ai_config())
   end
 end

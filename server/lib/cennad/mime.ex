@@ -621,8 +621,10 @@ defmodule Cennad.MIME do
           |> List.flatten()
       end
 
-    thread_key =
+    raw_thread_key =
       List.first(references) || in_reply_to || message_id || normalize_subject_thread(subject)
+
+    thread_key = clamp_thread_key(raw_thread_key)
 
     preview = build_preview(text_plain, html_raw)
 
@@ -1119,9 +1121,39 @@ defmodule Cennad.MIME do
   defp normalize_msgid(nil), do: nil
 
   defp normalize_msgid(val) do
-    case Regex.run(~r/<[^>]+>/, val) do
-      [id] -> id
-      nil -> String.trim(val)
+    extracted =
+      case Regex.run(~r/<[^>]+>/, val) do
+        [id] -> id
+        nil -> String.trim(val)
+      end
+
+    safe_utf8_truncate(extracted, 255)
+  end
+
+  defp clamp_thread_key(val) when is_binary(val) do
+    if byte_size(val) > 240 do
+      "sha256:" <> Base.encode16(:crypto.hash(:sha256, val), case: :lower)
+    else
+      val
+    end
+  end
+
+  defp clamp_thread_key(other), do: other
+
+  defp safe_utf8_truncate(value, max_bytes) when is_binary(value) and max_bytes > 0 do
+    if byte_size(value) <= max_bytes do
+      value
+    else
+      value
+      |> String.graphemes()
+      |> Enum.reduce_while({"", 0}, fn g, {acc, bytes} ->
+        gb = byte_size(g)
+
+        if bytes + gb <= max_bytes,
+          do: {:cont, {acc <> g, bytes + gb}},
+          else: {:halt, {acc, bytes}}
+      end)
+      |> elem(0)
     end
   end
 

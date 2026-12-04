@@ -49,6 +49,7 @@ defmodule Cennad.AI.Prompts do
     5. Route legitimate verified one-time passcodes (OTP / 2FA / verification codes), magic sign-in links, new-device login notifications, password resets, and account security alerts into `security` (when `security` is among the allowed categories and provenance is not suspicious), setting `priority` to `urgent` for active verification codes, password resets, or security warnings.
     6. Treat unsolicited B2B sales pitches, cold agency/outsourcing outreach, SEO/lead-gen pitches, spoofed senders, fake-reply cold sequences, and burner-domain sales outreach as `quarantine` with high `spam_score`, even when SPF/DKIM pass.
     7. Past user decisions and Playbook examples apply to emails with a matching subject/body topic — never assume every email from the same provider domain shares the same priority or category.
+    8. Default `"priority"` is `"normal"`. Reserve `"urgent"` strictly for genuinely time-sensitive emergencies, active 2FA/verification codes, account security alerts, payment failures/declines, or direct human requests needing immediate action. Routine automated notifications — including courier/parcel/delivery notifications (e.g., DHL On Demand Delivery, signature-required delivery notices, out-for-delivery, tracking, dispatched, shipped), receipts, order confirmations, balance transfers, payouts, and newsletters — MUST be `"normal"` or `"low"`, NEVER `"urgent"`.
 
     ## Allowed Categories
     #{cats_text}#{account_section}#{playbook_section}

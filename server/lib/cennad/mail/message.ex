@@ -79,8 +79,57 @@ defmodule Cennad.Mail.Message do
     ])
     |> validate_inclusion(:priority, @priorities)
     |> validate_inclusion(:triage_status, @triage_statuses)
+    |> clamp_string_fields()
     |> unique_constraint([:user_id, :account_id, :mailbox, :uid_validity, :uid],
       name: :messages_unique_imap_uid_index
     )
+  end
+
+  defp clamp_string_fields(changeset) do
+    changeset
+    |> clamp_field(:message_id_header, 255)
+    |> clamp_field(:mailbox, 255)
+    |> clamp_field(:previous_mailbox, 255)
+    |> clamp_field(:ai_model, 255)
+    |> clamp_thread_key()
+  end
+
+  defp clamp_field(changeset, field, max_bytes) do
+    case get_change(changeset, field) do
+      val when is_binary(val) ->
+        if byte_size(val) > max_bytes do
+          put_change(changeset, field, safe_utf8_truncate(val, max_bytes))
+        else
+          changeset
+        end
+
+      _ ->
+        changeset
+    end
+  end
+
+  defp clamp_thread_key(changeset) do
+    case get_change(changeset, :thread_key) do
+      val when is_binary(val) ->
+        if byte_size(val) > 240 do
+          hashed = "sha256:" <> Base.encode16(:crypto.hash(:sha256, val), case: :lower)
+          put_change(changeset, :thread_key, hashed)
+        else
+          changeset
+        end
+
+      _ ->
+        changeset
+    end
+  end
+
+  defp safe_utf8_truncate(value, max_bytes) when is_binary(value) and max_bytes > 0 do
+    value
+    |> String.graphemes()
+    |> Enum.reduce_while({"", 0}, fn g, {acc, bytes} ->
+      gb = byte_size(g)
+      if bytes + gb <= max_bytes, do: {:cont, {acc <> g, bytes + gb}}, else: {:halt, {acc, bytes}}
+    end)
+    |> elem(0)
   end
 end

@@ -168,6 +168,7 @@ defmodule CennadWeb.ApiController do
 
     if Application.get_env(:cennad, :start_runtime_on_boot, true) do
       Runtime.ensure_all_user_accounts_started(user_id)
+      Runtime.check_all_user_accounts_now(user_id)
     end
 
     categories = Mail.list_categories(user_id) |> Enum.map(&serialize_category/1)

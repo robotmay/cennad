@@ -16,15 +16,48 @@ defmodule Cennad.Workers.BackfillWorker do
       states: [:available, :scheduled, :executing, :retryable]
     ]
 
+  require Logger
   alias Cennad.{Ingest, Mail}
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"user_id" => user_id, "account_id" => account_id}}) do
+  def perform(%Oban.Job{args: %{"user_id" => user_id, "account_id" => account_id}} = job) do
     case Mail.get_mail_account(user_id, account_id) do
       %Mail.MailAccount{status: "active"} = account ->
-        case Ingest.run_full_backfill_sync(user_id, account) do
-          :ok -> :ok
-          _ -> {:error, :backfill_interrupted}
+        result =
+          try do
+            Ingest.run_full_backfill_sync(user_id, account)
+          rescue
+            exception ->
+              Logger.error(
+                "BackfillWorker crashed for account_id=#{account_id} error=#{inspect(exception.__struct__)}"
+              )
+
+              :error
+          catch
+            kind, _reason ->
+              Logger.error(
+                "BackfillWorker terminated for account_id=#{account_id} kind=#{inspect(kind)}"
+              )
+
+              :error
+          end
+
+        case result do
+          :ok ->
+            :ok
+
+          _ ->
+            if job.attempt >= job.max_attempts do
+              _ =
+                Mail.set_account_backfill_state(
+                  user_id,
+                  account_id,
+                  "awaiting_confirmation",
+                  account.backfill_pending_count || 0
+                )
+            end
+
+            {:error, :backfill_interrupted}
         end
 
       _ ->

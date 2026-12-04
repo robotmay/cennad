@@ -1149,7 +1149,7 @@ struct CennadCoreTests {
         try store.upsertMessagesFromWire([oldUrgentWire], newSyncSeq: 52)
         engine.reloadFromLocalStore()
 
-        // Unified Inbox surfaces both recent unread urgent messages in unreadPriorityRows, excluding old >14d mail
+        // Unified Inbox surfaces both recent unread urgent messages in unreadPriorityRows, excluding old >7d mail
         engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
         #expect(engine.unreadPriorityRows.map(\.id) == ["otp-new-2", "otp-new-1"])
 
@@ -1162,6 +1162,38 @@ struct CennadCoreTests {
 
         engine.dismissOtherCategoriesNewSummaries()
         #expect(engine.otherCategoriesNewSummaries.isEmpty)
+
+        // Old (>24h) transactional urgent message is excluded from active Priority views/counts,
+        // while recent (<24h) security/transactional and <7d personal urgent remain surfaced.
+        var oldDhlWire = sampleWireMessage(
+            id: "dhl-old-1",
+            uid: 1002,
+            subject: "DHL On Demand Delivery",
+            fromName: "DHL",
+            fromAddress: "noreply@dhl.com",
+            categorySlug: "transactional",
+            priority: "urgent",
+            syncSeq: 53
+        )
+        oldDhlWire.internalDate = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-2 * 86_400))
+
+        var recentPersonalWire = sampleWireMessage(
+            id: "pers-urgent-2d",
+            uid: 1003,
+            subject: "Can you reply today?",
+            fromName: "Friend",
+            fromAddress: "friend@example.org",
+            categorySlug: "personal",
+            priority: "urgent",
+            syncSeq: 54
+        )
+        recentPersonalWire.internalDate = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-2 * 86_400))
+
+        try store.upsertMessagesFromWire([oldDhlWire, recentPersonalWire], newSyncSeq: 54)
+        engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+        #expect(engine.unreadPriorityRows.map(\.id) == ["otp-new-2", "otp-new-1", "pers-urgent-2d"])
+        #expect((try store.listMessageRows(priorityOnly: true)).map(\.id) == ["otp-new-2", "otp-new-1", "pers-urgent-2d"])
+        #expect((try store.unreadSidebarCounts()).urgent == 3)
 
         // Trashing an Archived message restores back to Archive (not forced into INBOX!)
         try store.applyLocalMailboxMove(messageIds: ["th-1"], destination: "archive", queueOffline: false)
@@ -1530,6 +1562,32 @@ struct CennadCoreTests {
             messageDate: Date().addingTimeInterval(-30 * 86_400)
         )
         #expect(oldClamped.priority == "normal")
+
+        let dhlClamped = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "transactional",
+            priority: "urgent",
+            spamScore: 0.0,
+            reasoning: "DHL notification",
+            allowedSlugs: Set(["personal", "transactional", "quarantine"]),
+            trustLevel: "verified",
+            messageDate: Date(),
+            subject: "DHL On Demand Delivery",
+            fromAddress: "noreply@dhl.com"
+        )
+        #expect(dhlClamped.priority == "normal")
+
+        let staleTransactionalClamped = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "transactional",
+            priority: "urgent",
+            spamScore: 0.0,
+            reasoning: "2 day old automated notice",
+            allowedSlugs: Set(["personal", "transactional", "quarantine"]),
+            trustLevel: "verified",
+            messageDate: Date().addingTimeInterval(-2 * 86_400),
+            subject: "Account notice",
+            fromAddress: "billing@example.com"
+        )
+        #expect(staleTransactionalClamped.priority == "normal")
 
         var dto = sampleWireMessage(id: "m-dev-1", uid: 50, subject: "Cold Pitch", syncSeq: 1)
         dto.triageStatus = "awaiting_device_ai"

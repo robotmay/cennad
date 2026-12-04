@@ -718,8 +718,27 @@ public final class MailStore: Sendable {
         }
     }
 
+    private static let activePriorityClause = """
+        mailbox = 'INBOX' AND priority = 'urgent' AND categorySlug != 'quarantine'
+          AND (triageStatus = 'manual'
+               OR (categorySlug = 'personal' AND receivedAt >= ?)
+               OR (categorySlug != 'personal' AND receivedAt >= ?))
+        """
+
+    private static func activePriorityCutoffs(
+        personalDays: Int = 7,
+        automatedHours: Int = 24,
+        now: Date = Date()
+    ) -> (personal: Date, automated: Date) {
+        (
+            now.addingTimeInterval(-Double(max(1, personalDays)) * 86_400),
+            now.addingTimeInterval(-Double(max(1, automatedHours)) * 3_600)
+        )
+    }
+
     public func sidebarCounts() throws -> (byCategory: [String: Int], nonJunk: Int, urgent: Int) {
-        try dbWriter.read { db in
+        let cutoffs = Self.activePriorityCutoffs()
+        return try dbWriter.read { db in
             let rows = try Row.fetchAll(
                 db,
                 sql: """
@@ -741,17 +760,17 @@ public final class MailStore: Sendable {
                 db,
                 sql: """
                     SELECT COUNT(*) FROM messages
-                    WHERE mailbox = 'INBOX'
-                      AND priority = 'urgent'
-                      AND categorySlug != 'quarantine'
-                    """
+                    WHERE \(Self.activePriorityClause)
+                    """,
+                arguments: [cutoffs.personal, cutoffs.automated]
             ) ?? 0
             return (map, nonJunk, urgent)
         }
     }
 
     public func unreadSidebarCounts() throws -> (byCategory: [String: Int], nonJunk: Int, urgent: Int) {
-        try dbWriter.read { db in
+        let cutoffs = Self.activePriorityCutoffs()
+        return try dbWriter.read { db in
             let rows = try Row.fetchAll(
                 db,
                 sql: """
@@ -774,11 +793,10 @@ public final class MailStore: Sendable {
                 db,
                 sql: """
                     SELECT COUNT(*) FROM messages
-                    WHERE mailbox = 'INBOX'
-                      AND isUnreadFlag = 1
-                      AND priority = 'urgent'
-                      AND categorySlug != 'quarantine'
-                    """
+                    WHERE isUnreadFlag = 1
+                      AND \(Self.activePriorityClause)
+                    """,
+                arguments: [cutoffs.personal, cutoffs.automated]
             ) ?? 0
             return (map, nonJunk, urgent)
         }
@@ -1236,13 +1254,14 @@ public final class MailStore: Sendable {
 
             case .inbox:
                 if priorityOnly {
+                    let cutoffs = Self.activePriorityCutoffs()
                     sql = """
                         SELECT \(Self.rowProjectionColumns) FROM messages
-                        WHERE mailbox = 'INBOX' AND priority = 'urgent' AND categorySlug != 'quarantine'
+                        WHERE \(Self.activePriorityClause)
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
                         """
-                    args = [fetchLimit]
+                    args = [cutoffs.personal, cutoffs.automated, fetchLimit]
                 } else if let slug = categorySlug {
                     if slug == "quarantine" {
                         sql = """
@@ -1375,13 +1394,14 @@ public final class MailStore: Sendable {
             var args: StatementArguments
 
             if priorityOnly {
+                let cutoffs = Self.activePriorityCutoffs()
                 sql = """
                     SELECT \(Self.messageWithoutHTMLColumns) FROM messages
-                    WHERE mailbox = 'INBOX' AND priority = 'urgent' AND categorySlug != 'quarantine'
+                    WHERE \(Self.activePriorityClause)
                     ORDER BY receivedAt DESC, syncSeq DESC
                     LIMIT ?
                     """
-                args = [safeLimit]
+                args = [cutoffs.personal, cutoffs.automated, safeLimit]
             } else if let slug = categorySlug {
                 if slug == "quarantine" {
                     sql = """
@@ -2260,12 +2280,14 @@ public final class MailStore: Sendable {
                 result[Self.allInboxBucketKey] = maxNonJunk
             }
 
+            let priorityCutoffs = Self.activePriorityCutoffs()
             if let urgentDate = try Date.fetchOne(
                 db,
                 sql: """
                     SELECT MAX(receivedAt) FROM messages
-                    WHERE mailbox = 'INBOX' AND priority = 'urgent' AND categorySlug != 'quarantine'
-                    """
+                    WHERE \(Self.activePriorityClause)
+                    """,
+                arguments: [priorityCutoffs.personal, priorityCutoffs.automated]
             ) {
                 result[Self.priorityBucketKey] = urgentDate.timeIntervalSince1970
             }
@@ -2353,10 +2375,10 @@ public final class MailStore: Sendable {
         categorySlug: String? = nil,
         groupByThread: Bool = false,
         limit: Int = 25,
-        maxAgeDays: Int = 14
+        maxAgeDays: Int = 7
     ) throws -> [MessageListRow] {
         if categorySlug == "quarantine" { return [] }
-        let cutoffDate = Date().addingTimeInterval(-Double(max(1, maxAgeDays)) * 86_400)
+        let cutoffs = Self.activePriorityCutoffs(personalDays: maxAgeDays)
         return try dbWriter.read { db in
             let rawRows: [Row]
             if let slug = categorySlug {
@@ -2364,26 +2386,25 @@ public final class MailStore: Sendable {
                     db,
                     sql: """
                         SELECT \(Self.rowProjectionColumns) FROM messages
-                        WHERE mailbox = 'INBOX' AND isUnreadFlag = 1
-                          AND priority = 'urgent' AND categorySlug = ?
-                          AND receivedAt >= ?
+                        WHERE isUnreadFlag = 1
+                          AND categorySlug = ?
+                          AND \(Self.activePriorityClause)
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
                         """,
-                    arguments: [slug, cutoffDate, limit]
+                    arguments: [slug, cutoffs.personal, cutoffs.automated, limit]
                 )
             } else {
                 rawRows = try Row.fetchAll(
                     db,
                     sql: """
                         SELECT \(Self.rowProjectionColumns) FROM messages
-                        WHERE mailbox = 'INBOX' AND isUnreadFlag = 1
-                          AND priority = 'urgent' AND categorySlug != 'quarantine'
-                          AND receivedAt >= ?
+                        WHERE isUnreadFlag = 1
+                          AND \(Self.activePriorityClause)
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
                         """,
-                    arguments: [cutoffDate, limit]
+                    arguments: [cutoffs.personal, cutoffs.automated, limit]
                 )
             }
             let mapped = Self.mapMessageListRows(rawRows)

@@ -705,6 +705,7 @@ defmodule Cennad.Triage do
             apply_post_llm_security_clamps(
               ai_res,
               categories,
+              env,
               provenance,
               privacy_scan,
               known_contact?,
@@ -719,6 +720,7 @@ defmodule Cennad.Triage do
   defp apply_post_llm_security_clamps(
          ai_res,
          categories,
+         env,
          provenance,
          privacy_scan,
          known_contact?,
@@ -780,8 +782,9 @@ defmodule Cennad.Triage do
           else: find_category(categories, "personal")
         ) || hd(categories)
 
-    # 2. Priority guardrails: phishers, spoofed senders, sales sequencers, and prompt-injectors
-    #    can NEVER promote themselves into the highlighted Urgent / Priority section!
+    # 2. Priority guardrails: phishers, spoofed senders, sales sequencers, prompt-injectors,
+    #    and routine courier/delivery/payout/newsletter notifications can NEVER promote themselves
+    #    into the highlighted Urgent / Priority section!
     effective_priority =
       cond do
         matched_cat.move_to_junk or matched_cat.slug == "quarantine" ->
@@ -789,6 +792,10 @@ defmodule Cennad.Triage do
 
         ai_res.priority == "urgent" and not known_contact? and
             (suspicious? or manipulative_untrusted? or sales_sequencer?) ->
+          "normal"
+
+        ai_res.priority == "urgent" and
+            routine_delivery_or_newsletter_notification?(env, matched_cat.slug) ->
           "normal"
 
         true ->
@@ -913,6 +920,34 @@ defmodule Cennad.Triage do
         subject
       )
   end
+
+  defp routine_delivery_or_newsletter_notification?(_env, "newsletters"), do: true
+
+  defp routine_delivery_or_newsletter_notification?(env, "transactional") do
+    from_addr =
+      (Map.get(env, :from_address) || Map.get(env, "from_address") || "")
+      |> to_string()
+      |> String.downcase()
+
+    subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
+    combined = from_addr <> " " <> subject
+
+    emergency_billing_or_fraud? =
+      Regex.match?(
+        ~r/\b(failed|declined|overdue|suspended|fraud|unauthorized|unauthorised|dispute|chargeback)\b/i,
+        combined
+      )
+
+    routine_delivery_or_payout? =
+      Regex.match?(
+        ~r/\b(dhl|dpd|fedex|ups|royal\s*mail|evri|parcelforce|hermes|yodel|usps|on[- ]demand\s+delivery|out\s+for\s+delivery|scheduled\s+for\s+delivery|delivery\s+notification|delivery\s+update|parcel|shipment|dispatched|shipped|tracking|package\s+delivered|balance\s+transfer|daily\s+sales\s+summary)\b/i,
+        combined
+      )
+
+    routine_delivery_or_payout? and not emergency_billing_or_fraud?
+  end
+
+  defp routine_delivery_or_newsletter_notification?(_env, _slug), do: false
 
   defp has_unsubscribe_header?(provenance) do
     get_in(provenance, [:unsubscribe, :has_list_unsubscribe]) == true or

@@ -99,6 +99,18 @@ defmodule Cennad.Runtime do
     :ok
   end
 
+  @spec check_all_user_accounts_now(Ecto.UUID.t()) :: :ok
+  def check_all_user_accounts_now(user_id) when is_binary(user_id) do
+    for account <- Mail.list_mail_accounts(user_id), account.status == "active" do
+      case Registry.lookup(@registry, {:imap_idle, user_id, account.id}) do
+        [{pid, _}] -> GenServer.cast(pid, :check_now)
+        [] -> :ok
+      end
+    end
+
+    :ok
+  end
+
   @spec boot_all_active_accounts() :: :ok
   def boot_all_active_accounts do
     for uid <- Mail.active_account_user_ids() do

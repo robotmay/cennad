@@ -213,6 +213,14 @@ defmodule Cennad.IMAP.Client do
     uid_set = format_uid_set(uids)
     safe_items = Enum.map(items, &enforce_body_peek/1)
 
+    requested_uid? =
+      case uids do
+        %Range{} = range -> fn u -> u in range end
+        list when is_list(list) ->
+          uid_lookup = MapSet.new(list)
+          fn u -> MapSet.member?(uid_lookup, u) end
+      end
+
     items_str =
       "(" <>
         Enum.join(["UID" | Enum.reject(safe_items, &(String.upcase(&1) == "UID"))], " ") <> ")"
@@ -220,7 +228,8 @@ defmodule Cennad.IMAP.Client do
     case execute_command(client, "UID FETCH #{uid_set} #{items_str}") do
       {:ok, client, untagged, _text} ->
         messages =
-          for {:fetch, seq, attrs} <- untagged do
+          for {:fetch, seq, %{uid: uid} = attrs} when is_integer(uid) <- untagged,
+              requested_uid?.(uid) do
             Map.put_new(attrs, :seq, seq)
           end
 
@@ -374,6 +383,7 @@ defmodule Cennad.IMAP.Client do
 
   def exit_idle(%__MODULE__{idle_tag: tag} = client) do
     with :ok <- client.transport.setopts(client.socket, active: false),
+         client = drain_socket_mailbox(client),
          :ok <- client.transport.send(client.socket, "DONE\r\n"),
          {:ok, client, untagged, _text} <-
            await_tagged(%{client | idling?: false, idle_tag: nil}, tag, []) do
@@ -381,6 +391,15 @@ defmodule Cennad.IMAP.Client do
     else
       {:error, reason, _client} -> {:error, reason}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp drain_socket_mailbox(%__MODULE__{socket: socket, buffer: buf} = client) do
+    receive do
+      {tag, ^socket, data} when tag in [:ssl, :tcp] and is_binary(data) ->
+        drain_socket_mailbox(%{client | buffer: buf <> data})
+    after
+      0 -> client
     end
   end
 

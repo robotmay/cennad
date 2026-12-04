@@ -311,6 +311,27 @@ defmodule Cennad.Mail do
     |> MapSet.new()
   end
 
+  @spec known_inbox_uids_in(Ecto.UUID.t(), Ecto.UUID.t(), [integer()]) :: MapSet.t(integer())
+  def known_inbox_uids_in(_user_id, _account_id, []), do: MapSet.new()
+
+  def known_inbox_uids_in(user_id, account_id, uids)
+      when is_binary(user_id) and is_binary(account_id) and is_list(uids) do
+    junk_mailbox =
+      case get_mail_account(user_id, account_id) do
+        %MailAccount{junk_mailbox: j} when is_binary(j) and j != "" -> j
+        _ -> "Junk"
+      end
+
+    from(m in Message,
+      where:
+        m.account_id == ^account_id and m.uid in ^uids and is_nil(m.deleted_at) and
+          m.mailbox in ["INBOX", ^junk_mailbox],
+      select: m.uid
+    )
+    |> Repo.all(user_id: user_id)
+    |> MapSet.new()
+  end
+
   @spec active_account_user_ids() :: [Ecto.UUID.t()]
   def active_account_user_ids do
     from(ma in MailAccount,

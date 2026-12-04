@@ -234,5 +234,65 @@ defmodule Cennad.ImapAndRuntimeTest do
       assert FakeImapServer.mailbox_messages(legacy_imap, "INBOX") == []
       assert [%{uid: 77}] = FakeImapServer.mailbox_messages(legacy_imap, "Junk")
     end
+
+    test "Client.uid_fetch drops unsolicited flag-only FETCH frames without :uid and Message clamps >255-byte headers",
+         ctx do
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+
+      {:ok, port} = :inet.port(listener)
+
+      server_task =
+        Task.async(fn ->
+          {:ok, sock} = :gen_tcp.accept(listener)
+          :ok = :gen_tcp.send(sock, "* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n")
+          {:ok, _login} = :gen_tcp.recv(sock, 0, 5_000)
+          :ok = :gen_tcp.send(sock, "C0001 OK LOGIN completed\r\n")
+          {:ok, _select} = :gen_tcp.recv(sock, 0, 5_000)
+          :ok = :gen_tcp.send(sock, "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] Ok\r\nC0002 OK SELECT completed\r\n")
+          {:ok, _fetch} = :gen_tcp.recv(sock, 0, 5_000)
+
+          payload =
+            "* 999 FETCH (FLAGS (Junk $Junk))\r\n" <>
+              "* 1 FETCH (UID 42 FLAGS (\\Seen) RFC822.SIZE 4 BODY[] {4}\r\ntest)\r\n" <>
+              "C0003 OK UID FETCH completed\r\n"
+
+          :ok = :gen_tcp.send(sock, payload)
+          :gen_tcp.close(sock)
+          :gen_tcp.close(listener)
+        end)
+
+      {:ok, client} =
+        Cennad.IMAP.Client.connect(host: "127.0.0.1", port: port, transport: Transport.TCP)
+
+      {:ok, client} = Cennad.IMAP.Client.login(client, "alice", "pw")
+      {:ok, client, _info} = Cennad.IMAP.Client.select(client, "INBOX")
+      {:ok, client, items} = Cennad.IMAP.Client.uid_fetch(client, [42], ["UID", "FLAGS", "BODY.PEEK[]"])
+      Cennad.IMAP.Client.close(client)
+      Task.await(server_task, 5_000)
+
+      assert [%{uid: 42, bodies: %{"BODY[]" => "test"}}] = items
+
+      long_id = "<" <> String.duplicate("x", 320) <> "@example.com>"
+      long_thread = "<" <> String.duplicate("t", 300) <> "@example.com>"
+
+      cs =
+        Cennad.Mail.Message.changeset(%Cennad.Mail.Message{}, %{
+          user_id: ctx.alice.id,
+          account_id: ctx.alice_acc.id,
+          mailbox: "INBOX",
+          uid: 999_001,
+          uid_validity: 1,
+          message_id_header: long_id,
+          thread_key: long_thread,
+          encrypted_envelope: %{"subject" => "Long header"},
+          sync_seq: 1
+        })
+
+      assert cs.valid?
+      assert byte_size(Ecto.Changeset.get_change(cs, :message_id_header)) <= 255
+      assert String.starts_with?(Ecto.Changeset.get_change(cs, :thread_key), "sha256:")
+      assert byte_size(Ecto.Changeset.get_change(cs, :thread_key)) <= 255
+    end
   end
 end

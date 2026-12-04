@@ -8,6 +8,7 @@ defmodule Cennad.Ingest do
   discarding all body/attachment bytes immediately afterward.
   """
   import Ecto.Query
+  require Logger
 
   alias Cennad.{Mail, MIME, Provenance, Repo, Runtime, Triage}
   alias Cennad.Mail.{Category, Message}
@@ -71,7 +72,11 @@ defmodule Cennad.Ingest do
                 cap_days
               )
 
-            {:error, _} ->
+            {:error, reason} ->
+              Logger.warning(
+                "IMAP hydrate_messages failed for account_id=#{account_id} batch_count=#{length(uid_batch)} reason=#{inspect(reason)}"
+              )
+
               []
           end
         end)
@@ -216,7 +221,11 @@ defmodule Cennad.Ingest do
                 end
               end)
 
-            {:error, _} ->
+            {:error, reason} ->
+              Logger.warning(
+                "IMAP hydrate_messages failed for client account_id=#{account_id} batch_count=#{length(batch_msgs)} reason=#{inspect(reason)}"
+              )
+
               []
           end
         end)
@@ -332,13 +341,19 @@ defmodule Cennad.Ingest do
         )
       end
 
-    old_message? = DateTime.diff(DateTime.utc_now(), true_date, :second) > 7 * 86_400
+    now = DateTime.utc_now()
+    age_seconds = DateTime.diff(now, true_date, :second)
 
     {triage_attrs, move_to_junk?, notify_policy} =
       case triage_outcome do
         {:ok, verdict} ->
+          stale_urgent? =
+            if verdict.category_slug == "personal",
+              do: age_seconds > 7 * 86_400,
+              else: age_seconds > 86_400
+
           effective_prio =
-            if verdict.priority == "urgent" and old_message?,
+            if verdict.priority == "urgent" and stale_urgent?,
               do: "normal",
               else: verdict.priority
 
@@ -508,23 +523,40 @@ defmodule Cennad.Ingest do
          backfill_cap_days
        ) do
     fetched_list
+    |> Enum.filter(&is_integer(&1[:uid]))
     |> Task.async_stream(
       fn fetched ->
         Process.flag(:sensitive, true)
         raw = get_in(fetched, [:bodies, "BODY[]"]) || ""
 
-        ingest_single_raw(
-          user_id,
-          account,
-          mailbox,
-          uid_validity,
-          fetched,
-          raw,
-          ai_cfg,
-          enqueue_retry?,
-          allow_move_to_junk?,
-          backfill_cap_days
-        )
+        try do
+          ingest_single_raw(
+            user_id,
+            account,
+            mailbox,
+            uid_validity,
+            fetched,
+            raw,
+            ai_cfg,
+            enqueue_retry?,
+            allow_move_to_junk?,
+            backfill_cap_days
+          )
+        rescue
+          exception ->
+            Logger.error(
+              "Ingest failed for account_id=#{account.id} uid=#{fetched.uid} error=#{inspect(exception.__struct__)}"
+            )
+
+            {:error, exception.__struct__}
+        catch
+          kind, _reason ->
+            Logger.error(
+              "Ingest terminated for account_id=#{account.id} uid=#{fetched.uid} kind=#{inspect(kind)}"
+            )
+
+            {:error, kind}
+        end
       end,
       max_concurrency: 3,
       timeout: 60_000,
@@ -664,18 +696,36 @@ defmodule Cennad.Ingest do
                      ) do
                   {:ok, next_client, fetched_list} ->
                     saved_count =
-                      Enum.count(fetched_list, fn fetched ->
-                        match?(
-                          {:ok, _},
-                          ingest_headers_only_capped_message(
-                            user_id,
-                            account,
-                            "INBOX",
-                            uid_val,
-                            fetched,
-                            cap_days
+                      fetched_list
+                      |> Enum.filter(&is_integer(&1[:uid]))
+                      |> Enum.count(fn fetched ->
+                        try do
+                          match?(
+                            {:ok, _},
+                            ingest_headers_only_capped_message(
+                              user_id,
+                              account,
+                              "INBOX",
+                              uid_val,
+                              fetched,
+                              cap_days
+                            )
                           )
-                        )
+                        rescue
+                          exception ->
+                            Logger.error(
+                              "Headers-only backfill failed for account_id=#{account.id} uid=#{fetched.uid} error=#{inspect(exception.__struct__)}"
+                            )
+
+                            false
+                        catch
+                          kind, _reason ->
+                            Logger.error(
+                              "Headers-only backfill terminated for account_id=#{account.id} uid=#{fetched.uid} kind=#{inspect(kind)}"
+                            )
+
+                            false
+                        end
                       end)
 
                     new_count = count + saved_count
