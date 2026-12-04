@@ -460,11 +460,12 @@ public final class SyncEngine {
             await syncBlindContactsIfNeeded(client: client, token: token)
         }
 
-        // Automatically queue historical heuristic/backfill-capped mail once when on-device AI is active,
+        // Automatically queue historical heuristic/backfill-capped mail once when Apple Intelligence is available,
         // right before delta sync so Step 3 pulls the updated categories & awaiting_device_ai statuses cleanly.
-        let usesOnDevice = llmSettings.mode == "on_device" || (llmSettings.mode == "server_default" && !llmSettings.serverLlmAvailable)
-        if usesOnDevice, store.localSetting(forKey: "requeued_backfill_for_on_device_v1") != "1" {
-            try? store.setLocalSetting("1", forKey: "requeued_backfill_for_on_device_v1")
+        let canUseOnDevice = (onDeviceClassifierOverride != nil) || onDeviceAIAvailability.isAvailable
+        if llmSettings.mode != "disabled", canUseOnDevice,
+           store.localSetting(forKey: "requeued_backfill_for_on_device_v2") != "1" {
+            try? store.setLocalSetting("1", forKey: "requeued_backfill_for_on_device_v2")
             _ = try? await client.requeueDeviceTriage(token: token, scope: "heuristic_and_capped")
         }
 
@@ -774,9 +775,8 @@ public final class SyncEngine {
     }
 
     public func runOnDeviceTriageIfNeeded() async {
-        let usesOnDevice = llmSettings.mode == "on_device" || (llmSettings.mode == "server_default" && !llmSettings.serverLlmAvailable)
         guard isAuthenticated,
-              usesOnDevice,
+              llmSettings.mode != "disabled",
               !isRunningOnDeviceTriage,
               let token = currentToken,
               let client = try? makeClient() else { return }

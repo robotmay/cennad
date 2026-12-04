@@ -485,14 +485,18 @@ private struct AISortingSettingsSections: View {
                 }
             }
 
-            if mode == "on_device" {
+            if mode != "disabled" {
                 let availability = engine.onDeviceAIAvailability
-                Label(
-                    availability.statusSummary,
-                    systemImage: availability.isAvailable ? "apple.intelligence" : "info.circle"
-                )
-                .font(.footnote)
-                .foregroundStyle(availability.isAvailable ? .green : .orange)
+                if mode == "on_device" || availability.isAvailable {
+                    Label(
+                        mode == "on_device"
+                            ? availability.statusSummary
+                            : "Apple Intelligence is ready — automatically sorts backlog mail on-device.",
+                        systemImage: availability.isAvailable ? "apple.intelligence" : "info.circle"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(availability.isAvailable ? .green : .orange)
+                }
 
                 if availability.isAvailable {
                     Button {
@@ -527,9 +531,9 @@ private struct AISortingSettingsSections: View {
             Text("AI Sorting")
         } footer: {
             if engine.llmSettings.serverLlmAvailable {
-                Text("On-Device uses Apple Intelligence locally on this Mac or iPhone with zero external AI calls. Server AI uses this server's built-in provider, and Custom Provider encrypts your own API key in your Cennad vault.")
+                Text("Incoming mail uses your selected mode (Server AI, On-Device, or Custom Provider). Whenever Apple Intelligence is available on this Mac or iPhone, historical backlog mail is also sorted locally at zero cost.")
             } else {
-                Text("On-Device uses Apple Intelligence locally on this Mac or iPhone with zero external AI calls. Custom Provider encrypts your own API key in your Cennad vault to sort incoming mail continuously.")
+                Text("On-Device uses Apple Intelligence locally on this Mac or iPhone with zero external AI calls, and Custom Provider encrypts your own API key in your Cennad vault. Historical backlog mail is automatically sorted locally whenever Apple Intelligence is available.")
             }
         }
         .onAppear {

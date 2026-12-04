@@ -1051,8 +1051,8 @@ public final class MailStore: Sendable {
                 db,
                 sql: """
                     SELECT \(Self.messageWithoutHTMLColumns) FROM messages
-                    WHERE triageStatus = 'awaiting_device_ai'
-                    ORDER BY isHydrated DESC, receivedAt DESC, syncSeq DESC
+                    WHERE mailbox = 'INBOX' AND triageStatus IN ('awaiting_device_ai', 'skipped_age_cap')
+                    ORDER BY CASE WHEN triageStatus = 'awaiting_device_ai' THEN 0 ELSE 1 END, isHydrated DESC, receivedAt DESC, syncSeq DESC
                     LIMIT ?
                     """,
                 arguments: [safeLimit]
@@ -1068,7 +1068,7 @@ public final class MailStore: Sendable {
         try dbWriter.read { db in
             try Int.fetchOne(
                 db,
-                sql: "SELECT COUNT(*) FROM messages WHERE triageStatus = 'awaiting_device_ai'"
+                sql: "SELECT COUNT(*) FROM messages WHERE mailbox = 'INBOX' AND triageStatus IN ('awaiting_device_ai', 'skipped_age_cap')"
             ) ?? 0
         }
     }
