@@ -54,24 +54,6 @@ struct MessageListView: View {
                     .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
                     .listRowBackground(Color.accentColor.opacity(0.06))
                 }
-
-                ForEach(engine.accountsActivelyBackfilling) { account in
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(
-                            account.backfillPendingCount > 0
-                                ? "Backfilling older messages in the background (\(account.backfillPendingCount) remaining)…"
-                                : "Backfilling older messages in the background…"
-                        )
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .id("backfill-running-\(account.id)")
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                    .listRowBackground(Color.secondary.opacity(0.05))
-                }
             }
 
             #if os(iOS)
