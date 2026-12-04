@@ -159,7 +159,9 @@ struct MessageListView: View {
                                 Spacer()
                             }
                             .foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .listRowBackground(Color.orange.opacity(0.05))
@@ -309,7 +311,9 @@ struct MessageListView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
+                .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         } else if engine.hasOlderMessagesOnServer &&
@@ -328,7 +332,9 @@ struct MessageListView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
+                .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(engine.isLoadingOlderFromServer)
