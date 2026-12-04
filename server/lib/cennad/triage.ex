@@ -137,7 +137,14 @@ defmodule Cennad.Triage do
   """
   @spec evaluate_backfill_capped_message(Ecto.UUID.t(), map(), map(), map(), pos_integer()) ::
           {:ok, map()}
-  def evaluate_backfill_capped_message(user_id, mime, provenance, privacy_scan, cap_days) do
+  def evaluate_backfill_capped_message(
+        user_id,
+        mime,
+        provenance,
+        privacy_scan,
+        cap_days,
+        opts \\ []
+      ) do
     categories = Mail.list_categories(user_id)
     env = mime.envelope
     from_addr = env.from_address || ""
@@ -188,7 +195,10 @@ defmodule Cennad.Triage do
 
           _ ->
             {_provider, ai_cfg} = Provider.resolve_for_user(user_id)
-            on_device? = Map.get(ai_cfg, :on_device, false)
+            prefer_on_device? = Keyword.get(opts, :prefer_on_device, false)
+            on_device? =
+              Map.get(ai_cfg, :on_device, false) or
+                (prefer_on_device? and not Map.get(ai_cfg, :disabled, false))
 
             cat =
               resolve_local_heuristic_category(
@@ -267,19 +277,21 @@ defmodule Cennad.Triage do
     summary = build_feedback_summary(message, effective_priority, body_excerpt, clean_note)
 
     if not Map.get(config, :disabled, false) do
-      case provider.embed_text(summary, config) do
-        {:ok, vector} ->
-          _ =
-            Mail.record_triage_example(user_id, %{
-              verdict: verdict,
-              category_slug: target_cat.slug,
-              encrypted_summary: summary,
-              encrypted_embedding: vector
-            })
+      run_mutation_async_or_sync(user_id, fn ->
+        case provider.embed_text(summary, config) do
+          {:ok, vector} ->
+            _ =
+              Mail.record_triage_example(user_id, %{
+                verdict: verdict,
+                category_slug: target_cat.slug,
+                encrypted_summary: summary,
+                encrypted_embedding: vector
+              })
 
-        {:error, _} ->
-          :ok
-      end
+          {:error, _} ->
+            :ok
+        end
+      end)
     end
 
     from_addr = message.encrypted_envelope["from_address"]
@@ -1010,7 +1022,11 @@ defmodule Cennad.Triage do
   defp maybe_append_signal(list, false, _sig), do: list
 
   defp maybe_bump_or_distill_playbook(user_id, ai_overrides, true) do
-    _ = distill_user_playbook(user_id, ai_overrides)
+    run_mutation_async_or_sync(user_id, fn ->
+      _ = distill_user_playbook(user_id, ai_overrides)
+      :ok
+    end)
+
     :ok
   end
 
@@ -1020,7 +1036,10 @@ defmodule Cennad.Triage do
         new_count = pb.overrides_since_distill + 1
 
         if new_count >= @distill_threshold do
-          _ = distill_user_playbook(user_id, ai_overrides)
+          run_mutation_async_or_sync(user_id, fn ->
+            _ = distill_user_playbook(user_id, ai_overrides)
+            :ok
+          end)
         else
           pb
           |> TriagePlaybook.changeset(%{overrides_since_distill: new_count})
@@ -1029,6 +1048,15 @@ defmodule Cennad.Triage do
 
       nil ->
         :ok
+    end
+  end
+
+  defp run_mutation_async_or_sync(user_id, fun) when is_function(fun, 0) do
+    if Application.get_env(:cennad, :sync_background_mutations, false) do
+      fun.()
+    else
+      _ = Cennad.Runtime.async_in_user_tree(user_id, fun)
+      :ok
     end
   end
 

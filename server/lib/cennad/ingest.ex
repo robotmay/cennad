@@ -69,7 +69,8 @@ defmodule Cennad.Ingest do
                 effective_ai_cfg,
                 enqueue_retry?,
                 not is_backfill?,
-                cap_days
+                cap_days,
+                false
               )
 
             {:error, reason} ->
@@ -281,7 +282,8 @@ defmodule Cennad.Ingest do
          ai_cfg,
          enqueue_retry?,
          allow_move_to_junk?,
-         backfill_cap_days
+         backfill_cap_days,
+         historical_backfill?
        ) do
     uid = fetched.uid
     mime = MIME.parse(raw)
@@ -321,24 +323,39 @@ defmodule Cennad.Ingest do
       is_integer(backfill_cap_days) and backfill_cap_days > 0 and
         DateTime.diff(DateTime.utc_now(), true_date, :second) > backfill_cap_days * 86_400
 
+    prefer_on_device_backfill? =
+      historical_backfill? and Application.get_env(:cennad, :prefer_on_device_backfill, true)
+
     triage_outcome =
-      if exceeds_backfill_cap? do
-        Triage.evaluate_backfill_capped_message(
-          user_id,
-          mime,
-          prov_with_links,
-          privacy,
-          backfill_cap_days
-        )
-      else
-        Triage.evaluate_message(
-          user_id,
-          mime,
-          prov_with_links,
-          privacy,
-          ai_cfg,
-          account_context: Mail.MailAccount.formatted_triage_context(account)
-        )
+      cond do
+        prefer_on_device_backfill? ->
+          Triage.evaluate_backfill_capped_message(
+            user_id,
+            mime,
+            prov_with_links,
+            privacy,
+            backfill_cap_days,
+            prefer_on_device: true
+          )
+
+        exceeds_backfill_cap? ->
+          Triage.evaluate_backfill_capped_message(
+            user_id,
+            mime,
+            prov_with_links,
+            privacy,
+            backfill_cap_days
+          )
+
+        true ->
+          Triage.evaluate_message(
+            user_id,
+            mime,
+            prov_with_links,
+            privacy,
+            ai_cfg,
+            account_context: Mail.MailAccount.formatted_triage_context(account)
+          )
       end
 
     now = DateTime.utc_now()
@@ -520,7 +537,8 @@ defmodule Cennad.Ingest do
          ai_cfg,
          enqueue_retry?,
          allow_move_to_junk?,
-         backfill_cap_days
+         backfill_cap_days,
+         historical_backfill?
        ) do
     fetched_list
     |> Enum.filter(&is_integer(&1[:uid]))
@@ -540,7 +558,8 @@ defmodule Cennad.Ingest do
             ai_cfg,
             enqueue_retry?,
             allow_move_to_junk?,
-            backfill_cap_days
+            backfill_cap_days,
+            historical_backfill?
           )
         rescue
           exception ->
@@ -660,7 +679,8 @@ defmodule Cennad.Ingest do
                         account.ai_config || %{},
                         true,
                         false,
-                        cap_days
+                        cap_days,
+                        true
                       )
 
                     new_count = count + length(saved)

@@ -833,7 +833,7 @@ struct ReclassifyMessageSheet: View {
                         ProgressView()
                     } else {
                         Button("Save") {
-                            Task { await submitCorrection() }
+                            submitCorrection()
                         }
                         .fontWeight(.semibold)
                         .disabled(selectedCategorySlug.isEmpty)
@@ -1024,7 +1024,7 @@ struct ReclassifyMessageSheet: View {
                 Spacer()
 
                 Button("Save Changes") {
-                    Task { await submitCorrection() }
+                    submitCorrection()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -1044,27 +1044,31 @@ struct ReclassifyMessageSheet: View {
         return raw
     }
 
-    private func submitCorrection() async {
+    private func submitCorrection() {
         #if os(iOS)
         isNoteFocused = false
         #endif
-        isSubmitting = true
-        defer { isSubmitting = false }
 
         let targetCat = selectedCategory
-        let verdict = (targetCat?.moveToJunk == true || selectedCategorySlug == "quarantine") ? "junk" : "keep"
+        let targetSlug = selectedCategorySlug
+        let targetPriority = selectedPriority
+        let verdict = (targetCat?.moveToJunk == true || targetSlug == "quarantine") ? "junk" : "keep"
         let trimmedNote = explanationNote.trimmingCharacters(in: .whitespacesAndNewlines)
         let excerpt = String(message.readablePlainTextBody.prefix(320))
+        let msgId = message.id
+        let syncEngine = engine
 
-        await engine.markVerdict(
-            messageId: message.id,
-            verdict: verdict,
-            categorySlug: selectedCategorySlug,
-            userNote: trimmedNote.isEmpty ? nil : trimmedNote,
-            bodyExcerpt: excerpt,
-            priority: selectedPriority,
-            recordInGuide: true
-        )
+        Task {
+            await syncEngine.markVerdict(
+                messageId: msgId,
+                verdict: verdict,
+                categorySlug: targetSlug,
+                userNote: trimmedNote.isEmpty ? nil : trimmedNote,
+                bodyExcerpt: excerpt,
+                priority: targetPriority,
+                recordInGuide: true
+            )
+        }
         dismiss()
     }
 }

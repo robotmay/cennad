@@ -33,4 +33,6 @@ config :phoenix,
 config :cennad, Oban, testing: :manual
 config :cennad, :start_runtime_on_boot, false
 config :cennad, :allow_local_mail_endpoints, true
+config :cennad, :sync_background_mutations, true
+config :cennad, :prefer_on_device_backfill, false
 config :bcrypt_elixir, log_rounds: 4

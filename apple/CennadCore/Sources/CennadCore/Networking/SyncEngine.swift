@@ -663,6 +663,14 @@ public final class SyncEngine {
             return String(msg.readablePlainTextBody.prefix(320))
         }()
 
+        let shouldClearSelection = (verdict == "junk") || (selectedCategorySlug != nil && selectedCategorySlug != categorySlug)
+        if shouldClearSelection {
+            selectedMessageIds.remove(messageId)
+            if _singleSelectedId == messageId {
+                _singleSelectedId = nil
+            }
+        }
+
         if let token = currentToken, let client = try? makeClient() {
             try? store.applyLocalFeedback(
                 messageId: messageId,
@@ -1508,12 +1516,85 @@ public final class SyncEngine {
 
     public func markVerdictBulk(_ messageIds: [String], verdict: String, categorySlug: String) async {
         let ids = Array(Set(messageIds)).filter { !$0.isEmpty }
-        for id in ids {
-            await markVerdict(messageId: id, verdict: verdict, categorySlug: categorySlug)
-        }
-        if verdict == "junk" {
+        guard !ids.isEmpty else { return }
+
+        let shouldClearSelection = (verdict == "junk") || (selectedCategorySlug != nil && selectedCategorySlug != categorySlug)
+        if shouldClearSelection {
             selectedMessageIds.subtract(ids)
+            if let single = _singleSelectedId, ids.contains(single) {
+                _singleSelectedId = nil
+            }
         }
+
+        guard let token = currentToken, let client = try? makeClient() else {
+            for id in ids {
+                try? store.applyLocalFeedback(
+                    messageId: id,
+                    verdict: verdict,
+                    categorySlug: categorySlug,
+                    queueOffline: true
+                )
+            }
+            reloadFromLocalStore()
+            return
+        }
+
+        for id in ids {
+            try? store.applyLocalFeedback(
+                messageId: id,
+                verdict: verdict,
+                categorySlug: categorySlug,
+                queueOffline: false
+            )
+        }
+        reloadFromLocalStore()
+
+        let results = await withTaskGroup(
+            of: (String, CennadAPIClient.FeedbackResponse?).self,
+            returning: [(String, CennadAPIClient.FeedbackResponse?)].self
+        ) { group in
+            for id in ids {
+                group.addTask {
+                    let res = try? await client.submitFeedback(
+                        token: token,
+                        messageId: id,
+                        verdict: verdict,
+                        categorySlug: categorySlug
+                    )
+                    return (id, res)
+                }
+            }
+            var collected: [(String, CennadAPIClient.FeedbackResponse?)] = []
+            collected.reserveCapacity(ids.count)
+            for await item in group {
+                collected.append(item)
+            }
+            return collected
+        }
+
+        var wireMessages: [MessageWireDTO] = []
+        var maxSeq: Int64?
+        for (id, res) in results {
+            if let res {
+                if let pb = res.playbook {
+                    self.playbook = pb
+                }
+                wireMessages.append(res.message)
+                maxSeq = max(maxSeq ?? res.message.syncSeq, res.message.syncSeq)
+            } else {
+                try? store.applyLocalFeedback(
+                    messageId: id,
+                    verdict: verdict,
+                    categorySlug: categorySlug,
+                    queueOffline: true
+                )
+            }
+        }
+
+        if !wireMessages.isEmpty {
+            try? store.upsertMessagesFromWire(wireMessages, newSyncSeq: maxSeq)
+        }
+        reloadFromLocalStore()
     }
 
     public func saveDraft(_ draft: ComposeDraft) {

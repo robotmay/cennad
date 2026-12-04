@@ -940,9 +940,11 @@ defmodule CennadWeb.ApiController do
              priority: params["priority"],
              record_in_guide: params["record_in_guide"] == true
            ) do
-      # Sync upstream mailbox move on Junk or Rescue
+      # Sync upstream mailbox move on Junk or Rescue without blocking HTTP response
       if target_mailbox != msg.mailbox and msg.uid > 0 do
-        _ = Runtime.move_messages(user_id, account.id, msg.mailbox, [msg.uid], target_mailbox)
+        run_imap_mutation(user_id, fn ->
+          _ = Runtime.move_messages(user_id, account.id, msg.mailbox, [msg.uid], target_mailbox)
+        end)
       end
 
       categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
@@ -1176,11 +1178,29 @@ defmodule CennadWeb.ApiController do
     accounts_map = Mail.list_mail_accounts(user_id) |> Map.new(&{&1.id, &1})
     categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
 
-    updated_msgs =
-      Enum.flat_map(msgs, fn msg ->
+    {updated_msgs, imap_ops} =
+      Enum.reduce(msgs, {[], []}, fn msg, {acc_msgs, acc_ops} ->
         acct = Map.get(accounts_map, msg.account_id)
-        apply_single_move(user_id, msg, acct, dest)
+
+        case apply_single_move(user_id, msg, acct, dest) do
+          {moved_list, nil} -> {acc_msgs ++ moved_list, acc_ops}
+          {moved_list, op} -> {acc_msgs ++ moved_list, [op | acc_ops]}
+        end
       end)
+
+    if imap_ops != [] do
+      run_imap_mutation(user_id, fn ->
+        imap_ops
+        |> Enum.group_by(fn {op, acct_id, src, dst, _uid} -> {op, acct_id, src, dst} end, fn {_, _, _, _, uid} -> uid end)
+        |> Enum.each(fn
+          {{:expunge, acct_id, mailbox, _}, uids} ->
+            _ = Runtime.expunge_messages(user_id, acct_id, mailbox, Enum.uniq(uids))
+
+          {{:move, acct_id, src, dst}, uids} ->
+            _ = Runtime.move_messages(user_id, acct_id, src, Enum.uniq(uids), dst)
+        end)
+      end)
+    end
 
     json(conn, %{
       messages: Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
@@ -1309,16 +1329,14 @@ defmodule CennadWeb.ApiController do
 
   # Serializers & helpers
 
-  defp apply_single_move(_user_id, _msg, nil, _dest), do: []
+  defp apply_single_move(_user_id, _msg, nil, _dest), do: {[], nil}
 
   defp apply_single_move(user_id, msg, acct, "delete_permanent") do
-    if msg.uid > 0 do
-      _ = Runtime.expunge_messages(user_id, acct.id, msg.mailbox, [msg.uid])
-    end
+    imap_op = if msg.uid > 0, do: {:expunge, acct.id, msg.mailbox, nil, msg.uid}, else: nil
 
     case Mail.soft_delete_message(user_id, msg) do
-      {:ok, deleted_msg} -> [deleted_msg]
-      _ -> []
+      {:ok, deleted_msg} -> {[deleted_msg], imap_op}
+      _ -> {[], nil}
     end
   end
 
@@ -1344,15 +1362,27 @@ defmodule CennadWeb.ApiController do
           end
       end
 
-    if msg.mailbox != target_mailbox and msg.uid > 0 do
-      _ = Runtime.move_messages(user_id, acct.id, msg.mailbox, [msg.uid], target_mailbox)
-    end
+    imap_op =
+      if msg.mailbox != target_mailbox and msg.uid > 0 do
+        {:move, acct.id, msg.mailbox, target_mailbox, msg.uid}
+      else
+        nil
+      end
 
     case Mail.move_message_mailbox(user_id, msg, target_mailbox,
            record_previous_mailbox: dest == "trash"
          ) do
-      {:ok, moved_msg} -> [moved_msg]
-      _ -> []
+      {:ok, moved_msg} -> {[moved_msg], imap_op}
+      _ -> {[], nil}
+    end
+  end
+
+  defp run_imap_mutation(user_id, fun) when is_function(fun, 0) do
+    if Application.get_env(:cennad, :sync_background_mutations, false) do
+      fun.()
+    else
+      _ = Runtime.async_in_user_tree(user_id, fun)
+      :ok
     end
   end
 
