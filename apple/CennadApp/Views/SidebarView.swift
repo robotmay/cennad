@@ -79,7 +79,13 @@ struct SidebarView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .help(account.lastError ?? account.emailAddress)
+                    .help(
+                        account.lastError ?? (
+                            account.identities.isEmpty
+                                ? account.emailAddress
+                                : account.identities.map(\.email).joined(separator: ", ")
+                        )
+                    )
                     .contextMenu {
                         Button("Fetch All Server Mail") {
                             Task { try? await engine.triggerAccountBackfill(accountId: account.id) }

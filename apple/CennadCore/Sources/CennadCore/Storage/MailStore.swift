@@ -285,6 +285,12 @@ public final class MailStore: Sendable {
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_cached_attachments_lru ON cached_attachments(lastAccessedAt ASC)")
         }
 
+        migrator.registerMigration("v9_account_identities") { db in
+            try db.alter(table: "mail_accounts") { t in
+                t.add(column: "identities", .text).notNull().defaults(to: "[]")
+            }
+        }
+
         return migrator
     }
 

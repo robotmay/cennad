@@ -471,6 +471,7 @@ defmodule Cennad.Ingest do
       "to" => Enum.map(env.to, &stringify_map/1),
       "cc" => Enum.map(env.cc, &stringify_map/1),
       "reply_to" => Enum.map(env.reply_to, &stringify_map/1),
+      "delivered_to" => Map.get(env, :delivered_to, []),
       "return_path" => env.return_path,
       "date_raw" => env.date_raw,
       "preview" => env.preview

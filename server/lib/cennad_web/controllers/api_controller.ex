@@ -370,6 +370,7 @@ defmodule CennadWeb.ApiController do
           junk_mailbox: params["junk_mailbox"] || "Junk",
           sent_mailbox: params["sent_mailbox"] || "Sent",
           ai_config: %{},
+          identities: params["identities"] || [],
           status: "active",
           last_error: nil,
           encrypted_credentials: %{
@@ -423,25 +424,42 @@ defmodule CennadWeb.ApiController do
           _ -> existing.encrypted_credentials["password"]
         end
 
+      password_changed? = is_binary(params["password"]) and params["password"] != ""
+
+      connection_changed? =
+        imap_host != existing.imap_host or imap_port != existing.imap_port or
+          smtp_host != existing.smtp_host or smtp_port != existing.smtp_port or
+          username != (existing.encrypted_credentials["username"] || "") or
+          password_changed? or existing.status == "error"
+
       verify_update =
-        with :ok <-
-               map_mail_endpoint_error(
-                 ImageProxy.validate_mail_endpoint(imap_host, imap_port, [993, 143]),
-                 "IMAP",
-                 imap_port
-               ),
-             :ok <-
-               map_mail_endpoint_error(
-                 ImageProxy.validate_mail_endpoint(smtp_host, smtp_port, [465, 587]),
-                 "SMTP",
-                 smtp_port
-               ) do
-          Cennad.IMAP.Client.verify_credentials(
-            host: imap_host,
-            port: imap_port,
-            username: username,
-            password: password
-          )
+        if connection_changed? do
+          with :ok <-
+                 map_mail_endpoint_error(
+                   ImageProxy.validate_mail_endpoint(imap_host, imap_port, [993, 143]),
+                   "IMAP",
+                   imap_port
+                 ),
+               :ok <-
+                 map_mail_endpoint_error(
+                   ImageProxy.validate_mail_endpoint(smtp_host, smtp_port, [465, 587]),
+                   "SMTP",
+                   smtp_port
+                 ) do
+            if params["skip_verify"] == true and
+                 Application.get_env(:cennad, :allow_local_mail_endpoints, false) do
+              {:ok, %{}}
+            else
+              Cennad.IMAP.Client.verify_credentials(
+                host: imap_host,
+                port: imap_port,
+                username: username,
+                password: password
+              )
+            end
+          end
+        else
+          {:ok, %{}}
         end
 
       case verify_update do
@@ -451,7 +469,16 @@ defmodule CennadWeb.ApiController do
           |> json(%{error: human_error})
 
         {:ok, _info} ->
-          Runtime.stop_account(user_id, account_id)
+          if connection_changed? do
+            Runtime.stop_account(user_id, account_id)
+          end
+
+          identities =
+            if Map.has_key?(params, "identities") do
+              params["identities"] || []
+            else
+              existing.identities || []
+            end
 
           attrs = %{
             label: params["label"] || existing.label,
@@ -460,6 +487,7 @@ defmodule CennadWeb.ApiController do
             imap_port: imap_port,
             smtp_host: smtp_host,
             smtp_port: smtp_port,
+            identities: identities,
             status: "active",
             last_error: nil,
             encrypted_credentials: %{
@@ -470,7 +498,8 @@ defmodule CennadWeb.ApiController do
 
           case Mail.update_mail_account(user_id, account_id, attrs) do
             {:ok, updated} ->
-              if Application.get_env(:cennad, :start_runtime_on_boot, true) do
+              if connection_changed? and
+                   Application.get_env(:cennad, :start_runtime_on_boot, true) do
                 _ =
                   Runtime.ensure_account_started(user_id, updated,
                     on_new_uids: &Ingest.process_new_uids/1
@@ -886,6 +915,11 @@ defmodule CennadWeb.ApiController do
       {:error, :account_not_found} ->
         conn |> put_status(:not_found) |> json(%{error: "account_not_found"})
 
+      {:error, :unauthorized_sender_identity} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "Selected sender address is not configured for this account."})
+
       {:error, reason} ->
         conn |> put_status(:unprocessable_entity) |> json(%{error: inspect(reason)})
     end
@@ -1262,7 +1296,8 @@ defmodule CennadWeb.ApiController do
       junk_mailbox: acc.junk_mailbox,
       sent_mailbox: acc.sent_mailbox,
       archive_mailbox: acc.archive_mailbox,
-      trash_mailbox: acc.trash_mailbox
+      trash_mailbox: acc.trash_mailbox,
+      identities: acc.identities || []
     }
   end
 

@@ -118,6 +118,10 @@ struct MailAccountFormSheet: View {
     @State private var imapPort: Int = 993
     @State private var smtpHost: String = ""
     @State private var smtpPort: Int = 465
+    @State private var identities: [MailIdentity] = []
+    @State private var newIdentityDisplayName: String = ""
+    @State private var newIdentityEmail: String = ""
+    @State private var newIdentitySignature: String = ""
     @State private var busy: Bool = false
     @State private var errorMessage: String?
 
@@ -153,8 +157,8 @@ struct MailAccountFormSheet: View {
                     TextField("Account Name", text: $label, prompt: Text("e.g. Personal, Work"))
                 }
 
-                Section("Credentials") {
-                    TextField("IMAP Email", text: $imapEmail, prompt: Text("you@example.com"))
+                Section("IMAP / SMTP Login") {
+                    TextField("Login Email", text: $imapEmail, prompt: Text("you@example.com"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -187,6 +191,79 @@ struct MailAccountFormSheet: View {
                         #endif
 
                     TextField("SMTP Port", value: $smtpPort, format: .number)
+                }
+
+                Section {
+                    ForEach(identities) { ident in
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(ident.formattedLabel)
+                                        .font(.system(size: 13.5, weight: .medium))
+                                    if ident.isDefault {
+                                        Text("Default")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Color.green.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                                if let sig = ident.signature?.trimmingCharacters(in: .whitespacesAndNewlines), !sig.isEmpty {
+                                    Text("Signature: \(sig.replacingOccurrences(of: "\n", with: " "))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            if !ident.isDefault {
+                                Button("Set Default") {
+                                    identities = identities.map { item in
+                                        var copy = item
+                                        copy.isDefault = (item.id == ident.id)
+                                        return copy
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
+                            Button(role: .destructive) {
+                                identities.removeAll(where: { $0.id == ident.id })
+                                if !identities.isEmpty && !identities.contains(where: \.isDefault) {
+                                    identities[0].isDefault = true
+                                }
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.red)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("Display Name (optional)", text: $newIdentityDisplayName, prompt: Text("e.g. Cameras Etc"))
+                        TextField("Sending / Receiving Email", text: $newIdentityEmail, prompt: Text("e.g. shop@retaildemo.example"))
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.emailAddress)
+                            #endif
+                            .onSubmit { addIdentityFromDraft() }
+                        TextField("Custom Signature (optional)", text: $newIdentitySignature, prompt: Text("Overrides global signature for this identity"), axis: .vertical)
+                            .lineLimit(1...3)
+                        HStack {
+                            Spacer()
+                            Button("Add Identity") {
+                                addIdentityFromDraft()
+                            }
+                            .disabled(!canAddIdentity)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("Identities (Sending & Receiving)")
+                } footer: {
+                    Text("Separate from your IMAP/SMTP login. Replies automatically match the identity that received the original email.")
                 }
 
                 if let errorMessage {
@@ -261,7 +338,32 @@ struct MailAccountFormSheet: View {
         imapPort = acc.imapPort
         smtpHost = acc.smtpHost
         smtpPort = acc.smtpPort
+        identities = acc.identities
         errorMessage = acc.lastError
+    }
+
+    private var canAddIdentity: Bool {
+        let email = newIdentityEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return email.contains("@") && email.contains(".") && !identities.contains(where: { $0.email.lowercased() == email })
+    }
+
+    private func addIdentityFromDraft() {
+        let email = newIdentityEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard email.contains("@"), email.contains("."), !identities.contains(where: { $0.email.lowercased() == email }) else {
+            return
+        }
+        let name = newIdentityDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sigTrimmed = newIdentitySignature.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newIdent = MailIdentity(
+            displayName: name,
+            email: email,
+            signature: sigTrimmed.isEmpty ? nil : newIdentitySignature,
+            isDefault: identities.isEmpty
+        )
+        identities.append(newIdent)
+        newIdentityDisplayName = ""
+        newIdentityEmail = ""
+        newIdentitySignature = ""
     }
 
     private func saveAccount() async {
@@ -278,7 +380,8 @@ struct MailAccountFormSheet: View {
             smtpHost: smtpHost.trimmingCharacters(in: .whitespaces),
             smtpPort: smtpPort,
             username: cleanEmail,
-            password: imapPassword
+            password: imapPassword,
+            identities: identities
         )
 
         do {

@@ -136,6 +136,17 @@ public final class SyncEngine {
         OnDeviceTriageClassifier.currentAvailability()
     }
 
+    public var allMyEmailAddresses: Set<String> {
+        accounts.reduce(into: Set<String>()) { acc, record in
+            acc.formUnion(record.allEmailAddresses)
+        }
+    }
+
+    public var defaultSenderAccountAndIdentity: (account: MailAccountRecord, identity: MailIdentity)? {
+        guard let first = accounts.first else { return nil }
+        return (first, first.defaultIdentity)
+    }
+
     public static var defaultLocalSyncWindowLimit: Int {
         #if os(iOS)
         return 500

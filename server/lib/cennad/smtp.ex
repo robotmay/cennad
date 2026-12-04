@@ -18,7 +18,8 @@ defmodule Cennad.SMTP do
         (&default_smtp_send/4)
 
     with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, account_id),
-         :ok <- validate_addr_spec(account.email_address),
+         {:ok, sender} <- Mail.MailAccount.resolve_sender_identity(account, attrs),
+         :ok <- validate_addr_spec(sender.email),
          :ok <-
            ImageProxy.validate_mail_endpoint(account.smtp_host, account.smtp_port, [465, 587]),
          {:ok, to_addrs} when to_addrs != [] <-
@@ -31,8 +32,9 @@ defmodule Cennad.SMTP do
            decode_outbound_attachments(attrs[:attachments] || attrs["attachments"] || []),
          {:ok, raw_rfc5322, msg_id} <-
            MIME.encode_outbound(%{
-             from_address: account.email_address,
-             from_name: account.label,
+             from_address: sender.email,
+             from_name: sender.display_name,
+             reply_to: sender.reply_to,
              to: to_addrs,
              cc: cc_addrs,
              subject: attrs[:subject] || attrs["subject"] || "",
@@ -43,7 +45,7 @@ defmodule Cennad.SMTP do
              attachments: decoded_atts
            }),
          all_rcpts = Enum.uniq(to_addrs ++ cc_addrs ++ bcc_addrs),
-         :ok <- smtp_sender.(account, account.email_address, all_rcpts, raw_rfc5322) do
+         :ok <- smtp_sender.(account, sender.email, all_rcpts, raw_rfc5322) do
       # Best-effort APPEND to upstream Sent folder if account runtime is active
       _ =
         Runtime.append_message(user_id, account.id, account.sent_mailbox, ["\\Seen"], raw_rfc5322)

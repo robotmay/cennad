@@ -21,6 +21,57 @@ public struct CennadUser: Codable, Sendable, Equatable {
     }
 }
 
+public struct MailIdentity: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String
+    public var displayName: String
+    public var email: String
+    public var replyTo: String?
+    public var signature: String?
+    public var isDefault: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName = "display_name"
+        case email
+        case replyTo = "reply_to"
+        case signature
+        case isDefault = "is_default"
+    }
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        displayName: String = "",
+        email: String,
+        replyTo: String? = nil,
+        signature: String? = nil,
+        isDefault: Bool = false
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.email = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.replyTo = replyTo?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.signature = signature
+        self.isDefault = isDefault
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString.lowercased()
+        self.displayName = (try? c.decodeIfPresent(String.self, forKey: .displayName)) ?? ""
+        self.email = ((try? c.decode(String.self, forKey: .email)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        self.replyTo = try? c.decodeIfPresent(String.self, forKey: .replyTo)
+        self.signature = try? c.decodeIfPresent(String.self, forKey: .signature)
+        self.isDefault = (try? c.decodeIfPresent(Bool.self, forKey: .isDefault)) ?? false
+    }
+
+    public var formattedLabel: String {
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? email : "\(name) <\(email)>"
+    }
+}
+
 public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "mail_accounts"
 
@@ -37,6 +88,7 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
     public var backfillPendingCount: Int
     public var junkMailbox: String
     public var sentMailbox: String
+    public var identities: [MailIdentity]
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -52,6 +104,7 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         case backfillPendingCount = "backfill_pending_count"
         case junkMailbox = "junk_mailbox"
         case sentMailbox = "sent_mailbox"
+        case identities
     }
 
     public init(
@@ -67,7 +120,8 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         backfillStatus: String = "none",
         backfillPendingCount: Int = 0,
         junkMailbox: String = "Junk",
-        sentMailbox: String = "Sent"
+        sentMailbox: String = "Sent",
+        identities: [MailIdentity] = []
     ) {
         self.id = id
         self.label = label
@@ -82,6 +136,7 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         self.backfillPendingCount = backfillPendingCount
         self.junkMailbox = junkMailbox
         self.sentMailbox = sentMailbox
+        self.identities = identities
     }
 
     public init(from decoder: any Decoder) throws {
@@ -99,6 +154,34 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         self.backfillPendingCount = (try? c.decodeIfPresent(Int.self, forKey: .backfillPendingCount)) ?? 0
         self.junkMailbox = (try? c.decodeIfPresent(String.self, forKey: .junkMailbox)) ?? "Junk"
         self.sentMailbox = (try? c.decodeIfPresent(String.self, forKey: .sentMailbox)) ?? "Sent"
+        self.identities = (try? c.decodeIfPresent([MailIdentity].self, forKey: .identities)) ?? []
+    }
+
+    public var effectiveIdentities: [MailIdentity] {
+        if !identities.isEmpty {
+            return identities
+        }
+        return [
+            MailIdentity(
+                id: "login-\(id)",
+                displayName: label,
+                email: emailAddress,
+                isDefault: true
+            )
+        ]
+    }
+
+    public var defaultIdentity: MailIdentity {
+        effectiveIdentities.first(where: \.isDefault) ?? effectiveIdentities[0]
+    }
+
+    public var allEmailAddresses: Set<String> {
+        var set: Set<String> = [emailAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+        for ident in identities {
+            let e = ident.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !e.isEmpty { set.insert(e) }
+        }
+        return set
     }
 }
 
@@ -174,6 +257,7 @@ public struct MessageEnvelope: Codable, Sendable, Equatable {
     public var to: [EmailAddressEntry]
     public var cc: [EmailAddressEntry]
     public var replyTo: [EmailAddressEntry]
+    public var deliveredTo: [String]
     public var returnPath: String?
     public var dateRaw: String?
     public var preview: String?
@@ -186,6 +270,7 @@ public struct MessageEnvelope: Codable, Sendable, Equatable {
         case to
         case cc
         case replyTo = "reply_to"
+        case deliveredTo = "delivered_to"
         case returnPath = "return_path"
         case dateRaw = "date_raw"
         case preview
@@ -199,6 +284,7 @@ public struct MessageEnvelope: Codable, Sendable, Equatable {
         to: [EmailAddressEntry] = [],
         cc: [EmailAddressEntry] = [],
         replyTo: [EmailAddressEntry] = [],
+        deliveredTo: [String] = [],
         returnPath: String? = nil,
         dateRaw: String? = nil,
         preview: String? = nil
@@ -210,9 +296,25 @@ public struct MessageEnvelope: Codable, Sendable, Equatable {
         self.to = to
         self.cc = cc
         self.replyTo = replyTo
+        self.deliveredTo = deliveredTo
         self.returnPath = returnPath
         self.dateRaw = dateRaw
         self.preview = preview
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.subject = (try? c.decode(String.self, forKey: .subject)) ?? ""
+        self.fromName = try? c.decodeIfPresent(String.self, forKey: .fromName)
+        self.fromAddress = (try? c.decode(String.self, forKey: .fromAddress)) ?? ""
+        self.fromDomain = try? c.decodeIfPresent(String.self, forKey: .fromDomain)
+        self.to = (try? c.decodeIfPresent([EmailAddressEntry].self, forKey: .to)) ?? []
+        self.cc = (try? c.decodeIfPresent([EmailAddressEntry].self, forKey: .cc)) ?? []
+        self.replyTo = (try? c.decodeIfPresent([EmailAddressEntry].self, forKey: .replyTo)) ?? []
+        self.deliveredTo = (try? c.decodeIfPresent([String].self, forKey: .deliveredTo)) ?? []
+        self.returnPath = try? c.decodeIfPresent(String.self, forKey: .returnPath)
+        self.dateRaw = try? c.decodeIfPresent(String.self, forKey: .dateRaw)
+        self.preview = try? c.decodeIfPresent(String.self, forKey: .preview)
     }
 }
 
@@ -1090,9 +1192,22 @@ public struct SyncedPreferencesDTO: Codable, Sendable, Equatable {
 
 // MARK: - Compose Window Draft Model
 
+public struct ResolvedSenderIdentity: Sendable, Equatable {
+    public let accountId: String
+    public let identity: MailIdentity
+
+    public init(accountId: String, identity: MailIdentity) {
+        self.accountId = accountId
+        self.identity = identity
+    }
+}
+
 public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
     public var id: UUID
     public var accountId: String?
+    public var identityId: String?
+    public var fromAddress: String?
+    public var fromName: String?
     public var toRecipients: [String]
     public var ccRecipients: [String]
     public var bccRecipients: [String]
@@ -1105,6 +1220,9 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
     public init(
         id: UUID = UUID(),
         accountId: String? = nil,
+        identityId: String? = nil,
+        fromAddress: String? = nil,
+        fromName: String? = nil,
         toRecipients: [String] = [],
         ccRecipients: [String] = [],
         bccRecipients: [String] = [],
@@ -1116,6 +1234,9 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
     ) {
         self.id = id
         self.accountId = accountId
+        self.identityId = identityId
+        self.fromAddress = fromAddress
+        self.fromName = fromName
         self.toRecipients = toRecipients
         self.ccRecipients = ccRecipients
         self.bccRecipients = bccRecipients
@@ -1126,11 +1247,112 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
         self.isReply = isReply
     }
 
-    public static func newMessage(defaultAccountId: String? = nil) -> ComposeDraft {
-        ComposeDraft(accountId: defaultAccountId, isReply: false)
+    public static func stripSubaddress(_ email: String) -> String {
+        let lower = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let parts = lower.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return lower }
+        let local = parts[0]
+        let domain = parts[1]
+        if let plusIdx = local.firstIndex(of: "+") {
+            return "\(local[..<plusIdx])@\(domain)"
+        }
+        return lower
     }
 
-    public static func reply(to message: StoredMessage, includeQuote: Bool = true) -> ComposeDraft {
+    public static func resolveReplySender(
+        for message: StoredMessage,
+        accounts: [MailAccountRecord]
+    ) -> ResolvedSenderIdentity? {
+        guard !accounts.isEmpty else { return nil }
+        let parentAccount = accounts.first(where: { $0.id == message.accountId })
+        let otherAccounts = accounts.filter { $0.id != message.accountId }
+
+        var candidates: [String] = []
+        var seenCandidates: Set<String> = []
+        func appendCandidate(_ raw: String?) {
+            guard let raw else { return }
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !clean.isEmpty && seenCandidates.insert(clean).inserted {
+                candidates.append(clean)
+            }
+        }
+
+        let isSentFolder = message.mailbox.lowercased() == "sent"
+            || (parentAccount?.sentMailbox.lowercased() == message.mailbox.lowercased())
+        if isSentFolder {
+            appendCandidate(message.fromAddress)
+        }
+        if let env = message.envelope {
+            for entry in env.to { appendCandidate(entry.address) }
+            for entry in env.cc { appendCandidate(entry.address) }
+            for addr in env.deliveredTo { appendCandidate(addr) }
+        }
+
+        func firstMatch(in searchAccounts: [MailAccountRecord], configuredOnly: Bool) -> ResolvedSenderIdentity? {
+            // Pass A: exact lowercased email match
+            for candidate in candidates {
+                for acc in searchAccounts {
+                    let pool = configuredOnly ? acc.identities : acc.effectiveIdentities
+                    if let matched = pool.first(where: { $0.email.lowercased() == candidate }) {
+                        return ResolvedSenderIdentity(accountId: acc.id, identity: matched)
+                    }
+                }
+            }
+            // Pass B: +tag subaddress match
+            for candidate in candidates {
+                let stripped = stripSubaddress(candidate)
+                for acc in searchAccounts {
+                    let pool = configuredOnly ? acc.identities : acc.effectiveIdentities
+                    if let matched = pool.first(where: { stripSubaddress($0.email) == stripped }) {
+                        return ResolvedSenderIdentity(accountId: acc.id, identity: matched)
+                    }
+                }
+            }
+            return nil
+        }
+
+        if let parent = parentAccount,
+           let match = firstMatch(in: [parent], configuredOnly: true) {
+            return match
+        }
+        if let match = firstMatch(in: otherAccounts, configuredOnly: true) {
+            return match
+        }
+        if let parent = parentAccount,
+           let match = firstMatch(in: [parent], configuredOnly: false) {
+            return match
+        }
+        if let match = firstMatch(in: otherAccounts, configuredOnly: false) {
+            return match
+        }
+
+        if let parent = parentAccount {
+            return ResolvedSenderIdentity(accountId: parent.id, identity: parent.defaultIdentity)
+        }
+        if let first = accounts.first {
+            return ResolvedSenderIdentity(accountId: first.id, identity: first.defaultIdentity)
+        }
+        return nil
+    }
+
+    public static func newMessage(
+        defaultAccountId: String? = nil,
+        identity: MailIdentity? = nil
+    ) -> ComposeDraft {
+        ComposeDraft(
+            accountId: defaultAccountId,
+            identityId: identity?.id,
+            fromAddress: identity?.email,
+            fromName: identity?.displayName,
+            isReply: false
+        )
+    }
+
+    public static func reply(
+        to message: StoredMessage,
+        accounts: [MailAccountRecord] = [],
+        includeQuote: Bool = true
+    ) -> ComposeDraft {
         let replyAddr: String = {
             if let rt = message.envelope?.replyTo.first?.address, !rt.isEmpty {
                 return rt
@@ -1158,8 +1380,13 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
             replyBody = ""
         }
 
+        let resolved = resolveReplySender(for: message, accounts: accounts)
+
         return ComposeDraft(
-            accountId: message.accountId,
+            accountId: resolved?.accountId ?? message.accountId,
+            identityId: resolved?.identity.id,
+            fromAddress: resolved?.identity.email,
+            fromName: resolved?.identity.displayName,
             toRecipients: [replyAddr],
             subject: replySubject,
             bodyText: replyBody,
@@ -1172,17 +1399,24 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
     public static func replyAll(
         to message: StoredMessage,
         myAddresses: Set<String> = [],
+        accounts: [MailAccountRecord] = [],
         includeQuote: Bool = true
     ) -> ComposeDraft {
-        var draft = reply(to: message, includeQuote: includeQuote)
-        let excluded = Set(myAddresses.map { $0.lowercased() } + draft.toRecipients.map { $0.lowercased() })
+        var draft = reply(to: message, accounts: accounts, includeQuote: includeQuote)
+        var allOwnAddresses = Set(myAddresses.map { $0.lowercased() })
+        for acc in accounts {
+            allOwnAddresses.formUnion(acc.allEmailAddresses)
+        }
+        let ownStripped = Set(allOwnAddresses.map { stripSubaddress($0) })
+        let excluded = allOwnAddresses.union(Set(draft.toRecipients.map { $0.lowercased() }))
         var extras: [String] = []
         var seen = excluded
 
         if let env = message.envelope {
             for entry in env.to + env.cc {
                 let norm = entry.address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if !norm.isEmpty && seen.insert(norm).inserted {
+                let stripped = stripSubaddress(norm)
+                if !norm.isEmpty && !ownStripped.contains(stripped) && seen.insert(norm).inserted {
                     extras.append(entry.address)
                 }
             }
@@ -1191,7 +1425,10 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
         return draft
     }
 
-    public static func forward(of message: StoredMessage) -> ComposeDraft {
+    public static func forward(
+        of message: StoredMessage,
+        accounts: [MailAccountRecord] = []
+    ) -> ComposeDraft {
         let baseSubject = message.cleanSubject
         let fwdSubject: String = {
             let lower = baseSubject.lowercased()
@@ -1218,8 +1455,13 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
         .compactMap { $0 }
         .joined(separator: "\n")
 
+        let resolved = resolveReplySender(for: message, accounts: accounts)
+
         return ComposeDraft(
-            accountId: message.accountId,
+            accountId: resolved?.accountId ?? message.accountId,
+            identityId: resolved?.identity.id,
+            fromAddress: resolved?.identity.email,
+            fromName: resolved?.identity.displayName,
             subject: fwdSubject,
             bodyText: "\n\n\(headerBlock)",
             isReply: true
@@ -1251,6 +1493,9 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
 // MARK: - Synced Drafts, Contact Autocomplete & Device Sessions
 
 public struct DraftPayloadDTO: Codable, Sendable, Equatable {
+    public var identityId: String?
+    public var fromAddress: String?
+    public var fromName: String?
     public var to: [String]
     public var cc: [String]
     public var bcc: [String]
@@ -1261,6 +1506,9 @@ public struct DraftPayloadDTO: Codable, Sendable, Equatable {
     public var isReply: Bool
 
     enum CodingKeys: String, CodingKey {
+        case identityId = "identity_id"
+        case fromAddress = "from_address"
+        case fromName = "from_name"
         case to, cc, bcc, subject
         case bodyText = "body_text"
         case inReplyTo = "in_reply_to"
@@ -1269,6 +1517,9 @@ public struct DraftPayloadDTO: Codable, Sendable, Equatable {
     }
 
     public init(from draft: ComposeDraft) {
+        self.identityId = draft.identityId
+        self.fromAddress = draft.fromAddress
+        self.fromName = draft.fromName
         self.to = draft.toRecipients
         self.cc = draft.ccRecipients
         self.bcc = draft.bccRecipients
@@ -1281,6 +1532,9 @@ public struct DraftPayloadDTO: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.identityId = try? c.decodeIfPresent(String.self, forKey: .identityId)
+        self.fromAddress = try? c.decodeIfPresent(String.self, forKey: .fromAddress)
+        self.fromName = try? c.decodeIfPresent(String.self, forKey: .fromName)
         self.to = (try? c.decode([String].self, forKey: .to)) ?? []
         self.cc = (try? c.decode([String].self, forKey: .cc)) ?? []
         self.bcc = (try? c.decode([String].self, forKey: .bcc)) ?? []
@@ -1312,6 +1566,9 @@ public struct ServerDraftDTO: Codable, Sendable, Equatable, Identifiable {
         return ComposeDraft(
             id: uuid,
             accountId: accountId,
+            identityId: payload.identityId,
+            fromAddress: payload.fromAddress,
+            fromName: payload.fromName,
             toRecipients: payload.to,
             ccRecipients: payload.cc,
             bccRecipients: payload.bcc,

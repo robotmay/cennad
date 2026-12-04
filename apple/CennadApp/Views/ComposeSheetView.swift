@@ -32,6 +32,11 @@ public struct ComposeMessageView: View {
     @FocusState private var focusedField: ComposeFocusField?
 
     @State private var selectedAccountId: String = ""
+    @State private var selectedIdentityId: String? = nil
+    @State private var selectedFromAddress: String = ""
+    @State private var selectedFromName: String = ""
+    @State private var selectedSenderKey: String = ""
+    @State private var activeSignatureApplied: String = ""
     @State private var toTokens: [String] = []
     @State private var toInput: String = ""
     @State private var ccTokens: [String] = []
@@ -55,6 +60,30 @@ public struct ComposeMessageView: View {
     public init(engine: SyncEngine, draft: ComposeDraft) {
         self.engine = engine
         self.initialDraft = draft
+    }
+
+    private struct SenderOption: Identifiable, Hashable {
+        let accountId: String
+        let identity: MailIdentity
+        var id: String { "\(accountId)|\(identity.email.lowercased())" }
+    }
+
+    private var senderOptions: [SenderOption] {
+        engine.accounts.flatMap { acc in
+            acc.effectiveIdentities.map { SenderOption(accountId: acc.id, identity: $0) }
+        }
+    }
+
+    private var selectedSenderOption: SenderOption? {
+        senderOptions.first(where: { $0.id == selectedSenderKey })
+    }
+
+    private var effectiveSignature: String {
+        if let customSig = selectedSenderOption?.identity.signature?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customSig.isEmpty {
+            return selectedSenderOption?.identity.signature ?? customSig
+        }
+        return engine.defaultSignature
     }
 
     private var windowTitle: String {
@@ -164,15 +193,18 @@ public struct ComposeMessageView: View {
                             .font(.system(size: 13))
                             .foregroundStyle(.red)
                     } else {
-                        Picker("From", selection: $selectedAccountId) {
-                            ForEach(engine.accounts) { acc in
-                                Text("\(acc.label) — \(acc.emailAddress)").tag(acc.id)
+                        Picker("From", selection: $selectedSenderKey) {
+                            ForEach(senderOptions) { opt in
+                                Text(opt.identity.formattedLabel).tag(opt.id)
                             }
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
                         .buttonStyle(.borderless)
                         .fixedSize()
+                        .onChange(of: selectedSenderKey) { _, newKey in
+                            applySenderSelection(key: newKey)
+                        }
                     }
                     Spacer()
                 }
@@ -377,14 +409,35 @@ public struct ComposeMessageView: View {
         guard !didHydrateDraft else { return }
         didHydrateDraft = true
 
-        selectedAccountId = initialDraft.accountId ?? engine.accounts.first?.id ?? ""
+        let targetAccount = engine.accounts.first(where: { $0.id == initialDraft.accountId }) ?? engine.accounts.first
+        let targetIdentity: MailIdentity? = {
+            guard let acc = targetAccount else { return nil }
+            if let idId = initialDraft.identityId,
+               let match = acc.effectiveIdentities.first(where: { $0.id == idId }) {
+                return match
+            }
+            if let addr = initialDraft.fromAddress?.lowercased(),
+               let match = acc.effectiveIdentities.first(where: { $0.email.lowercased() == addr }) {
+                return match
+            }
+            return acc.defaultIdentity
+        }()
+
+        selectedAccountId = targetAccount?.id ?? ""
+        selectedIdentityId = targetIdentity?.id
+        selectedFromAddress = targetIdentity?.email ?? targetAccount?.emailAddress ?? ""
+        selectedFromName = targetIdentity?.displayName ?? targetAccount?.label ?? ""
+        if let accId = targetAccount?.id, !selectedFromAddress.isEmpty {
+            selectedSenderKey = "\(accId)|\(selectedFromAddress.lowercased())"
+        }
+
         toTokens = initialDraft.toRecipients
         ccTokens = initialDraft.ccRecipients
         bccTokens = initialDraft.bccRecipients
         showCcBcc = !initialDraft.ccRecipients.isEmpty || !initialDraft.bccRecipients.isEmpty
         subject = initialDraft.subject
 
-        let rawSig = engine.defaultSignature
+        let rawSig = effectiveSignature
         let trimmedSig = rawSig.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedSig.isEmpty || initialDraft.bodyText.contains(trimmedSig) {
             bodyText = initialDraft.bodyText
@@ -393,6 +446,7 @@ public struct ComposeMessageView: View {
         } else {
             bodyText = "\n\n\(rawSig)\(initialDraft.bodyText)"
         }
+        activeSignatureApplied = rawSig
 
         DispatchQueue.main.async {
             if initialDraft.isReply && !initialDraft.toRecipients.isEmpty {
@@ -404,10 +458,38 @@ public struct ComposeMessageView: View {
         }
     }
 
+    private func applySenderSelection(key: String) {
+        guard let opt = senderOptions.first(where: { $0.id == key }) else { return }
+        let oldSig = activeSignatureApplied
+        selectedAccountId = opt.accountId
+        selectedIdentityId = opt.identity.id.hasPrefix("login-") ? nil : opt.identity.id
+        selectedFromAddress = opt.identity.email
+        selectedFromName = opt.identity.displayName
+
+        let newSig = effectiveSignature
+        if oldSig != newSig {
+            let trimmedOld = oldSig.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedNew = newSig.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedOld.isEmpty, let range = bodyText.range(of: oldSig) {
+                bodyText.replaceSubrange(range, with: newSig)
+            } else if trimmedOld.isEmpty && !trimmedNew.isEmpty && !bodyText.contains(trimmedNew) {
+                if bodyText.isEmpty {
+                    bodyText = "\n\n\(newSig)"
+                } else {
+                    bodyText = "\n\n\(newSig)\(bodyText)"
+                }
+            }
+            activeSignatureApplied = newSig
+        }
+    }
+
     private func buildCurrentDraft() -> ComposeDraft {
         ComposeDraft(
             id: initialDraft.id,
             accountId: selectedAccountId.isEmpty ? nil : selectedAccountId,
+            identityId: selectedIdentityId,
+            fromAddress: selectedFromAddress.isEmpty ? nil : selectedFromAddress,
+            fromName: selectedFromName.isEmpty ? nil : selectedFromName,
             toRecipients: toTokens + ComposeDraft.parseRecipientTokens(toInput),
             ccRecipients: ccTokens + ComposeDraft.parseRecipientTokens(ccInput),
             bccRecipients: bccTokens + ComposeDraft.parseRecipientTokens(bccInput),
@@ -432,7 +514,7 @@ public struct ComposeMessageView: View {
     private func flushAutoSaveDraft() {
         guard !didDiscardOrSend else { return }
         let snapshot = buildCurrentDraft()
-        if snapshot.isMeaningfullyNonEmpty(ignoringSignature: engine.defaultSignature) {
+        if snapshot.isMeaningfullyNonEmpty(ignoringSignature: effectiveSignature) {
             engine.saveDraft(snapshot)
         }
     }
@@ -488,6 +570,9 @@ public struct ComposeMessageView: View {
 
         let payload = CennadAPIClient.SendEmailPayload(
             accountId: selectedAccountId,
+            identityId: selectedIdentityId,
+            fromAddress: selectedFromAddress.isEmpty ? nil : selectedFromAddress,
+            fromName: selectedFromName.isEmpty ? nil : selectedFromName,
             to: toTokens,
             cc: ccTokens,
             bcc: bccTokens,

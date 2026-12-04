@@ -94,7 +94,8 @@ public struct RootSplitView: View {
                             destinationBinding.wrappedValue = .triageStudio
                         },
                         onComposeNew: {
-                            triggerCompose(.newMessage(defaultAccountId: engine.accounts.first?.id))
+                            let def = engine.defaultSenderAccountAndIdentity
+                            triggerCompose(.newMessage(defaultAccountId: def?.account.id, identity: def?.identity))
                         }
                     )
                     .navigationSplitViewColumnWidth(min: 235, ideal: 260, max: 320)
@@ -150,10 +151,9 @@ public struct RootSplitView: View {
                                     onReply: { msg in
                                         let quote = engine.quoteOriginalOnReply
                                         if engine.defaultReplyMode == "all" {
-                                            let myAddrs = Set(engine.accounts.map { $0.emailAddress.lowercased() })
-                                            triggerCompose(.replyAll(to: msg, myAddresses: myAddrs, includeQuote: quote))
+                                            triggerCompose(.replyAll(to: msg, myAddresses: engine.allMyEmailAddresses, accounts: engine.accounts, includeQuote: quote))
                                         } else {
-                                            triggerCompose(.reply(to: msg, includeQuote: quote))
+                                            triggerCompose(.reply(to: msg, accounts: engine.accounts, includeQuote: quote))
                                         }
                                     },
                                     onReclassify: { msg in

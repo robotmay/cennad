@@ -417,6 +417,7 @@ public final class CennadAPIClient: Sendable {
         public let smtpPort: Int
         public let username: String
         public let password: String
+        public let identities: [MailIdentity]?
 
         enum CodingKeys: String, CodingKey {
             case label
@@ -427,6 +428,7 @@ public final class CennadAPIClient: Sendable {
             case smtpPort = "smtp_port"
             case username
             case password
+            case identities
         }
 
         public init(
@@ -437,7 +439,8 @@ public final class CennadAPIClient: Sendable {
             smtpHost: String,
             smtpPort: Int = 465,
             username: String,
-            password: String
+            password: String,
+            identities: [MailIdentity]? = nil
         ) {
             self.label = label
             self.emailAddress = emailAddress
@@ -447,6 +450,7 @@ public final class CennadAPIClient: Sendable {
             self.smtpPort = smtpPort
             self.username = username
             self.password = password
+            self.identities = identities
         }
     }
 
@@ -627,6 +631,9 @@ public final class CennadAPIClient: Sendable {
 
     public struct SendEmailPayload: Encodable, Sendable {
         public let accountId: String
+        public let identityId: String?
+        public let fromAddress: String?
+        public let fromName: String?
         public let to: [String]
         public let cc: [String]
         public let bcc: [String]
@@ -638,6 +645,9 @@ public final class CennadAPIClient: Sendable {
 
         enum CodingKeys: String, CodingKey {
             case accountId = "account_id"
+            case identityId = "identity_id"
+            case fromAddress = "from_address"
+            case fromName = "from_name"
             case to
             case cc
             case bcc
@@ -650,6 +660,9 @@ public final class CennadAPIClient: Sendable {
 
         public init(
             accountId: String,
+            identityId: String? = nil,
+            fromAddress: String? = nil,
+            fromName: String? = nil,
             to: [String],
             cc: [String] = [],
             bcc: [String] = [],
@@ -660,6 +673,9 @@ public final class CennadAPIClient: Sendable {
             attachments: [OutboundAttachmentPayload] = []
         ) {
             self.accountId = accountId
+            self.identityId = identityId
+            self.fromAddress = fromAddress
+            self.fromName = fromName
             self.to = to
             self.cc = cc
             self.bcc = bcc

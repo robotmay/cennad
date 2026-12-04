@@ -112,6 +112,7 @@ defmodule Cennad.MIME do
   def encode_outbound(attrs) when is_map(attrs) do
     from_addr = fetch!(attrs, :from_address)
     from_name = Map.get(attrs, :from_name)
+    reply_to = Map.get(attrs, :reply_to)
     to_list = List.wrap(fetch!(attrs, :to))
     cc_list = List.wrap(Map.get(attrs, :cc, []))
     subject = Map.get(attrs, :subject, "")
@@ -129,6 +130,9 @@ defmodule Cennad.MIME do
       [
         {"Date", date_rfc2822},
         {"From", format_mailbox(from_name, from_addr)},
+        if(is_binary(reply_to) and String.trim(reply_to) != "",
+          do: {"Reply-To", sanitize_header_line(reply_to)}
+        ),
         {"To", Enum.map_join(to_list, ", ", &sanitize_header_line/1)},
         if(cc_list != [], do: {"Cc", Enum.map_join(cc_list, ", ", &sanitize_header_line/1)}),
         {"Subject", encode_rfc2047_if_needed(subject)},
@@ -584,6 +588,14 @@ defmodule Cennad.MIME do
     to_addrs = header_map |> first_header("to") |> maybe_decode_header() |> parse_address_list()
     cc_addrs = header_map |> first_header("cc") |> maybe_decode_header() |> parse_address_list()
 
+    delivered_to =
+      ["delivered-to", "x-original-to", "envelope-to"]
+      |> Enum.flat_map(&Map.get(header_map, &1, []))
+      |> Enum.flat_map(&(&1 |> maybe_decode_header() |> parse_address_list()))
+      |> Enum.map(&String.downcase(&1.address || ""))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+
     return_path =
       case first_header(header_map, "return-path") do
         nil ->
@@ -630,6 +642,7 @@ defmodule Cennad.MIME do
       return_path: return_path,
       to: to_addrs,
       cc: cc_addrs,
+      delivered_to: delivered_to,
       date_raw: first_header(header_map, "date"),
       message_id: message_id,
       in_reply_to: in_reply_to,

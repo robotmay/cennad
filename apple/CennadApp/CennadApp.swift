@@ -61,7 +61,8 @@ private struct MessageMenuCommands: View {
 
     var body: some View {
         Button("New Message") {
-            openWindow(id: "compose", value: ComposeDraft.newMessage(defaultAccountId: engine.accounts.first?.id))
+            let def = engine.defaultSenderAccountAndIdentity
+            openWindow(id: "compose", value: ComposeDraft.newMessage(defaultAccountId: def?.account.id, identity: def?.identity))
         }
         .keyboardShortcut("n", modifiers: [.command])
         .disabled(!engine.isAuthenticated)
@@ -70,22 +71,21 @@ private struct MessageMenuCommands: View {
 
         Button("Reply") {
             guard let msg = engine.selectedMessage else { return }
-            openWindow(id: "compose", value: ComposeDraft.reply(to: msg, includeQuote: engine.quoteOriginalOnReply))
+            openWindow(id: "compose", value: ComposeDraft.reply(to: msg, accounts: engine.accounts, includeQuote: engine.quoteOriginalOnReply))
         }
         .keyboardShortcut("r", modifiers: [.command])
         .disabled(engine.selectedMessage == nil)
 
         Button("Reply All") {
             guard let msg = engine.selectedMessage else { return }
-            let myAddrs = Set(engine.accounts.map { $0.emailAddress.lowercased() })
-            openWindow(id: "compose", value: ComposeDraft.replyAll(to: msg, myAddresses: myAddrs, includeQuote: engine.quoteOriginalOnReply))
+            openWindow(id: "compose", value: ComposeDraft.replyAll(to: msg, myAddresses: engine.allMyEmailAddresses, accounts: engine.accounts, includeQuote: engine.quoteOriginalOnReply))
         }
         .keyboardShortcut("r", modifiers: [.command, .shift])
         .disabled(engine.selectedMessage == nil)
 
         Button("Forward") {
             guard let msg = engine.selectedMessage else { return }
-            openWindow(id: "compose", value: ComposeDraft.forward(of: msg))
+            openWindow(id: "compose", value: ComposeDraft.forward(of: msg, accounts: engine.accounts))
         }
         .keyboardShortcut("f", modifiers: [.command, .shift])
         .disabled(engine.selectedMessage == nil)
@@ -219,7 +219,8 @@ struct CennadApp: App {
                 draft: draft
             )
         } defaultValue: {
-            ComposeDraft.newMessage(defaultAccountId: engine.accounts.first?.id)
+            let def = engine.defaultSenderAccountAndIdentity
+            return ComposeDraft.newMessage(defaultAccountId: def?.account.id, identity: def?.identity)
         }
         .defaultSize(width: 680, height: 540)
 

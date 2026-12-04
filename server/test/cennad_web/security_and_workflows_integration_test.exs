@@ -1317,6 +1317,147 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
           else: Application.delete_env(:cennad, :imap_transport)
       end
     end
+
+    test "per-account identities control outbound From/Reply-To/MAIL FROM and MIME extracts Delivered-To headers",
+         %{conn: base_conn} do
+      reg =
+        base_conn
+        |> post("/api/v1/auth/register", %{
+          "email" => "identities@cennad.wales",
+          "password" => "strong-password-123",
+          "device_name" => "Mac"
+        })
+        |> json_response(201)
+
+      user_id = reg["user"]["id"]
+      token = reg["token"]
+
+      acc_resp =
+        base_conn
+        |> auth_conn(token)
+        |> post("/api/v1/accounts", %{
+          "label" => "Rob Login",
+          "email_address" => "alex@studio.example",
+          "imap_host" => "127.0.0.1",
+          "imap_port" => 993,
+          "smtp_host" => "127.0.0.1",
+          "smtp_port" => 465,
+          "username" => "alex@studio.example",
+          "password" => "secret",
+          "skip_verify" => true,
+          "identities" => [
+            %{
+              "id" => "id-photo",
+              "display_name" => "Cambria Photo Studio",
+              "email" => "hello@cambriaphoto.example",
+              "is_default" => true
+            },
+            %{
+              "id" => "id-wales",
+              "display_name" => "Alex Cambria",
+              "email" => "alex@cambria.example",
+              "reply_to" => "replies@cambria.example",
+              "is_default" => false
+            }
+          ]
+        })
+        |> json_response(201)
+
+      account_id = acc_resp["account"]["id"]
+      assert length(acc_resp["account"]["identities"]) == 2
+
+      # Updating identities without connection changes saves cleanly without IMAP verify
+      upd_resp =
+        base_conn
+        |> auth_conn(token)
+        |> put("/api/v1/accounts/#{account_id}", %{
+          "identities" => acc_resp["account"]["identities"]
+        })
+        |> json_response(200)
+
+      assert length(upd_resp["account"]["identities"]) == 2
+
+      test_pid = self()
+
+      fake_smtp = fn _acc, mail_from, rcpts, raw ->
+        send(test_pid, {:smtp_sent, mail_from, rcpts, raw})
+        :ok
+      end
+
+      # 1. Default identity used when omitted
+      assert {:ok, _} =
+               Cennad.SMTP.send_email(
+                 user_id,
+                 account_id,
+                 %{
+                   "to" => ["client@example.org"],
+                   "subject" => "Photo Shoot",
+                   "text_body" => "Hello!"
+                 },
+                 smtp_sender: fake_smtp
+               )
+
+      assert_receive {:smtp_sent, "hello@cambriaphoto.example", ["client@example.org"], raw1}
+      assert raw1 =~ "From: Cambria Photo Studio <hello@cambriaphoto.example>"
+      assert raw1 =~ "@cambriaphoto.example>"
+
+      # 2. Specific identity by from_address uses its display_name, Reply-To, and MAIL FROM
+      assert {:ok, _} =
+               Cennad.SMTP.send_email(
+                 user_id,
+                 account_id,
+                 %{
+                   "from_address" => "alex@cambria.example",
+                   "to" => ["friend@example.org"],
+                   "subject" => "Wales",
+                   "text_body" => "Shwmae!"
+                 },
+                 smtp_sender: fake_smtp
+               )
+
+      assert_receive {:smtp_sent, "alex@cambria.example", ["friend@example.org"], raw2}
+      assert raw2 =~ "From: Alex Cambria <alex@cambria.example>"
+      assert raw2 =~ "Reply-To: replies@cambria.example"
+      assert raw2 =~ "@cambria.example>"
+
+      # 3. Unconfigured sender address is rejected
+      assert {:error, :unauthorized_sender_identity} =
+               Cennad.SMTP.send_email(
+                 user_id,
+                 account_id,
+                 %{
+                   "from_address" => "spoof@evil.example",
+                   "to" => ["victim@example.org"],
+                   "subject" => "Spoof",
+                   "text_body" => "Nope"
+                 },
+                 smtp_sender: fake_smtp
+               )
+
+      # 4. MIME.parse extracts Delivered-To, X-Original-To, and Envelope-To
+      raw_inbound =
+        Enum.join(
+          [
+            "From: Customer <customer@example.org>",
+            "To: undisclosed-recipients:;",
+            "Delivered-To: shop@studio.example",
+            "X-Original-To: Shop@RetailDemo.Example",
+            "Envelope-To: orders@retaildemo.example",
+            "Subject: Camera inquiry",
+            "",
+            "Do you have film in stock?"
+          ],
+          "\r\n"
+        )
+
+      parsed = Cennad.MIME.parse(raw_inbound)
+
+      assert parsed.envelope.delivered_to == [
+               "shop@studio.example",
+               "shop@retaildemo.example",
+               "orders@retaildemo.example"
+             ]
+    end
   end
 
   defp drain_account_status_pushes do

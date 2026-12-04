@@ -34,6 +34,7 @@ struct CennadCoreTests {
 
     private func sampleWireMessage(
         id: String,
+        accountId: String = "acc-1",
         uid: Int64,
         subject: String,
         fromName: String? = "Siân Owen",
@@ -47,7 +48,7 @@ struct CennadCoreTests {
         let json = """
         {
           "id": "\(id)",
-          "account_id": "acc-1",
+          "account_id": "\(accountId)",
           "mailbox": "\(mailbox)",
           "uid": \(uid),
           "uid_validity": 100,
@@ -1529,5 +1530,130 @@ struct CennadCoreTests {
         )
         #expect(withServerKey.mode == "server_default")
         #expect(withServerKey.serverLlmAvailable == true)
+    }
+
+    @Test("Per-account identity profiles persist in MailStore and reply/replyAll always match the receiving parent address")
+    func perAccountIdentitiesAndReplyMatching() throws {
+        let store = try MailStore(path: nil)
+        try store.bindToUser("user-identities-1")
+
+        let shopIdentity = MailIdentity(
+            id: "id-shop",
+            displayName: "Cameras Etc",
+            email: "shop@retaildemo.example",
+            signature: "Best,\nCameras Etc",
+            isDefault: true
+        )
+        let photoIdentity = MailIdentity(
+            id: "id-photo",
+            displayName: "Cambria Photo Studio",
+            email: "hello@cambriaphoto.example",
+            isDefault: true
+        )
+        let walesIdentity = MailIdentity(
+            id: "id-wales",
+            displayName: "Alex Cambria",
+            email: "alex@cambria.example",
+            isDefault: false
+        )
+
+        let shopAcc = MailAccountRecord(
+            id: "acc-shop",
+            label: "Shop Login",
+            emailAddress: "shop@studio.example",
+            imapHost: "imap.migadu.com",
+            smtpHost: "smtp.migadu.com",
+            identities: [shopIdentity]
+        )
+        let robAcc = MailAccountRecord(
+            id: "acc-rob",
+            label: "Rob Login",
+            emailAddress: "alex@studio.example",
+            imapHost: "imap.migadu.com",
+            smtpHost: "smtp.migadu.com",
+            identities: [photoIdentity, walesIdentity]
+        )
+
+        try store.saveAccounts([shopAcc, robAcc])
+        let reloaded = try store.listAccounts()
+        #expect(reloaded.count == 2)
+        #expect(reloaded.first(where: { $0.id == "acc-shop" })?.identities == [shopIdentity])
+        #expect(reloaded.first(where: { $0.id == "acc-rob" })?.identities == [photoIdentity, walesIdentity])
+
+        func makeMsg(
+            id: String,
+            accountId: String,
+            to: [String] = [],
+            cc: [String] = [],
+            deliveredTo: [String] = []
+        ) throws -> StoredMessage {
+            let env = MessageEnvelope(
+                subject: "Inquiry",
+                fromName: "Client",
+                fromAddress: "client@example.org",
+                to: to.map { EmailAddressEntry(address: $0) },
+                cc: cc.map { EmailAddressEntry(address: $0) },
+                deliveredTo: deliveredTo
+            )
+            var wire = sampleWireMessage(
+                id: id,
+                accountId: accountId,
+                uid: Int64(abs(id.hashValue % 100_000)),
+                subject: "Inquiry",
+                fromName: "Client",
+                fromAddress: "client@example.org",
+                syncSeq: 1
+            )
+            wire.envelope = env
+            try store.upsertMessagesFromWire([wire], newSyncSeq: 1)
+            return try #require(try store.getMessage(id: id))
+        }
+
+        // 1. Reply to To: hello@cambriaphoto.example -> selects hello@cambriaphoto.example
+        let m1 = try makeMsg(id: "m-id-1", accountId: "acc-rob", to: ["hello@cambriaphoto.example"])
+        let d1 = ComposeDraft.reply(to: m1, accounts: reloaded)
+        #expect(d1.accountId == "acc-rob")
+        #expect(d1.fromAddress == "hello@cambriaphoto.example")
+        #expect(d1.identityId == "id-photo")
+
+        // 2. Reply to Cc: alex@cambria.example -> selects alex@cambria.example
+        let m2 = try makeMsg(id: "m-id-2", accountId: "acc-rob", to: ["other@example.org"], cc: ["alex@cambria.example"])
+        let d2 = ComposeDraft.reply(to: m2, accounts: reloaded)
+        #expect(d2.accountId == "acc-rob")
+        #expect(d2.fromAddress == "alex@cambria.example")
+        #expect(d2.identityId == "id-wales")
+
+        // 3. Reply to Delivered-To (BCC / alias): configured identity wins over login address
+        let m3 = try makeMsg(
+            id: "m-id-3",
+            accountId: "acc-shop",
+            to: ["undisclosed@example.org"],
+            deliveredTo: ["shop@studio.example", "shop@retaildemo.example"]
+        )
+        let d3 = ComposeDraft.reply(to: m3, accounts: reloaded)
+        #expect(d3.accountId == "acc-shop")
+        #expect(d3.fromAddress == "shop@retaildemo.example")
+
+        // 4. Reply to +tag subaddress alex+orders@cambria.example -> selects alex@cambria.example
+        let m4 = try makeMsg(id: "m-id-4", accountId: "acc-rob", to: ["alex+orders@cambria.example"])
+        let d4 = ComposeDraft.reply(to: m4, accounts: reloaded)
+        #expect(d4.fromAddress == "alex@cambria.example")
+
+        // 5. Fallback when no header matches -> uses parent account's default identity (not login address)
+        let m5 = try makeMsg(id: "m-id-5", accountId: "acc-shop", to: ["list@newsletter.example"])
+        let d5 = ComposeDraft.reply(to: m5, accounts: reloaded)
+        #expect(d5.accountId == "acc-shop")
+        #expect(d5.fromAddress == "shop@retaildemo.example")
+
+        // 6. replyAll excludes all configured user identities across all accounts
+        let m6 = try makeMsg(
+            id: "m-id-6",
+            accountId: "acc-rob",
+            to: ["hello@cambriaphoto.example", "partner@example.org"],
+            cc: ["alex@cambria.example", "alex+tag@cambria.example", "shop@retaildemo.example"]
+        )
+        let d6 = ComposeDraft.replyAll(to: m6, accounts: reloaded)
+        #expect(d6.fromAddress == "hello@cambriaphoto.example")
+        #expect(d6.ccRecipients == ["partner@example.org"])
     }
 }
