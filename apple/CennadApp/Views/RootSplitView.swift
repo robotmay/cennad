@@ -10,6 +10,7 @@ public enum SidebarDestination: Hashable {
     case allInbox
     case category(String)
     case drafts
+    case outbox
     case sent
     case archive
     case trash
@@ -64,7 +65,7 @@ public struct RootSplitView: View {
             engine.selectSpecialMailbox(.trash)
         case .privacyDashboard:
             Task { await engine.refreshPrivacyDashboard() }
-        case .drafts, .triageStudio, .none:
+        case .drafts, .outbox, .triageStudio, .none:
             break
         }
     }
@@ -112,6 +113,12 @@ public struct RootSplitView: View {
                                 onOpenDraft: { draft in triggerCompose(draft) },
                                 onEditAccount: { acc in editingAccount = acc }
                             )
+                        case .outbox:
+                            OutboxListView(
+                                engine: engine,
+                                onEditInComposer: { draft in triggerCompose(draft) },
+                                onEditAccount: { acc in editingAccount = acc }
+                            )
                         default:
                             MessageListView(
                                 engine: engine,
@@ -138,6 +145,32 @@ public struct RootSplitView: View {
                                 systemImage: "doc.text",
                                 description: Text("Unsent messages are saved automatically and sync encrypted across your Mac and iOS devices.")
                             )
+                        case .outbox:
+                            let failedCount = engine.outboxMessages.filter(\.isFailed).count
+                            if failedCount > 0 {
+                                ContentUnavailableView {
+                                    Label("Failed to Send", systemImage: "exclamationmark.triangle")
+                                } description: {
+                                    Text("\(failedCount) \(failedCount == 1 ? "message" : "messages") couldn't be delivered. Retry sending or edit in the composer.")
+                                } actions: {
+                                    Button("Retry Failed Messages") {
+                                        engine.retryAllFailedOutboxMessages()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                            } else if !engine.outboxMessages.isEmpty {
+                                ContentUnavailableView(
+                                    "Sending Messages…",
+                                    systemImage: "tray.and.arrow.up",
+                                    description: Text("Outgoing messages are delivered in the background and move to Sent automatically.")
+                                )
+                            } else {
+                                ContentUnavailableView(
+                                    "Outbox Empty",
+                                    systemImage: "tray.and.arrow.up",
+                                    description: Text("Messages you send appear here briefly while delivering, or stay here to retry if you're offline.")
+                                )
+                            }
                         default:
                             if engine.selectedMessageIds.count > 1 {
                                 BulkSelectionDetailView(engine: engine)
@@ -407,6 +440,232 @@ private struct DraftRowView: View {
                         .font(.system(size: previewFontSize))
                         .foregroundStyle(.secondary)
                         .lineLimit(previewLines)
+                }
+            }
+        }
+        .padding(.vertical, verticalRowPadding)
+        .padding(.horizontal, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct OutboxListView: View {
+    @Bindable var engine: SyncEngine
+    let onEditInComposer: (ComposeDraft) -> Void
+    var onEditAccount: ((MailAccountRecord) -> Void)? = nil
+
+    var body: some View {
+        List {
+            if let onEditAccount {
+                AccountErrorBannerStrip(engine: engine, onEditAccount: onEditAccount)
+            }
+            if !engine.outboxMessages.isEmpty {
+                Section {
+                    ForEach(engine.outboxMessages) { item in
+                        OutboxRowView(
+                            item: item,
+                            matchedContact: item.payload.to.first.flatMap { engine.localContact(forEmail: $0) },
+                            previewLines: engine.listPreviewLines,
+                            onRetry: { engine.retryOutboxMessage(id: item.id) },
+                            onEdit: {
+                                if let draft = engine.moveOutboxMessageToDraft(id: item.id) {
+                                    onEditInComposer(draft)
+                                }
+                            }
+                        )
+                        .contextMenu {
+                            Button("Retry Send") {
+                                engine.retryOutboxMessage(id: item.id)
+                            }
+                            Button("Edit in Composer") {
+                                if let draft = engine.moveOutboxMessageToDraft(id: item.id) {
+                                    onEditInComposer(draft)
+                                }
+                            }
+                            Divider()
+                            Button("Delete", role: .destructive) {
+                                engine.deleteOutboxMessage(id: item.id)
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button("Delete", role: .destructive) {
+                                engine.deleteOutboxMessage(id: item.id)
+                            }
+                            Button("Edit") {
+                                if let draft = engine.moveOutboxMessageToDraft(id: item.id) {
+                                    onEditInComposer(draft)
+                                }
+                            }
+                            .tint(.indigo)
+                        }
+                        .swipeActions(edge: .leading) {
+                            Button("Retry") {
+                                engine.retryOutboxMessage(id: item.id)
+                            }
+                            .tint(.blue)
+                        }
+                    }
+                }
+            }
+        }
+        .overlay {
+            if engine.outboxMessages.isEmpty {
+                ContentUnavailableView(
+                    "Outbox Empty",
+                    systemImage: "tray.and.arrow.up",
+                    description: Text("Messages you send sit here briefly while delivering in the background.")
+                )
+            }
+        }
+        .navigationTitle("Outbox")
+        #if os(macOS)
+        .toolbar(removing: .title)
+        .toolbar {
+            if #available(macOS 26.0, *) {
+                ToolbarItem(placement: .navigation) {
+                    Text("Outbox")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .lineLimit(1)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .navigation) {
+                    Text("Outbox")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .lineLimit(1)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
+                }
+            }
+
+            if engine.outboxMessages.contains(where: \.isFailed) {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        engine.retryAllFailedOutboxMessages()
+                    } label: {
+                        Label("Retry All", systemImage: "arrow.clockwise")
+                    }
+                    .help("Retry All Failed Outbox Messages")
+                }
+            }
+        }
+        #elseif os(iOS)
+        .listStyle(.plain)
+        .listSectionSpacing(0)
+        .environment(\.defaultMinListRowHeight, 28)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.automatic, for: .navigationBar)
+        #endif
+    }
+}
+
+private struct OutboxRowView: View {
+    let item: OutboxMessage
+    var matchedContact: LocalContactEntry? = nil
+    var previewLines: Int = 2
+    let onRetry: () -> Void
+    let onEdit: () -> Void
+
+    #if os(iOS)
+    private let recipientFontSize: CGFloat = 17
+    private let subjectFontSize: CGFloat = 16
+    private let previewFontSize: CGFloat = 15
+    private let timestampFontSize: CGFloat = 14
+    private let avatarSize: CGFloat = 34
+    private let verticalRowPadding: CGFloat = 8
+    #else
+    private let recipientFontSize: CGFloat = 14
+    private let subjectFontSize: CGFloat = 13.5
+    private let previewFontSize: CGFloat = 13
+    private let timestampFontSize: CGFloat = 12
+    private let avatarSize: CGFloat = 28
+    private let verticalRowPadding: CGFloat = 6
+    #endif
+
+    private var recipientLabel: String {
+        let all = item.payload.to + item.payload.cc + item.payload.bcc
+        if all.count == 1,
+           let contactName = matchedContact?.displayName,
+           !contactName.isEmpty {
+            return contactName
+        }
+        return item.recipientSummary
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            if let firstRecipient = item.payload.to.first, matchedContact != nil {
+                SenderAvatarCircle(
+                    name: matchedContact?.displayName ?? firstRecipient,
+                    email: firstRecipient,
+                    thumbnailData: matchedContact?.thumbnailImageData,
+                    size: avatarSize
+                )
+                .padding(.top, 2)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(recipientLabel)
+                        .font(.system(size: recipientFontSize, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    if item.isSending {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Sending…")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    } else if item.isFailed {
+                        Text("Failed")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.red)
+                    } else {
+                        Text("Queued")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text(MailStore.formatListTimestamp(item.createdAt))
+                        .font(.system(size: timestampFontSize))
+                        .foregroundStyle(.secondary)
+                }
+
+                Text(item.cleanSubject)
+                    .font(.system(size: subjectFontSize, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if previewLines > 0 && !item.cleanPreview.isEmpty {
+                    Text(item.cleanPreview)
+                        .font(.system(size: previewFontSize))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(previewLines)
+                }
+
+                if item.isFailed {
+                    HStack(spacing: 8) {
+                        if let err = item.lastError, !err.isEmpty {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 4)
+                        Button("Retry", action: onRetry)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        Button("Edit", action: onEdit)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                    }
+                    .padding(.top, 2)
                 }
             }
         }

@@ -50,6 +50,17 @@ struct SidebarView: View {
                     .unreadCountBadge(engine.drafts.count)
                     .tag(SidebarDestination.drafts)
 
+                Label {
+                    Text("Outbox")
+                } icon: {
+                    Image(systemName: engine.outboxMessages.contains(where: \.isFailed)
+                          ? "exclamationmark.triangle.fill"
+                          : "tray.and.arrow.up")
+                        .foregroundStyle(engine.outboxMessages.contains(where: \.isFailed) ? .red : .accentColor)
+                }
+                .unreadCountBadge(engine.outboxMessages.count)
+                .tag(SidebarDestination.outbox)
+
                 Label("Sent", systemImage: "paperplane")
                     .tag(SidebarDestination.sent)
 

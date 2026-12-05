@@ -67,6 +67,7 @@ public final class SyncEngine {
         }
     }
     public var drafts: [ComposeDraft] = []
+    public var outboxMessages: [OutboxMessage] = []
     public var activeSessions: [ActiveSessionDTO] = []
     public var pendingAPNsTokenHex: String?
     private var failedAttachmentPrefetchKeys: Set<String> = []
@@ -122,6 +123,14 @@ public final class SyncEngine {
     private var wsTask: Task<Void, Never>?
     @ObservationIgnored
     private var backfillPollTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var isFullSyncInFlight: Bool = false
+    @ObservationIgnored
+    private var lastCoalescedReloadAt: Date = .distantPast
+    @ObservationIgnored
+    private var coalescedReloadTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var outboxDrainTask: Task<Void, Never>?
     @ObservationIgnored
     private var serverSearchTask: Task<Void, Never>?
     @ObservationIgnored
@@ -268,6 +277,7 @@ public final class SyncEngine {
             self.hasOlderMessagesOnServer = store.localSetting(forKey: "has_older_on_server") == "1"
         }
         self.contactsAuthorizationState = contactsBridge.authorizationState
+        try? store.resetSendingOutboxMessagesToQueued()
         reloadFromLocalStore()
 
         self.contactsBridge.onContactsUpdated = { [weak self] in
@@ -316,6 +326,7 @@ public final class SyncEngine {
                 registerAPNsDeviceToken(apnsHex)
             }
             startLiveSocket()
+            triggerOutboxDrain()
             try await performFullSync()
         } catch CennadAPIError.unauthorized {
             isRestoringSession = false
@@ -374,6 +385,10 @@ public final class SyncEngine {
         hasOlderMessagesOnServer = false
         backfillPollTask?.cancel()
         backfillPollTask = nil
+        coalescedReloadTask?.cancel()
+        coalescedReloadTask = nil
+        outboxDrainTask?.cancel()
+        outboxDrainTask = nil
         watermarkSyncTask?.cancel()
         watermarkSyncTask = nil
         pendingWatermarkUpdates = [:]
@@ -403,6 +418,7 @@ public final class SyncEngine {
         selectedMailboxScope = .inbox
         selectedMessageId = nil
         drafts = []
+        outboxMessages = []
         activeSessions = []
         loadedRemoteImages = [:]
         let cache = attachmentCache
@@ -419,19 +435,26 @@ public final class SyncEngine {
 
     // MARK: - Sync, Outbox Replay & Selective Non-Junk Hydration
 
-    public func performFullSync() async throws {
+    public func performFullSync(silent: Bool = false) async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
-        if isSyncing { return }
+        if isFullSyncInFlight { return }
         let client = try makeClient()
-        isSyncing = true
-        syncStatusMessage = "Syncing…"
+        isFullSyncInFlight = true
+        if !silent {
+            isSyncing = true
+            syncStatusMessage = "Syncing…"
+        }
         defer {
-            isSyncing = false
-            syncStatusMessage = nil
+            isFullSyncInFlight = false
+            if !silent {
+                isSyncing = false
+                syncStatusMessage = nil
+            }
         }
 
         // 1. Replay offline mutations FIFO before pulling new state
         await replayOfflineOutbox(client: client, token: token)
+        triggerOutboxDrain()
 
         // 2. Bootstrap user, accounts, categories, and Playbook
         let boot = try await client.bootstrap(token: token)
@@ -477,9 +500,11 @@ public final class SyncEngine {
         var syncedHeadersCount = 0
         let windowLimit = localSyncWindowLimit
         while hasMore {
-            syncStatusMessage = syncedHeadersCount == 0
-                ? "Syncing…"
-                : "Syncing (\(syncedHeadersCount))"
+            if !silent {
+                syncStatusMessage = syncedHeadersCount == 0
+                    ? "Syncing…"
+                    : "Syncing (\(syncedHeadersCount))"
+            }
             let isWindowedInitial = (cursor == 0 && windowLimit > 0)
             let delta = try await client.syncDelta(
                 token: token,
@@ -531,9 +556,11 @@ public final class SyncEngine {
                 )
             }.value
             if missingIds.isEmpty { break }
-            syncStatusMessage = hydratedTotal == 0
-                ? "Downloading…"
-                : "Downloading (\(hydratedTotal))"
+            if !silent {
+                syncStatusMessage = hydratedTotal == 0
+                    ? "Downloading…"
+                    : "Downloading (\(hydratedTotal))"
+            }
             do {
                 let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
                 if hydrated.isEmpty { break }
@@ -1313,17 +1340,10 @@ public final class SyncEngine {
         backfillPollTask?.cancel()
         backfillPollTask = Task { @MainActor [weak self] in
             defer { self?.backfillPollTask = nil }
-            for delaySeconds in [1, 2, 3] {
+            for delaySeconds in [2, 5] {
                 try? await Task.sleep(for: .seconds(delaySeconds))
                 guard let self, !Task.isCancelled, self.isAuthenticated else { return }
-                try? await self.performFullSync()
-            }
-            var ticks = 0
-            while !Task.isCancelled, let self, self.isAuthenticated, !self.accountsActivelyBackfilling.isEmpty, ticks < 240 {
-                ticks += 1
-                try? await Task.sleep(for: .milliseconds(2500))
-                guard !Task.isCancelled, self.isAuthenticated else { return }
-                try? await self.performFullSync()
+                try? await self.performFullSync(silent: true)
             }
         }
     }
@@ -1353,6 +1373,83 @@ public final class SyncEngine {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         let client = try makeClient()
         _ = try await client.sendMessage(token: token, payload: payload)
+    }
+
+    @discardableResult
+    public func enqueueOutboundEmail(
+        _ payload: CennadAPIClient.SendEmailPayload,
+        replacingDraftId: UUID? = nil
+    ) -> OutboxMessage {
+        let item = OutboxMessage(payload: payload)
+        try? store.enqueueOutboxMessage(item)
+        if let draftId = replacingDraftId {
+            deleteDraft(id: draftId)
+        }
+        outboxMessages = (try? store.listOutboxMessages()) ?? []
+        triggerOutboxDrain()
+        return item
+    }
+
+    public func triggerOutboxDrain() {
+        guard outboxDrainTask == nil, isAuthenticated, currentToken != nil else { return }
+        outboxDrainTask = Task { @MainActor [weak self] in
+            defer { self?.outboxDrainTask = nil }
+            while !Task.isCancelled {
+                guard let self,
+                      self.isAuthenticated,
+                      let token = self.currentToken,
+                      let client = try? self.makeClient(),
+                      let next = try? self.store.nextQueuedOutboxMessage() else {
+                    break
+                }
+                try? self.store.updateOutboxMessageStatus(
+                    id: next.id,
+                    status: "sending",
+                    lastError: nil,
+                    incrementAttempt: true
+                )
+                self.outboxMessages = (try? self.store.listOutboxMessages()) ?? []
+
+                do {
+                    _ = try await client.sendMessage(token: token, payload: next.payload)
+                    try? self.store.deleteOutboxMessage(id: next.id)
+                } catch {
+                    try? self.store.updateOutboxMessageStatus(
+                        id: next.id,
+                        status: "failed",
+                        lastError: error.localizedDescription,
+                        incrementAttempt: false
+                    )
+                }
+                self.outboxMessages = (try? self.store.listOutboxMessages()) ?? []
+            }
+        }
+    }
+
+    public func retryOutboxMessage(id: String) {
+        try? store.updateOutboxMessageStatus(id: id, status: "queued", lastError: nil, incrementAttempt: false)
+        outboxMessages = (try? store.listOutboxMessages()) ?? []
+        triggerOutboxDrain()
+    }
+
+    public func retryAllFailedOutboxMessages() {
+        try? store.resetFailedOutboxMessagesToQueued()
+        outboxMessages = (try? store.listOutboxMessages()) ?? []
+        triggerOutboxDrain()
+    }
+
+    public func deleteOutboxMessage(id: String) {
+        try? store.deleteOutboxMessage(id: id)
+        outboxMessages = (try? store.listOutboxMessages()) ?? []
+    }
+
+    @discardableResult
+    public func moveOutboxMessageToDraft(id: String) -> ComposeDraft? {
+        guard let item = outboxMessages.first(where: { $0.id == id }) else { return nil }
+        let draft = item.toComposeDraft()
+        saveDraft(draft)
+        deleteOutboxMessage(id: id)
+        return draft
     }
 
     public func refreshPrivacyDashboard() async {
@@ -1405,7 +1502,7 @@ public final class SyncEngine {
             userId: userId,
             onReconnect: { [weak self] in
                 Task { @MainActor [weak self] in
-                    try? await self?.performFullSync()
+                    try? await self?.performFullSync(silent: true)
                 }
             }
         ) { [weak self] event in
@@ -1417,7 +1514,7 @@ public final class SyncEngine {
                     if frame.hydrated == nil && frame.message.categorySlug != "quarantine" {
                         await self.ensureMessageHydrated(frame.message.id)
                     } else {
-                        self.reloadFromLocalStore()
+                        self.scheduleCoalescedLocalReload()
                     }
                     if frame.message.triageStatus == "awaiting_device_ai" {
                         await self.runOnDeviceTriageIfNeeded()
@@ -1433,7 +1530,7 @@ public final class SyncEngine {
             case .accountStatusChanged(let evt):
                 try? storeRef.applyAccountStatusEvent(evt)
                 Task { @MainActor [weak self] in
-                    self?.reloadFromLocalStore()
+                    self?.scheduleCoalescedLocalReload()
                 }
             }
         }
@@ -1654,10 +1751,12 @@ public final class SyncEngine {
         guard let token = currentToken, let client = try? makeClient() else {
             try? store.saveLocalDraft(draft, queueOffline: true)
             drafts = (try? store.listLocalDrafts()) ?? []
+        outboxMessages = (try? store.listOutboxMessages()) ?? []
             return
         }
         try? store.saveLocalDraft(draft, queueOffline: false)
         drafts = (try? store.listLocalDrafts()) ?? []
+        outboxMessages = (try? store.listOutboxMessages()) ?? []
         Task {
             do {
                 _ = try await client.upsertDraft(token: token, draft: draft)
@@ -1671,10 +1770,12 @@ public final class SyncEngine {
         guard let token = currentToken, let client = try? makeClient() else {
             try? store.deleteLocalDraft(id: id, queueOffline: true)
             drafts = (try? store.listLocalDrafts()) ?? []
+        outboxMessages = (try? store.listOutboxMessages()) ?? []
             return
         }
         try? store.deleteLocalDraft(id: id, queueOffline: false)
         drafts = (try? store.listLocalDrafts()) ?? []
+        outboxMessages = (try? store.listOutboxMessages()) ?? []
         Task {
             do {
                 try await client.deleteDraft(token: token, draftId: id)
@@ -1936,6 +2037,7 @@ public final class SyncEngine {
         generalPreferences = (try? store.allGeneralPreferences()) ?? [:]
         llmSettings = (try? store.loadLLMSettings()) ?? SyncedLLMSettingsDTO()
         drafts = (try? store.listLocalDrafts()) ?? []
+        outboxMessages = (try? store.listOutboxMessages()) ?? []
         if let counts = try? store.sidebarCounts() {
             categoryCounts = counts.byCategory
             totalNonJunkCount = counts.nonJunk
@@ -1949,9 +2051,24 @@ public final class SyncEngine {
 
         refreshNewMessageBuckets()
         reloadMessageWindowOnly()
+    }
 
-        if isAuthenticated, !accountsActivelyBackfilling.isEmpty, backfillPollTask == nil {
-            scheduleInitialBackfillRefreshes()
+    private func scheduleCoalescedLocalReload() {
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastCoalescedReloadAt)
+        if elapsed >= 1.0 && coalescedReloadTask == nil {
+            lastCoalescedReloadAt = now
+            reloadFromLocalStore()
+            return
+        }
+        guard coalescedReloadTask == nil else { return }
+        let remainingMs = max(150, Int((1.0 - elapsed) * 1000))
+        coalescedReloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(remainingMs))
+            guard let self, !Task.isCancelled else { return }
+            self.coalescedReloadTask = nil
+            self.lastCoalescedReloadAt = Date()
+            self.reloadFromLocalStore()
         }
     }
 
@@ -2051,7 +2168,7 @@ public final class SyncEngine {
         var (seeded, watermarks) = (try? store.bucketWatermarksState()) ?? (false, [:])
 
         // Upgrade path: if messages already exist locally before any sync runs, establish baseline cleanly
-        if !seeded && !isSyncing && !latest.isEmpty {
+        if !seeded && !isFullSyncInFlight && !latest.isEmpty {
             try? store.seedBucketWatermarks(latest, categorySlugs: categories.map(\.slug))
             seeded = true
             watermarks = latest

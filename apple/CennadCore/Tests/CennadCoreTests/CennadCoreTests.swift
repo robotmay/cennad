@@ -1857,4 +1857,93 @@ struct CennadCoreTests {
         let newer = try store.markBucketViewed(key, upTo: 1050.0)
         #expect(newer == true)
     }
+
+    @Test("Actively backfilling account does not trigger polling or flip isSyncing on local reload")
+    @MainActor
+    func activeBackfillDoesNotPollOrFlipSyncing() async throws {
+        let store = try MailStore()
+        let creds = InMemoryCredentialStore()
+        try creds.saveToken("test-token", forServer: "https://example.invalid")
+        let engine = SyncEngine(store: store, credentials: creds, serverURLString: "https://example.invalid")
+        engine.currentUser = CennadUser(id: "u1", email: "alex@example.com", syncSeq: 0)
+
+        let runningAcct = MailAccountRecord(
+            id: "acc-backfill-running",
+            label: "Work",
+            emailAddress: "alex@example.com",
+            imapHost: "imap.example.com",
+            imapPort: 993,
+            smtpHost: "smtp.example.com",
+            smtpPort: 465,
+            status: "active",
+            lastError: nil,
+            backfillStatus: "running",
+            backfillPendingCount: 39_000
+        )
+        try store.saveAccounts([runningAcct])
+        engine.reloadFromLocalStore()
+
+        #expect(engine.accountsActivelyBackfilling.map(\.id) == ["acc-backfill-running"])
+        #expect(engine.isSyncing == false)
+        #expect(engine.syncStatusMessage == nil)
+
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(engine.isSyncing == false)
+        #expect(engine.syncStatusMessage == nil)
+    }
+
+    @Test("Outbox enqueue returns immediately, persists across reloads, handles failure/retry, and wipes on logout")
+    @MainActor
+    func outboxEnqueueDrainAndRetry() async throws {
+        let store = try MailStore()
+        let draft = ComposeDraft(
+            id: UUID(),
+            accountId: "acc-1",
+            toRecipients: ["alice@example.com"],
+            subject: "Quick Note",
+            bodyText: "Hello from Outbox"
+        )
+        try store.saveLocalDraft(draft, queueOffline: false)
+
+        let payload = CennadAPIClient.SendEmailPayload(
+            accountId: "acc-1",
+            to: ["alice@example.com"],
+            subject: "Quick Note",
+            textBody: "Hello from Outbox"
+        )
+
+        // Unauthenticated engine queues synchronously without draining yet
+        let engine = SyncEngine(store: store, credentials: InMemoryCredentialStore())
+        let queued = engine.enqueueOutboundEmail(payload, replacingDraftId: draft.id)
+        #expect(queued.isQueued)
+        #expect(engine.outboxMessages.map(\.id) == [queued.id])
+        #expect((try store.listLocalDrafts()).isEmpty)
+
+        // Simulate interrupted "sending" state recovering on launch
+        try store.updateOutboxMessageStatus(id: queued.id, status: "sending", lastError: nil, incrementAttempt: true)
+        try store.resetSendingOutboxMessagesToQueued()
+        let recovered = try store.listOutboxMessages()
+        #expect(recovered.first?.status == "queued")
+        #expect(recovered.first?.attemptCount == 1)
+
+        // Simulate failed state, retry, and move back to draft
+        try store.updateOutboxMessageStatus(id: queued.id, status: "failed", lastError: "Network offline", incrementAttempt: false)
+        engine.reloadFromLocalStore()
+        #expect(engine.outboxMessages.first?.isFailed == true)
+
+        engine.retryOutboxMessage(id: queued.id)
+        #expect(engine.outboxMessages.first?.isQueued == true)
+        #expect(engine.outboxMessages.first?.lastError == nil)
+
+        let restoredDraft = engine.moveOutboxMessageToDraft(id: queued.id)
+        #expect(restoredDraft?.subject == "Quick Note")
+        #expect(engine.outboxMessages.isEmpty)
+        #expect((try store.listLocalDrafts()).count == 1)
+
+        // Re-enqueue and verify wipeAllUserData clears outbox_messages
+        _ = engine.enqueueOutboundEmail(payload)
+        #expect((try store.listOutboxMessages()).count == 1)
+        try store.wipeAllUserData()
+        #expect((try store.listOutboxMessages()).isEmpty)
+    }
 }

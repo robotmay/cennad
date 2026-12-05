@@ -312,6 +312,18 @@ public final class MailStore: Sendable {
             )
         }
 
+        migrator.registerMigration("v12_outbox_messages") { db in
+            try db.create(table: "outbox_messages") { t in
+                t.primaryKey("id", .text)
+                t.column("payloadJSON", .text).notNull()
+                t.column("status", .text).notNull().defaults(to: "queued")
+                t.column("lastError", .text)
+                t.column("attemptCount", .integer).notNull().defaults(to: 0)
+                t.column("createdAt", .datetime).notNull()
+                t.column("updatedAt", .datetime).notNull()
+            }
+        }
+
         return migrator
     }
 
@@ -367,6 +379,7 @@ public final class MailStore: Sendable {
     public func wipeAllUserData() throws {
         try dbWriter.write { db in
             try db.execute(sql: "DELETE FROM pending_mutations")
+            try db.execute(sql: "DELETE FROM outbox_messages")
             try db.execute(sql: "DELETE FROM sender_view_preferences")
             try db.execute(sql: "DELETE FROM compose_drafts_local")
             try db.execute(sql: "DELETE FROM known_contacts")
@@ -1599,6 +1612,135 @@ public final class MailStore: Sendable {
         _ = try dbWriter.write { db in
             try PendingMutation.deleteOne(db, key: id)
         }
+    }
+
+    // MARK: - Outbound Mail Outbox
+
+    public func enqueueOutboxMessage(_ item: OutboxMessage) throws {
+        let data = try JSONEncoder().encode(item.payload)
+        let payloadJSON = String(data: data, encoding: .utf8) ?? "{}"
+        try dbWriter.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO outbox_messages (id, payloadJSON, status, lastError, attemptCount, createdAt, updatedAt)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        payloadJSON = excluded.payloadJSON,
+                        status = excluded.status,
+                        lastError = excluded.lastError,
+                        attemptCount = excluded.attemptCount,
+                        updatedAt = excluded.updatedAt
+                    """,
+                arguments: [
+                    item.id,
+                    payloadJSON,
+                    item.status,
+                    item.lastError,
+                    item.attemptCount,
+                    item.createdAt,
+                    item.updatedAt
+                ]
+            )
+        }
+    }
+
+    public func listOutboxMessages() throws -> [OutboxMessage] {
+        try dbWriter.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT * FROM outbox_messages ORDER BY createdAt DESC")
+            return Self.decodeOutboxRows(rows)
+        }
+    }
+
+    public func nextQueuedOutboxMessage() throws -> OutboxMessage? {
+        try dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT * FROM outbox_messages WHERE status = 'queued' ORDER BY createdAt ASC LIMIT 1"
+            )
+            return Self.decodeOutboxRows(rows).first
+        }
+    }
+
+    public func updateOutboxMessageStatus(
+        id: String,
+        status: String,
+        lastError: String?,
+        incrementAttempt: Bool = false
+    ) throws {
+        let now = Date()
+        try dbWriter.write { db in
+            if incrementAttempt {
+                try db.execute(
+                    sql: """
+                        UPDATE outbox_messages
+                        SET status = ?, lastError = ?, attemptCount = attemptCount + 1, updatedAt = ?
+                        WHERE id = ?
+                        """,
+                    arguments: [status, lastError, now, id]
+                )
+            } else {
+                try db.execute(
+                    sql: """
+                        UPDATE outbox_messages
+                        SET status = ?, lastError = ?, updatedAt = ?
+                        WHERE id = ?
+                        """,
+                    arguments: [status, lastError, now, id]
+                )
+            }
+        }
+    }
+
+    public func resetSendingOutboxMessagesToQueued() throws {
+        let now = Date()
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE outbox_messages SET status = 'queued', updatedAt = ? WHERE status = 'sending'",
+                arguments: [now]
+            )
+        }
+    }
+
+    public func resetFailedOutboxMessagesToQueued() throws {
+        let now = Date()
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE outbox_messages SET status = 'queued', lastError = NULL, updatedAt = ? WHERE status = 'failed'",
+                arguments: [now]
+            )
+        }
+    }
+
+    public func deleteOutboxMessage(id: String) throws {
+        try dbWriter.write { db in
+            try db.execute(sql: "DELETE FROM outbox_messages WHERE id = ?", arguments: [id])
+        }
+    }
+
+    private static func decodeOutboxRows(_ rows: [Row]) -> [OutboxMessage] {
+        let decoder = JSONDecoder()
+        var out: [OutboxMessage] = []
+        out.reserveCapacity(rows.count)
+        for row in rows {
+            guard let id: String = row["id"],
+                  let payloadJSON: String = row["payloadJSON"],
+                  let data = payloadJSON.data(using: .utf8),
+                  let payload = try? decoder.decode(CennadAPIClient.SendEmailPayload.self, from: data) else {
+                continue
+            }
+            out.append(
+                OutboxMessage(
+                    id: id,
+                    payload: payload,
+                    status: row["status"] ?? "queued",
+                    lastError: row["lastError"],
+                    attemptCount: row["attemptCount"] ?? 0,
+                    createdAt: row["createdAt"] ?? Date(),
+                    updatedAt: row["updatedAt"] ?? Date()
+                )
+            )
+        }
+        return out
     }
 
     // MARK: - Internal Row Cache & FTS5 Helpers

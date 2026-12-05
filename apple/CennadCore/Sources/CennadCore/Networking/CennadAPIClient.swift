@@ -615,7 +615,7 @@ public final class CennadAPIClient: Sendable {
         _ = try await rawRequest(method: "POST", path: "/api/v1/messages/\(Self.encodePathSegment(messageId))/unsubscribe", token: token)
     }
 
-    public struct OutboundAttachmentPayload: Encodable, Sendable {
+    public struct OutboundAttachmentPayload: Codable, Equatable, Hashable, Sendable {
         public let filename: String
         public let contentType: String
         public let base64: String
@@ -633,7 +633,7 @@ public final class CennadAPIClient: Sendable {
         }
     }
 
-    public struct SendEmailPayload: Encodable, Sendable {
+    public struct SendEmailPayload: Codable, Equatable, Hashable, Sendable {
         public let accountId: String
         public let identityId: String?
         public let fromAddress: String?

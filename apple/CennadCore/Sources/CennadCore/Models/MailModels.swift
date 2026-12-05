@@ -957,6 +957,73 @@ extension StoredMessage {
     }
 }
 
+// MARK: - Outbox Message
+
+public struct OutboxMessage: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let payload: CennadAPIClient.SendEmailPayload
+    public var status: String // "queued", "sending", "failed"
+    public var lastError: String?
+    public var attemptCount: Int
+    public let createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        payload: CennadAPIClient.SendEmailPayload,
+        status: String = "queued",
+        lastError: String? = nil,
+        attemptCount: Int = 0,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.payload = payload
+        self.status = status
+        self.lastError = lastError
+        self.attemptCount = attemptCount
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var isQueued: Bool { status == "queued" }
+    public var isSending: Bool { status == "sending" }
+    public var isFailed: Bool { status == "failed" }
+
+    public var recipientSummary: String {
+        let all = payload.to + payload.cc + payload.bcc
+        return all.isEmpty ? "(No Recipients)" : all.joined(separator: ", ")
+    }
+
+    public var cleanSubject: String {
+        let trimmed = payload.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "(No Subject)" : trimmed
+    }
+
+    public var cleanPreview: String {
+        payload.textBody
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func toComposeDraft() -> ComposeDraft {
+        ComposeDraft(
+            accountId: payload.accountId.isEmpty ? nil : payload.accountId,
+            identityId: payload.identityId,
+            fromAddress: payload.fromAddress,
+            fromName: payload.fromName,
+            toRecipients: payload.to,
+            ccRecipients: payload.cc,
+            bccRecipients: payload.bcc,
+            subject: payload.subject,
+            bodyText: payload.textBody,
+            inReplyTo: payload.inReplyTo,
+            references: payload.references,
+            isReply: payload.inReplyTo != nil
+        )
+    }
+}
+
 // MARK: - Offline Outbox Action
 
 public struct PendingMutation: Codable, Sendable, Equatable, Identifiable, FetchableRecord, PersistableRecord {

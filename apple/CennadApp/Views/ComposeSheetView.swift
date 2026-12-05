@@ -353,7 +353,7 @@ public struct ComposeMessageView: View {
 
             ToolbarItem(placement: .confirmationAction) {
                 Button {
-                    Task { await sendNow() }
+                    sendNow()
                 } label: {
                     HStack(spacing: 5) {
                         Text("Send")
@@ -391,7 +391,7 @@ public struct ComposeMessageView: View {
             // macOS: Send at far left (.navigation), secondary tools & Discard Draft on right
             ToolbarItem(placement: .navigation) {
                 Button {
-                    Task { await sendNow() }
+                    sendNow()
                 } label: {
                     Label("Send", systemImage: "paperplane")
                 }
@@ -603,13 +603,11 @@ public struct ComposeMessageView: View {
         }
     }
 
-    private func sendNow() async {
+    private func sendNow() {
         commitPendingInputs()
         guard !toTokens.isEmpty || !ccTokens.isEmpty || !bccTokens.isEmpty else { return }
 
-        isSending = true
         errorMessage = nil
-        defer { isSending = false }
 
         let payload = CennadAPIClient.SendEmailPayload(
             accountId: selectedAccountId,
@@ -626,15 +624,10 @@ public struct ComposeMessageView: View {
             attachments: attachedFiles.map(\.payload)
         )
 
-        do {
-            try await engine.sendOutboundEmail(payload)
-            didDiscardOrSend = true
-            draftSaveTask?.cancel()
-            engine.deleteDraft(id: initialDraft.id)
-            dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        didDiscardOrSend = true
+        draftSaveTask?.cancel()
+        engine.enqueueOutboundEmail(payload, replacingDraftId: initialDraft.id)
+        dismiss()
     }
 }
 

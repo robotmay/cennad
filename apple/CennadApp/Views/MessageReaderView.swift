@@ -17,125 +17,103 @@ struct MessageReaderView: View {
     let onReply: (StoredMessage) -> Void
     let onReclassify: (StoredMessage) -> Void
 
-    @State private var showProvenanceDetails: Bool = false
-    @State private var unsubscribeStatus: String?
     @State private var quickLookURL: URL?
-    @State private var selectedThreadMemberId: String?
+    @State private var focusedMessageId: String?
+    @State private var collapsedMessageIds: Set<String> = []
 
     private var threadMessages: [StoredMessage] {
         guard engine.groupByThread else { return [message] }
         return engine.messagesInThread(for: message)
     }
 
-    private var displayedMessage: StoredMessage {
-        if let memberId = selectedThreadMemberId,
-           let match = threadMessages.first(where: { $0.id == memberId }) {
+    private func activeMessage(from messages: [StoredMessage]) -> StoredMessage {
+        if let focusedId = focusedMessageId,
+           let match = messages.first(where: { $0.id == focusedId }) {
             return match
         }
-        return message
-    }
-
-    private var hasHTMLBody: Bool {
-        !(displayedMessage.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var senderPrefersPlainText: Bool {
-        engine.prefersPlainText(forSender: displayedMessage.fromAddress)
-    }
-
-    private var showingPlainText: Bool {
-        senderPrefersPlainText || !hasHTMLBody
-    }
-
-    private var effectivePlainTextBinding: Binding<Bool> {
-        Binding(
-            get: { showingPlainText },
-            set: { newValue in
-                engine.setPrefersPlainText(newValue, forSender: displayedMessage.fromAddress)
-            }
-        )
-    }
-
-    private var resolvedImages: [String: String] {
-        engine.loadedRemoteImages[displayedMessage.id] ?? [:]
+        return messages.last ?? message
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                if threadMessages.count > 1 {
-                    ThreadConversationStripView(
-                        messages: threadMessages,
-                        activeMessageId: displayedMessage.id,
-                        onSelect: selectThreadMember
-                    )
-                    Divider()
-                }
+        let messages = threadMessages
+        let active = activeMessage(from: messages)
+        let isThreaded = messages.count > 1
 
-                MessageHeaderView(
-                    engine: engine,
-                    message: displayedMessage,
-                    hasHTMLBody: hasHTMLBody,
-                    showingPlainText: showingPlainText,
-                    hasUnloadedRemoteImages: displayedMessage.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
-                    preferPlainText: effectivePlainTextBinding,
-                    showDetails: $showProvenanceDetails,
-                    unsubscribeStatus: $unsubscribeStatus,
-                    onReclassify: { onReclassify(displayedMessage) }
-                )
+        ScrollViewReader { proxy in
+            ScrollView {
+                if isThreaded {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(active.cleanSubject)
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Divider()
+                            Text("\(messages.count) messages")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
+                        #if os(iOS)
+                        .padding(.horizontal, 18)
+                        #else
+                        .padding(.horizontal, 20)
+                        #endif
+                        .padding(.top, 14)
+                        .padding(.bottom, 4)
 
-                if !displayedMessage.isHydrated {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("Fetching message over IMAP…")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                        ForEach(messages) { item in
+                            ThreadMessageCardView(
+                                engine: engine,
+                                message: item,
+                                isInThread: true,
+                                isCollapsed: collapsedMessageIds.contains(item.id),
+                                onToggleCollapse: {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        if collapsedMessageIds.contains(item.id) {
+                                            collapsedMessageIds.remove(item.id)
+                                        } else {
+                                            collapsedMessageIds.insert(item.id)
+                                        }
+                                    }
+                                },
+                                onReply: { onReply(item) },
+                                onReclassify: { onReclassify(item) },
+                                onQuickLook: { att, data in openQuickLook(messageId: item.id, attachment: att, data: data) }
+                            )
+                            .id(item.id)
+                            .onTapGesture {
+                                focusedMessageId = item.id
+                            }
+                        }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 48)
-                } else if showingPlainText {
-                    Text(plainBodyAttributedText)
-                        .font(.system(size: CGFloat(engine.readerTextSize)))
-                        .lineSpacing(4)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 16)
-                } else if let html = displayedMessage.htmlSanitized {
-                    HardenedWebView(
-                        sanitizedHTML: html,
-                        resolvedProxyImages: resolvedImages,
-                        fontSizePx: engine.readerTextSize,
-                        embedsInOuterScrollView: true
+                    .padding(.bottom, 20)
+                } else {
+                    ThreadMessageCardView(
+                        engine: engine,
+                        message: active,
+                        isInThread: false,
+                        isCollapsed: false,
+                        onToggleCollapse: {},
+                        onReply: { onReply(active) },
+                        onReclassify: { onReclassify(active) },
+                        onQuickLook: { att, data in openQuickLook(messageId: active.id, attachment: att, data: data) }
                     )
                 }
-
-                if displayedMessage.isHydrated && !displayedMessage.attachments.isEmpty {
-                    Divider()
-                        .padding(.horizontal, 18)
-                    InlineAttachmentDeckView(
-                        engine: engine,
-                        messageId: displayedMessage.id,
-                        attachments: displayedMessage.attachments,
-                        onQuickLook: openQuickLook
-                    )
-                    .padding(18)
+            }
+            .task(id: "\(message.id)-\(messages.count)") {
+                guard messages.count > 1 else { return }
+                let targetId = messages.first(where: \.isUnread)?.id ?? messages.last?.id
+                if let targetId {
+                    proxy.scrollTo(targetId, anchor: .top)
                 }
             }
         }
         .quickLookPreview($quickLookURL)
         .onChange(of: message.id) { _, _ in
-            selectedThreadMemberId = nil
-        }
-        .task(id: "\(displayedMessage.id)-\(engine.remoteImagePolicy)-\(displayedMessage.isHydrated)-\(showingPlainText)") {
-            guard engine.remoteImagePolicy == "auto_proxy",
-                  displayedMessage.isHydrated,
-                  displayedMessage.remoteImageCount > 0,
-                  !showingPlainText else { return }
-            await engine.loadRemoteImages(for: displayedMessage.id)
+            focusedMessageId = nil
+            collapsedMessageIds = []
         }
         .onDisappear {
             quickLookURL = nil
@@ -144,7 +122,7 @@ struct MessageReaderView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    onReply(displayedMessage)
+                    onReply(active)
                 } label: {
                     Label(
                         engine.defaultReplyMode == "all" ? "Reply All" : "Reply",
@@ -154,16 +132,18 @@ struct MessageReaderView: View {
                 .help(engine.defaultReplyMode == "all" ? "Reply All (⌘R)" : "Reply to Sender (⌘R)")
                 .keyboardShortcut("r", modifiers: [.command])
 
-                if displayedMessage.mailbox == "Trash" {
+                if active.mailbox == "Trash" {
                     Button {
-                        Task { await engine.moveMessages([displayedMessage.id], to: "restore") }
+                        let ids = engine.expandThreadMessageIds([active.id])
+                        Task { await engine.moveMessages(ids, to: "restore") }
                     } label: {
                         Label("Restore", systemImage: "arrow.uturn.backward")
                     }
                     .help("Restore Message to Original Mailbox")
-                } else if displayedMessage.mailbox != "Archive" {
+                } else if active.mailbox != "Archive" {
                     Button {
-                        Task { await engine.moveMessages([displayedMessage.id], to: "archive") }
+                        let ids = engine.expandThreadMessageIds([active.id])
+                        Task { await engine.moveMessages(ids, to: "archive") }
                     } label: {
                         Label("Archive", systemImage: "archivebox")
                     }
@@ -171,16 +151,18 @@ struct MessageReaderView: View {
                     .keyboardShortcut("a", modifiers: [.command, .control])
                 } else {
                     Button {
-                        Task { await engine.moveMessages([displayedMessage.id], to: "inbox") }
+                        let ids = engine.expandThreadMessageIds([active.id])
+                        Task { await engine.moveMessages(ids, to: "inbox") }
                     } label: {
                         Label("Move to Inbox", systemImage: "tray.and.arrow.down")
                     }
                     .help("Move Back to Inbox")
                 }
 
-                if displayedMessage.mailbox != "Trash" {
+                if active.mailbox != "Trash" {
                     Button(role: .destructive) {
-                        Task { await engine.moveMessages([displayedMessage.id], to: "trash") }
+                        let ids = engine.expandThreadMessageIds([active.id])
+                        Task { await engine.moveMessages(ids, to: "trash") }
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
@@ -188,7 +170,8 @@ struct MessageReaderView: View {
                     .keyboardShortcut(.delete, modifiers: [.command])
                 } else {
                     Button(role: .destructive) {
-                        Task { await engine.moveMessages([displayedMessage.id], to: "delete_permanent") }
+                        let ids = engine.expandThreadMessageIds([active.id])
+                        Task { await engine.moveMessages(ids, to: "delete_permanent") }
                     } label: {
                         Label("Delete Permanently", systemImage: "trash.slash")
                     }
@@ -196,30 +179,32 @@ struct MessageReaderView: View {
                 }
 
                 Button {
-                    Task { await engine.setRead(displayedMessage.id, read: displayedMessage.isUnread) }
+                    let ids = engine.expandThreadMessageIds([active.id])
+                    Task { await engine.setReadBulk(ids, read: active.isUnread) }
                 } label: {
                     Label(
-                        displayedMessage.isUnread ? "Mark as Read" : "Mark as Unread",
-                        systemImage: displayedMessage.isUnread ? "envelope.open" : "envelope.badge"
+                        active.isUnread ? "Mark as Read" : "Mark as Unread",
+                        systemImage: active.isUnread ? "envelope.open" : "envelope.badge"
                     )
                 }
-                .help(displayedMessage.isUnread ? "Mark Message as Read (⇧⌘U)" : "Mark Message as Unread (⇧⌘U)")
+                .help(active.isUnread ? "Mark Message as Read (⇧⌘U)" : "Mark Message as Unread (⇧⌘U)")
                 .keyboardShortcut("u", modifiers: [.command, .shift])
 
                 Button {
-                    Task { await engine.toggleFlagged(displayedMessage.id) }
+                    let ids = engine.expandThreadMessageIds([active.id])
+                    Task { await engine.setFlaggedBulk(ids, flagged: !active.isFlagged) }
                 } label: {
                     Label(
-                        displayedMessage.isFlagged ? "Unflag" : "Flag",
-                        systemImage: displayedMessage.isFlagged ? "flag.fill" : "flag"
+                        active.isFlagged ? "Unflag" : "Flag",
+                        systemImage: active.isFlagged ? "flag.fill" : "flag"
                     )
                 }
-                .help(displayedMessage.isFlagged ? "Remove Flag (⇧⌘L)" : "Flag Message (⇧⌘L)")
+                .help(active.isFlagged ? "Remove Flag (⇧⌘L)" : "Flag Message (⇧⌘L)")
                 .keyboardShortcut("l", modifiers: [.command, .shift])
 
                 Menu {
                     Button {
-                        onReclassify(displayedMessage)
+                        onReclassify(active)
                     } label: {
                         Label("Reclassify Message…", systemImage: "arrow.triangle.branch")
                     }
@@ -228,10 +213,11 @@ struct MessageReaderView: View {
 
                     ForEach(engine.categories) { cat in
                         Button {
+                            let ids = engine.expandThreadMessageIds([active.id])
                             Task {
                                 let verdict = cat.moveToJunk ? "junk" : "keep"
-                                await engine.markVerdict(
-                                    messageId: displayedMessage.id,
+                                await engine.markVerdictBulk(
+                                    ids,
                                     verdict: verdict,
                                     categorySlug: cat.slug
                                 )
@@ -246,9 +232,10 @@ struct MessageReaderView: View {
                 .help("Move to Category or Reclassify Message")
 
                 Button(role: .destructive) {
+                    let ids = engine.expandThreadMessageIds([active.id])
                     Task {
-                        await engine.markVerdict(
-                            messageId: displayedMessage.id,
+                        await engine.markVerdictBulk(
+                            ids,
                             verdict: "junk",
                             categorySlug: "quarantine"
                         )
@@ -262,44 +249,12 @@ struct MessageReaderView: View {
         }
     }
 
-    private func selectThreadMember(_ member: StoredMessage) {
-        selectedThreadMemberId = member.id
-        Task {
-            await engine.ensureMessageHydrated(member.id)
-            if member.isUnread {
-                await engine.setRead(member.id, read: true)
-            }
-        }
-    }
-
-    private var plainBodyDisplayText: String {
-        let full = displayedMessage.readablePlainTextBody
-        return full.isEmpty ? "(Empty message body)" : full
-    }
-
-    private var plainBodyAttributedText: AttributedString {
-        let classified = PlainTextQuoteParser.classifyLines(plainBodyDisplayText)
-        var result = AttributedString()
-        for (idx, line) in classified.enumerated() {
-            var segment = AttributedString(idx < classified.count - 1 ? line.text + "\n" : line.text)
-            if line.quoteDepth >= 2 {
-                segment.foregroundColor = Color.secondary.opacity(0.75)
-            } else if line.quoteDepth == 1 || line.isAttributionOrSeparator {
-                segment.foregroundColor = Color.secondary
-            } else {
-                segment.foregroundColor = Color.primary
-            }
-            result.append(segment)
-        }
-        return result
-    }
-
-    private func openQuickLook(attachment: AttachmentItem, data: Data) {
+    private func openQuickLook(messageId: String, attachment: AttachmentItem, data: Data) {
         let previewDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("CennadInlinePreview", isDirectory: true)
         try? FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
         let safeName = Self.sanitizeAttachmentFilename(attachment.filename)
-        let idHash = SHA256.hash(data: Data("\(displayedMessage.id):\(attachment.partId)".utf8))
+        let idHash = SHA256.hash(data: Data("\(messageId):\(attachment.partId)".utf8))
             .prefix(12)
             .map { String(format: "%02x", $0) }
             .joined()
@@ -331,65 +286,216 @@ struct MessageReaderView: View {
     }
 }
 
-// MARK: - Conversation Thread Selector Strip
+// MARK: - Stacked Thread Message Card
 
-private struct ThreadConversationStripView: View {
-    let messages: [StoredMessage]
-    let activeMessageId: String
-    let onSelect: (StoredMessage) -> Void
+private struct ThreadMessageCardView: View {
+    @Bindable var engine: SyncEngine
+    let message: StoredMessage
+    let isInThread: Bool
+    let isCollapsed: Bool
+    let onToggleCollapse: () -> Void
+    let onReply: () -> Void
+    let onReclassify: () -> Void
+    let onQuickLook: (AttachmentItem, Data) -> Void
 
-    private static let shortDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .short
-        f.timeStyle = .short
-        return f
-    }()
+    @State private var showProvenanceDetails: Bool = false
+    @State private var unsubscribeStatus: String?
 
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                Label("\(messages.count) in Thread", systemImage: "bubble.left.and.bubble.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.trailing, 4)
+    private var hasHTMLBody: Bool {
+        !(message.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
-                ForEach(Array(messages.enumerated()), id: \.element.id) { idx, item in
-                    let isSelected = item.id == activeMessageId
-                    let sender = (item.fromName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? item.fromAddress
+    private var senderPrefersPlainText: Bool {
+        engine.prefersPlainText(forSender: message.fromAddress)
+    }
 
-                    Button {
-                        onSelect(item)
-                    } label: {
-                        HStack(spacing: 5) {
-                            if item.isUnread {
-                                Circle().fill(.blue).frame(width: 6, height: 6)
-                            }
-                            Text("\(idx + 1). \(sender)")
-                                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                                .lineLimit(1)
-                            Text("· \(Self.shortDateFormatter.string(from: item.receivedAt))")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08),
-                            in: Capsule()
+    private var showingPlainText: Bool {
+        senderPrefersPlainText || !hasHTMLBody
+    }
+
+    private var effectivePlainTextBinding: Binding<Bool> {
+        Binding(
+            get: { showingPlainText },
+            set: { newValue in
+                engine.setPrefersPlainText(newValue, forSender: message.fromAddress)
+            }
+        )
+    }
+
+    private var resolvedImages: [String: String] {
+        engine.loadedRemoteImages[message.id] ?? [:]
+    }
+
+    private var matchedContact: LocalContactEntry? {
+        engine.localContact(forEmail: message.fromAddress)
+    }
+
+    private var primarySenderLabel: String {
+        if let name = message.fromName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        if let contactName = matchedContact?.displayName, !contactName.isEmpty {
+            return contactName
+        }
+        return message.fromAddress
+    }
+
+    private var plainBodyDisplayText: String {
+        let full = message.readablePlainTextBody
+        return full.isEmpty ? "(Empty message body)" : full
+    }
+
+    private var plainBodyAttributedText: AttributedString {
+        let classified = PlainTextQuoteParser.classifyLines(plainBodyDisplayText)
+        var result = AttributedString()
+        for (idx, line) in classified.enumerated() {
+            var segment = AttributedString(idx < classified.count - 1 ? line.text + "\n" : line.text)
+            if line.quoteDepth >= 2 {
+                segment.foregroundColor = Color.secondary.opacity(0.75)
+            } else if line.quoteDepth == 1 || line.isAttributionOrSeparator {
+                segment.foregroundColor = Color.secondary
+            } else {
+                segment.foregroundColor = Color.primary
+            }
+            result.append(segment)
+        }
+        return result
+    }
+
+    private var cardContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if isInThread && isCollapsed {
+                Button(action: onToggleCollapse) {
+                    HStack(spacing: 10) {
+                        SenderAvatarCircle(
+                            name: matchedContact?.displayName ?? message.fromName,
+                            email: message.fromAddress,
+                            thumbnailData: matchedContact?.thumbnailImageData,
+                            size: 28
                         )
-                        .overlay {
-                            if isSelected {
-                                Capsule().strokeBorder(Color.accentColor, lineWidth: 1)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(primarySenderLabel)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 6)
+
+                                Text(MailStore.formatListTimestamp(message.receivedAt))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+
+                            if !message.cleanListPreview.isEmpty {
+                                Text(message.cleanListPreview)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
                         }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                MessageHeaderView(
+                    engine: engine,
+                    message: message,
+                    hasHTMLBody: hasHTMLBody,
+                    showingPlainText: showingPlainText,
+                    hasUnloadedRemoteImages: message.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
+                    preferPlainText: effectivePlainTextBinding,
+                    showDetails: $showProvenanceDetails,
+                    unsubscribeStatus: $unsubscribeStatus,
+                    onReclassify: onReclassify,
+                    showSubject: !isInThread,
+                    onQuickReply: isInThread ? onReply : nil,
+                    onToggleCollapse: isInThread ? onToggleCollapse : nil
+                )
+
+                Divider()
+
+                if !message.isHydrated {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Fetching message over IMAP…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
+                } else if showingPlainText {
+                    Text(plainBodyAttributedText)
+                        .font(.system(size: CGFloat(engine.readerTextSize)))
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 16)
+                } else if let html = message.htmlSanitized {
+                    HardenedWebView(
+                        sanitizedHTML: html,
+                        resolvedProxyImages: resolvedImages,
+                        fontSizePx: engine.readerTextSize,
+                        embedsInOuterScrollView: true
+                    )
+                }
+
+                if message.isHydrated && !message.attachments.isEmpty {
+                    Divider()
+                        .padding(.horizontal, 18)
+                    InlineAttachmentDeckView(
+                        engine: engine,
+                        messageId: message.id,
+                        attachments: message.attachments,
+                        onQuickLook: onQuickLook
+                    )
+                    .padding(18)
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 8)
         }
-        .background(.bar.opacity(0.6))
+    }
+
+    var body: some View {
+        Group {
+            if isInThread {
+                cardContent
+                    .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
+                    }
+                    #if os(iOS)
+                    .padding(.horizontal, 12)
+                    #else
+                    .padding(.horizontal, 16)
+                    #endif
+            } else {
+                cardContent
+            }
+        }
+        .task(id: message.id) {
+            if !message.isHydrated {
+                await engine.ensureMessageHydrated(message.id)
+            }
+        }
+        .task(id: "\(message.id)-\(engine.remoteImagePolicy)-\(message.isHydrated)-\(showingPlainText)") {
+            guard engine.remoteImagePolicy == "auto_proxy",
+                  message.isHydrated,
+                  message.remoteImageCount > 0,
+                  !showingPlainText else { return }
+            await engine.loadRemoteImages(for: message.id)
+        }
     }
 }
 
@@ -405,6 +511,9 @@ private struct MessageHeaderView: View {
     @Binding var showDetails: Bool
     @Binding var unsubscribeStatus: String?
     let onReclassify: () -> Void
+    var showSubject: Bool = true
+    var onQuickReply: (() -> Void)? = nil
+    var onToggleCollapse: (() -> Void)? = nil
 
     private var prov: MessageProvenance { message.provenance }
 
@@ -456,6 +565,26 @@ private struct MessageHeaderView: View {
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
                             .fixedSize()
+
+                        if let onQuickReply {
+                            Button(action: onQuickReply) {
+                                Image(systemName: "arrowshape.turn.up.left")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Reply to this message")
+                        }
+
+                        if let onToggleCollapse {
+                            Button(action: onToggleCollapse) {
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Collapse message")
+                        }
                     }
 
                     if let secondaryEmail = secondarySenderAddress {
@@ -479,12 +608,14 @@ private struct MessageHeaderView: View {
             }
 
             // Tier 2: Full-Width Subject Headline
-            Text(message.cleanSubject)
-                .font(.system(size: subjectFontSize, weight: .semibold))
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 1)
+            if showSubject {
+                Text(message.cleanSubject)
+                    .font(.system(size: subjectFontSize, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 1)
+            }
 
             // Tier 3: Quiet Typographic Provenance & Privacy Line (zero pill bubbles, zero squashing)
             HStack(alignment: .firstTextBaseline, spacing: 10) {
