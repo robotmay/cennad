@@ -42,7 +42,7 @@ struct MessageReaderView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 if isThreaded {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(active.cleanSubject)
                                 .font(.system(size: 19, weight: .semibold))
@@ -103,11 +103,14 @@ struct MessageReaderView: View {
                 }
             }
             .task(id: "\(message.id)-\(messages.count)") {
-                guard messages.count > 1 else { return }
-                let targetId = messages.first(where: \.isUnread)?.id ?? messages.last?.id
-                if let targetId {
-                    proxy.scrollTo(targetId, anchor: .top)
+                let allIds = messages.map(\.id)
+                if messages.count > 1 {
+                    let targetId = messages.first(where: \.isUnread)?.id ?? messages.last?.id
+                    if let targetId {
+                        proxy.scrollTo(targetId, anchor: .top)
+                    }
                 }
+                await engine.ensureMessagesHydrated(allIds)
             }
         }
         .quickLookPreview($quickLookURL)

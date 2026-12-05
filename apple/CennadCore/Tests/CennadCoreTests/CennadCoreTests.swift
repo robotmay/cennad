@@ -1946,4 +1946,31 @@ struct CennadCoreTests {
         try store.wipeAllUserData()
         #expect((try store.listOutboxMessages()).isEmpty)
     }
+
+    @Test("messagesInThread returns full decompressed text and HTML bodies for all hydrated messages")
+    func messagesInThreadReturnsFullBodies() throws {
+        let store = try MailStore()
+        var m1 = sampleWireMessage(id: "thr-m1", uid: 1, subject: "Long Thread", categorySlug: "personal", syncSeq: 1)
+        m1.threadKey = "<long-thread@example.org>"
+        var m2 = sampleWireMessage(id: "thr-m2", uid: 2, subject: "Re: Long Thread", categorySlug: "personal", syncSeq: 2)
+        m2.threadKey = "<long-thread@example.org>"
+        try store.upsertMessagesFromWire([m1, m2], newSyncSeq: 2)
+
+        let longBody1 = String(repeating: "First message paragraph with full details. ", count: 25)
+        let longBody2 = String(repeating: "Second message paragraph with full details. ", count: 25)
+        let html2 = "<html><body><p>\(longBody2)</p></body></html>"
+
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(messageId: "thr-m1", textPlain: longBody1, htmlSanitized: nil),
+            HydratedBodyDTO(messageId: "thr-m2", textPlain: longBody2, htmlSanitized: html2)
+        ])
+
+        let anchor = try #require(try store.getMessage(id: "thr-m2"))
+        let thread = try store.messagesInThread(for: anchor)
+        #expect(thread.count == 2)
+        #expect(thread[0].readablePlainTextBody.count > 500)
+        #expect(thread[0].readablePlainTextBody.contains("First message paragraph"))
+        #expect(thread[1].htmlSanitized == html2)
+        #expect(thread[1].readablePlainTextBody.count > 500)
+    }
 }

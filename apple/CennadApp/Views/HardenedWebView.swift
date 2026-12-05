@@ -135,8 +135,9 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
           var docEl = document.documentElement;
           var body = document.body;
           var rectH = docEl ? Math.ceil(docEl.getBoundingClientRect().height) : 0;
+          var docScrollH = docEl ? Math.ceil(docEl.scrollHeight) : 0;
           var bodyScrollH = body ? Math.ceil(body.scrollHeight) + 32 : 0;
-          return Math.max(rectH, bodyScrollH);
+          return Math.max(rectH, docScrollH, bodyScrollH);
         })()
         """
         webView.evaluateJavaScript(js, in: nil, in: .defaultClient) { [weak self] result in

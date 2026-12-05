@@ -615,12 +615,31 @@ public final class SyncEngine {
     }
 
     public func ensureMessageHydrated(_ messageId: String) async {
-        guard let msg = try? store.getMessage(id: messageId), !msg.isHydrated,
+        await ensureMessagesHydrated([messageId])
+    }
+
+    public func ensureMessagesHydrated(_ messageIds: [String]) async {
+        var seen: Set<String> = []
+        let missingIds = messageIds.filter { id in
+            guard !id.isEmpty, seen.insert(id).inserted else { return false }
+            guard let msg = try? store.getMessage(id: id) else { return false }
+            return !msg.isHydrated
+        }
+        guard !missingIds.isEmpty,
               let token = currentToken,
               let client = try? makeClient() else { return }
 
-        if let hydrated = try? await client.hydrateMessages(token: token, messageIds: [messageId]) {
-            try? store.saveHydratedBodies(hydrated)
+        var hydratedAny = false
+        for start in stride(from: 0, to: missingIds.count, by: 10) {
+            let end = min(start + 10, missingIds.count)
+            let batch = Array(missingIds[start..<end])
+            if let hydrated = try? await client.hydrateMessages(token: token, messageIds: batch),
+               !hydrated.isEmpty {
+                try? store.saveHydratedBodies(hydrated)
+                hydratedAny = true
+            }
+        }
+        if hydratedAny {
             reloadFromLocalStore()
         }
     }
