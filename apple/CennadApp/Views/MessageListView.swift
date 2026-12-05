@@ -177,15 +177,7 @@ struct MessageListView: View {
                 }
             }
         }
-        #if os(iOS)
-        .searchable(
-            text: $engine.searchQuery,
-            placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Search subject, sender, or body"
-        )
-        #else
         .searchable(text: $engine.searchQuery, prompt: "Search subject, sender, or body")
-        #endif
         .onSubmit(of: .search) {
             engine.triggerServerSearchNow()
         }
