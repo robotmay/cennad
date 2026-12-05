@@ -180,18 +180,24 @@ defmodule Cennad.Ingest do
 
     synthetic_hydrated =
       Enum.map(synthetic_msgs, fn msg ->
-        env = msg.encrypted_envelope || %{}
+        case recover_and_hydrate_by_message_id(user_id, msg) do
+          {:ok, hydrated_payload} ->
+            hydrated_payload
 
-        %{
-          message_id: msg.id,
-          text_plain: env["preview"] || "",
-          html_sanitized: nil,
-          remote_image_count: 0,
-          blocked_beacon_count: 0,
-          unwrapped_link_count: 0,
-          disguised_links: [],
-          attachments: []
-        }
+          :miss ->
+            env = msg.encrypted_envelope || %{}
+
+            %{
+              message_id: msg.id,
+              text_plain: env["preview"] || "",
+              html_sanitized: nil,
+              remote_image_count: 0,
+              blocked_beacon_count: 0,
+              unwrapped_link_count: 0,
+              disguised_links: [],
+              attachments: []
+            }
+        end
       end)
 
     hydrated =

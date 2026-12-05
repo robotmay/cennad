@@ -623,7 +623,14 @@ public final class SyncEngine {
         let missingIds = messageIds.filter { id in
             guard !id.isEmpty, seen.insert(id).inserted else { return false }
             guard let msg = try? store.getMessage(id: id) else { return false }
-            return !msg.isHydrated
+            if !msg.isHydrated { return true }
+            // Self-heal synthetic Sent messages (uid < 0) previously cached with only the 200-char preview clip
+            if msg.uid < 0,
+               (msg.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               (msg.textPlain ?? "").count <= 205 {
+                return true
+            }
+            return false
         }
         guard !missingIds.isEmpty,
               let token = currentToken,
