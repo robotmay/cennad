@@ -92,6 +92,7 @@ public final class SyncEngine {
     public var contactsAuthorizationState: ContactsAuthorizationState = .notDetermined
     public var localContactsLoadedCount: Int = 0
     public var contactsRevision: Int = 0
+    public var hydrationRevision: Int = 0
 
     /// Per-message resolved proxy image Data URIs (`[messageId: [proxyToken: dataURI]]`).
     public var loadedRemoteImages: [String: [String: String]] = [:]
@@ -131,6 +132,8 @@ public final class SyncEngine {
     private var coalescedReloadTask: Task<Void, Never>?
     @ObservationIgnored
     private var outboxDrainTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var attemptedSentRehydrateIds: Set<String> = []
     @ObservationIgnored
     private var serverSearchTask: Task<Void, Never>?
     @ObservationIgnored
@@ -253,6 +256,7 @@ public final class SyncEngine {
     }
 
     public var selectedMessage: StoredMessage? {
+        _ = hydrationRevision
         guard let id = selectedMessageId else { return nil }
         return try? store.getMessage(id: id)
     }
@@ -389,6 +393,7 @@ public final class SyncEngine {
         coalescedReloadTask = nil
         outboxDrainTask?.cancel()
         outboxDrainTask = nil
+        attemptedSentRehydrateIds.removeAll()
         watermarkSyncTask?.cancel()
         watermarkSyncTask = nil
         pendingWatermarkUpdates = [:]
@@ -567,6 +572,7 @@ public final class SyncEngine {
                 try await Task.detached(priority: .utility) {
                     try storeRef.saveHydratedBodies(hydrated)
                 }.value
+                hydrationRevision &+= 1
                 hydratedTotal += hydrated.count
                 let now = Date()
                 if hydratedTotal <= 12 || now.timeIntervalSince(lastUIReload) >= 0.65 {
@@ -618,16 +624,23 @@ public final class SyncEngine {
         await ensureMessagesHydrated([messageId])
     }
 
+    private func looksLikeClippedSentPreview(_ msg: StoredMessage) -> Bool {
+        guard msg.uid < 0 || msg.mailbox.lowercased().contains("sent") else { return false }
+        guard (msg.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let plain = (msg.textPlain ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plain.isEmpty && plain.count <= 205 else { return false }
+        let prev = msg.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        return prev.count >= 190 && (plain == prev || plain.hasPrefix(String(prev.prefix(180))))
+    }
+
     public func ensureMessagesHydrated(_ messageIds: [String]) async {
         var seen: Set<String> = []
         let missingIds = messageIds.filter { id in
             guard !id.isEmpty, seen.insert(id).inserted else { return false }
             guard let msg = try? store.getMessage(id: id) else { return false }
             if !msg.isHydrated { return true }
-            // Self-heal synthetic Sent messages (uid < 0) previously cached with only the 200-char preview clip
-            if msg.uid < 0,
-               (msg.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               (msg.textPlain ?? "").count <= 205 {
+            if looksLikeClippedSentPreview(msg) && !attemptedSentRehydrateIds.contains(id) {
+                attemptedSentRehydrateIds.insert(id)
                 return true
             }
             return false
@@ -647,6 +660,7 @@ public final class SyncEngine {
             }
         }
         if hydratedAny {
+            hydrationRevision &+= 1
             reloadFromLocalStore()
         }
     }
@@ -1537,6 +1551,7 @@ public final class SyncEngine {
                 try? storeRef.upsertLiveMessage(frame.message, hydrated: frame.hydrated)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.hydrationRevision &+= 1
                     if frame.hydrated == nil && frame.message.categorySlug != "quarantine" {
                         await self.ensureMessageHydrated(frame.message.id)
                     } else {
@@ -1883,7 +1898,8 @@ public final class SyncEngine {
     }
 
     public func messagesInThread(for message: StoredMessage) -> [StoredMessage] {
-        (try? store.messagesInThread(for: message)) ?? [message]
+        _ = hydrationRevision
+        return (try? store.messagesInThread(for: message)) ?? [message]
     }
 
     public func registerAPNsDeviceToken(_ hexToken: String, deviceName: String = "Cennad iOS") {

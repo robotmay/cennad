@@ -316,7 +316,12 @@ defmodule Cennad.Ingest do
           account.junk_mailbox || "Junk",
           account.archive_mailbox || "Archive",
           account.trash_mailbox || "Trash",
-          account.sent_mailbox || "Sent"
+          account.sent_mailbox || "Sent",
+          "Sent",
+          "Sent Items",
+          "Sent Messages",
+          "INBOX.Sent",
+          "[Gmail]/Sent Mail"
         ]
         |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
         |> Enum.uniq()
@@ -398,9 +403,18 @@ defmodule Cennad.Ingest do
           end)
       end
 
+      Logger.info(
+        "Recovered IMAP body by Message-ID msg_id=#{msg.id} old_uid=#{msg.uid} found_box=#{found_box} found_uid=#{found_uid}"
+      )
+
       {:ok, format_hydrated_payload(user_id, msg, raw)}
     else
-      _ -> :miss
+      other ->
+        Logger.warning(
+          "Could not recover IMAP body by Message-ID msg_id=#{msg.id} uid=#{msg.uid} mailbox=#{inspect(msg.mailbox)} message_id_header=#{inspect(msg.message_id_header)} reason=#{inspect(other)}"
+        )
+
+        :miss
     end
   end
 

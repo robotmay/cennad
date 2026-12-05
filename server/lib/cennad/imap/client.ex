@@ -362,7 +362,8 @@ defmodule Cennad.IMAP.Client do
   @doc """
   Appends a raw RFC 5322 message literal to `mailbox` (e.g., saving outbound mail to `Sent`).
   """
-  @spec append(t(), String.t(), [String.t()], binary()) :: {:ok, t()} | {:error, term()}
+  @spec append(t(), String.t(), [String.t()], binary()) ::
+          {:ok, t(), map() | nil} | {:error, term()}
   def append(%__MODULE__{} = client, mailbox, flags, raw_rfc5322)
       when is_binary(mailbox) and is_list(flags) and is_binary(raw_rfc5322) do
     {tag, client} = next_tag(client)
@@ -374,8 +375,9 @@ defmodule Cennad.IMAP.Client do
     with :ok <- client.transport.send(client.socket, header_line),
          {:ok, client} <- await_continuation(client),
          :ok <- client.transport.send(client.socket, [raw_rfc5322, "\r\n"]),
-         {:ok, client, _untagged, _text} <- await_tagged(client, tag, []) do
-      {:ok, client}
+         {:ok, client, _untagged, text} <- await_tagged(client, tag, []) do
+      {code_map, _human} = Wire.parse_response_code(text || "")
+      {:ok, client, Map.get(code_map, :appenduid)}
     else
       {:error, reason, _client} -> {:error, reason}
       {:error, reason} -> {:error, reason}

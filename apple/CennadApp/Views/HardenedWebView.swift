@@ -68,6 +68,19 @@ public struct HardenedWebView: View {
 }
 
 @MainActor
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var coordinator: HardenedNavigationCoordinator?
+
+    init(coordinator: HardenedNavigationCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        coordinator?.handleScriptMessage(message)
+    }
+}
+
+@MainActor
 final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
     var lastLoadedHTML: String = ""
     var lastReportedHeight: CGFloat = 0
@@ -75,6 +88,15 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
     #if os(iOS)
     var contentSizeObservation: NSKeyValueObservation?
     #endif
+
+    func handleScriptMessage(_ message: WKScriptMessage) {
+        guard message.name == "cennadHeight",
+              let num = message.body as? NSNumber else { return }
+        let h = ceil(CGFloat(num.doubleValue))
+        guard h > 12, abs(h - lastReportedHeight) > 1 else { return }
+        lastReportedHeight = h
+        onHeightChange?(h)
+    }
 
     func webView(
         _ webView: WKWebView,
@@ -132,6 +154,10 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
         guard let onHeightChange else { return }
         let js = """
         (function() {
+          var content = document.getElementById('cennad-content');
+          if (content) {
+            return Math.ceil(content.getBoundingClientRect().height) + 32;
+          }
           var docEl = document.documentElement;
           var body = document.body;
           var rectH = docEl ? Math.ceil(docEl.getBoundingClientRect().height) : 0;
@@ -166,7 +192,10 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
     }
     #endif
 
-    static func makeLockedDownWebView(embedsInOuterScrollView: Bool = false) -> WKWebView {
+    static func makeLockedDownWebView(
+        embedsInOuterScrollView: Bool = false,
+        coordinator: HardenedNavigationCoordinator? = nil
+    ) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.preferences.minimumFontSize = 14
@@ -174,6 +203,105 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
         let pagePrefs = WKWebpagePreferences()
         pagePrefs.allowsContentJavaScript = false
         config.defaultWebpagePreferences = pagePrefs
+
+        if let coordinator {
+            config.userContentController.add(
+                WeakScriptMessageHandler(coordinator: coordinator),
+                contentWorld: .defaultClient,
+                name: "cennadHeight"
+            )
+        }
+
+        let quoteCollapseScriptSource = """
+        (function() {
+          var root = document.getElementById('cennad-content') || document.body;
+          if (!root) return;
+
+          function reportHeight() {
+            var h = Math.ceil(root.getBoundingClientRect().height) + 32;
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cennadHeight) {
+              window.webkit.messageHandlers.cennadHeight.postMessage(h);
+            }
+          }
+
+          var marker = root.querySelector('#divRplyFwdMsg, #appendonsend, #mail-editor-reference-message-container, .gmail_quote, .gmail_extra, .yahoo_quoted, blockquote[type="cite"]');
+          if (!marker) {
+            var blockquotes = root.querySelectorAll('blockquote');
+            if (blockquotes.length > 0) {
+              marker = blockquotes[blockquotes.length - 1];
+            }
+          }
+
+          if (marker && !marker.closest('details.cennad-quoted-reply')) {
+            var nodes = [marker];
+            var prev = marker.previousElementSibling;
+            if (prev) {
+              var prevTag = prev.tagName ? prev.tagName.toLowerCase() : '';
+              var prevText = (prev.textContent || '').trim();
+              var looksLikeAttr = (prevTag === 'hr') || (prevText.length > 0 && prevText.length < 220 && (/wrote:\\s*$/i.test(prevText) || /^from:\\s*/i.test(prevText) || /^-{3,}.*original message/i.test(prevText) || /^_{5,}$/.test(prevText)));
+              if (looksLikeAttr) {
+                nodes.unshift(prev);
+              }
+            }
+
+            if (marker.id === 'divRplyFwdMsg' || marker.id === 'appendonsend') {
+              var sib = marker.nextElementSibling;
+              while (sib) {
+                nodes.push(sib);
+                sib = sib.nextElementSibling;
+              }
+            }
+
+            var firstNode = nodes[0];
+            var parent = firstNode.parentNode;
+            if (parent) {
+              var hasLeadingText = false;
+              var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+              var textNode;
+              while ((textNode = walker.nextNode())) {
+                if (nodes.some(function(n) { return n.contains(textNode); })) continue;
+                if ((textNode.nodeValue || '').trim().length > 0) {
+                  hasLeadingText = true;
+                  break;
+                }
+              }
+
+              if (hasLeadingText) {
+                var details = document.createElement('details');
+                details.className = 'cennad-quoted-reply';
+
+                var summary = document.createElement('summary');
+                summary.className = 'cennad-quote-toggle';
+                summary.innerHTML = '<span class="cennad-quote-dots">•••</span><span class="cennad-quote-label-show">Show quoted text</span><span class="cennad-quote-label-hide">Hide quoted text</span>';
+                details.appendChild(summary);
+
+                var bodyWrap = document.createElement('div');
+                bodyWrap.className = 'cennad-quoted-body';
+                parent.insertBefore(details, firstNode);
+                nodes.forEach(function(n) { bodyWrap.appendChild(n); });
+                details.appendChild(bodyWrap);
+
+                details.addEventListener('toggle', function() {
+                  requestAnimationFrame(reportHeight);
+                  setTimeout(reportHeight, 40);
+                });
+              }
+            }
+          }
+
+          if (typeof ResizeObserver !== 'undefined') {
+            new ResizeObserver(function() { reportHeight(); }).observe(root);
+          }
+          requestAnimationFrame(reportHeight);
+        })();
+        """
+        let userScript = WKUserScript(
+            source: quoteCollapseScriptSource,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true,
+            in: .defaultClient
+        )
+        config.userContentController.addUserScript(userScript)
 
         #if os(macOS)
         let wk = NonScrollingHardenedWKWebView(frame: .zero, configuration: config)
@@ -245,7 +373,8 @@ struct PlatformHardenedWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let webView = HardenedNavigationCoordinator.makeLockedDownWebView(
-            embedsInOuterScrollView: embedsInOuterScrollView
+            embedsInOuterScrollView: embedsInOuterScrollView,
+            coordinator: context.coordinator
         )
         webView.navigationDelegate = context.coordinator
         context.coordinator.onHeightChange = onContentHeightChange
@@ -279,7 +408,10 @@ struct PlatformHardenedWebView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        let webView = HardenedNavigationCoordinator.makeLockedDownWebView()
+        let webView = HardenedNavigationCoordinator.makeLockedDownWebView(
+            embedsInOuterScrollView: embedsInOuterScrollView,
+            coordinator: context.coordinator
+        )
         webView.navigationDelegate = context.coordinator
         context.coordinator.onHeightChange = onContentHeightChange
 

@@ -4,6 +4,8 @@ defmodule Cennad.SMTP do
   `APPEND` and automatic Trusted Contact Graph registration.
   """
 
+  require Logger
+
   alias Cennad.{Mail, MIME, Runtime}
   alias Cennad.Privacy.ImageProxy
 
@@ -47,11 +49,33 @@ defmodule Cennad.SMTP do
          all_rcpts = Enum.uniq(to_addrs ++ cc_addrs ++ bcc_addrs),
          :ok <- smtp_sender.(account, sender.email, all_rcpts, raw_rfc5322) do
       # Best-effort APPEND to upstream Sent folder if account runtime is active
-      _ =
-        Runtime.append_message(user_id, account.id, account.sent_mailbox, ["\\Seen"], raw_rfc5322)
+      append_opts =
+        case Runtime.append_message(
+               user_id,
+               account.id,
+               account.sent_mailbox,
+               ["\\Seen"],
+               raw_rfc5322
+             ) do
+          {:ok, %{uid: uid, uid_validity: uv}} when is_integer(uid) and uid > 0 ->
+            [append_uid: uid, append_uid_validity: uv]
+
+          :ok ->
+            []
+
+          {:ok, _} ->
+            []
+
+          {:error, reason} ->
+            Logger.warning(
+              "IMAP APPEND to Sent failed account_id=#{account.id} mailbox=#{inspect(account.sent_mailbox)} reason=#{inspect(reason)}"
+            )
+
+            []
+        end
 
       # Persist outbound message metadata into Sent mailbox & push live to clients
-      record_outbound_sent_message(user_id, account, raw_rfc5322)
+      record_outbound_sent_message(user_id, account, raw_rfc5322, append_opts)
 
       # Automatically register human recipients in the user's Trusted Contact Graph
       for rcpt <- all_rcpts do
@@ -211,10 +235,11 @@ defmodule Cennad.SMTP do
     end
   end
 
-  defp record_outbound_sent_message(user_id, account, raw_rfc5322) do
+  defp record_outbound_sent_message(user_id, account, raw_rfc5322, opts \\ []) do
     mime = MIME.parse(raw_rfc5322)
     prov = Cennad.Provenance.analyze(mime)
-    synthetic_uid = -System.unique_integer([:positive])
+    effective_uid = Keyword.get(opts, :append_uid) || -System.unique_integer([:positive])
+    effective_uv = Keyword.get(opts, :append_uid_validity) || 1
 
     envelope_map = %{
       "subject" => mime.envelope.subject,
@@ -232,8 +257,8 @@ defmodule Cennad.SMTP do
     attrs = %{
       account_id: account.id,
       mailbox: account.sent_mailbox || "Sent",
-      uid: synthetic_uid,
-      uid_validity: 1,
+      uid: effective_uid,
+      uid_validity: effective_uv,
       message_id_header: mime.envelope.message_id,
       thread_key: mime.envelope.thread_key,
       flags: ["\\Seen"],

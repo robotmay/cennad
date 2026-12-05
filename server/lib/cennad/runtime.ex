@@ -264,7 +264,7 @@ defmodule Cennad.Runtime do
   end
 
   @spec append_message(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), [String.t()], binary()) ::
-          :ok | {:error, term()}
+          :ok | {:ok, map()} | {:error, term()}
   def append_message(user_id, account_id, mailbox, flags, raw_rfc5322) do
     call_cmd_worker(
       user_id,

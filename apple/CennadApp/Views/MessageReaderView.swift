@@ -303,6 +303,7 @@ private struct ThreadMessageCardView: View {
 
     @State private var showProvenanceDetails: Bool = false
     @State private var unsubscribeStatus: String?
+    @State private var showQuotedReply: Bool = false
 
     private var hasHTMLBody: Bool {
         !(message.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -348,11 +349,10 @@ private struct ThreadMessageCardView: View {
         return full.isEmpty ? "(Empty message body)" : full
     }
 
-    private var plainBodyAttributedText: AttributedString {
-        let classified = PlainTextQuoteParser.classifyLines(plainBodyDisplayText)
+    private func quotedAttributedText(from lines: [PlainTextQuoteParser.ClassifiedLine]) -> AttributedString {
         var result = AttributedString()
-        for (idx, line) in classified.enumerated() {
-            var segment = AttributedString(idx < classified.count - 1 ? line.text + "\n" : line.text)
+        for (idx, line) in lines.enumerated() {
+            var segment = AttributedString(idx < lines.count - 1 ? line.text + "\n" : line.text)
             if line.quoteDepth >= 2 {
                 segment.foregroundColor = Color.secondary.opacity(0.75)
             } else if line.quoteDepth == 1 || line.isAttributionOrSeparator {
@@ -437,14 +437,53 @@ private struct ThreadMessageCardView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 48)
                 } else if showingPlainText {
-                    Text(plainBodyAttributedText)
-                        .font(.system(size: CGFloat(engine.readerTextSize)))
-                        .lineSpacing(4)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 16)
+                    let split = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(plainBodyDisplayText)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(split.primaryText)
+                            .font(.system(size: CGFloat(engine.readerTextSize)))
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if split.hasQuotedContent {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    showQuotedReply.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text("•••")
+                                        .font(.system(size: 11, weight: .bold))
+                                    Text(showQuotedReply ? "Hide quoted text" : "Show quoted text")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.quaternary.opacity(0.6), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            if showQuotedReply {
+                                HStack(alignment: .top, spacing: 10) {
+                                    RoundedRectangle(cornerRadius: 1)
+                                        .fill(Color.secondary.opacity(0.35))
+                                        .frame(width: 2)
+
+                                    Text(quotedAttributedText(from: split.quotedLines))
+                                        .font(.system(size: CGFloat(engine.readerTextSize)))
+                                        .lineSpacing(4)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 16)
                 } else if let html = message.htmlSanitized {
                     HardenedWebView(
                         sanitizedHTML: html,
@@ -488,6 +527,7 @@ private struct ThreadMessageCardView: View {
             }
         }
         .task(id: message.id) {
+            showQuotedReply = false
             if !message.isHydrated {
                 await engine.ensureMessageHydrated(message.id)
             }

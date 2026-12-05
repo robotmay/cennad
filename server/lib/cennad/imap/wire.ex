@@ -246,6 +246,10 @@ defmodule Cennad.IMAP.Wire do
         [_, n] = match
         %{uid_next: String.to_integer(n)}
 
+      match = Regex.run(~r/^APPENDUID\s+(\d+)\s+(\d+)/i, inner) ->
+        [_, uv, uid] = match
+        %{appenduid: %{uid_validity: String.to_integer(uv), uid: String.to_integer(uid)}}
+
       match = Regex.run(~r/^UNSEEN\s+(\d+)/i, inner) ->
         [_, n] = match
         %{unseen: String.to_integer(n)}

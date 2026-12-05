@@ -152,8 +152,9 @@ defmodule Cennad.Runtime.ImapCommandWorker do
 
   def handle_call({:append, _user_id, {mailbox, flags, raw_rfc5322}}, _from, state) do
     with {:ok, client, state} <- ensure_connected(state),
-         {:ok, client} <- Client.append(client, mailbox, flags, raw_rfc5322) do
-      {:reply, :ok, bump_inactivity_timer(%{state | client: client}), :hibernate}
+         {:ok, client, appenduid} <- Client.append(client, mailbox, flags, raw_rfc5322) do
+      reply = if is_map(appenduid), do: {:ok, appenduid}, else: :ok
+      {:reply, reply, bump_inactivity_timer(%{state | client: client}), :hibernate}
     else
       {:error, reason} ->
         {:reply, {:error, reason}, reset_connection(state), :hibernate}
@@ -235,7 +236,24 @@ defmodule Cennad.Runtime.ImapCommandWorker do
             {client, %{mailbox: box, uid: List.last(uids), uid_validity: client.uid_validity}}
 
           {:ok, client, _empty} ->
-            search_mailboxes_for_message_id(client, rest, clean_id)
+            bare = clean_id |> String.trim_leading("<") |> String.trim_trailing(">") |> String.trim()
+
+            if bare != "" and bare != clean_id do
+              bare_criteria = "HEADER Message-ID #{Cennad.IMAP.Wire.quote_astring(bare)}"
+
+              case Client.uid_search(client, bare_criteria) do
+                {:ok, client, uids} when uids != [] ->
+                  {client, %{mailbox: box, uid: List.last(uids), uid_validity: client.uid_validity}}
+
+                {:ok, client, _} ->
+                  search_mailboxes_for_message_id(client, rest, clean_id)
+
+                {:error, _reason} ->
+                  search_mailboxes_for_message_id(client, rest, clean_id)
+              end
+            else
+              search_mailboxes_for_message_id(client, rest, clean_id)
+            end
 
           {:error, _reason} ->
             search_mailboxes_for_message_id(client, rest, clean_id)

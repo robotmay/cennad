@@ -1973,4 +1973,80 @@ struct CennadCoreTests {
         #expect(thread[1].htmlSanitized == html2)
         #expect(thread[1].readablePlainTextBody.count > 500)
     }
+
+    @Test("PlainTextQuoteParser.splitPrimaryAndTrailingQuote collapses trailing quotes while preserving primary and all-quoted content")
+    func splitPrimaryAndTrailingQuoteBehavior() {
+        let appleReply = """
+        Doh, yeah bring it back in. I'll have another go!
+
+        On 5 Dec 2026, at 08:50, Luke Tobin <luketobin@hotmail.com> wrote:
+        > Thanks for looking at it.
+        >> Earlier message
+        """
+        let appleSplit = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(appleReply)
+        #expect(appleSplit.hasQuotedContent == true)
+        #expect(appleSplit.primaryText == "Doh, yeah bring it back in. I'll have another go!")
+        #expect(appleSplit.quotedLines.first?.text.contains("Luke Tobin") == true)
+        #expect(appleSplit.quotedLines.last?.text == ">> Earlier message")
+
+        let outlookReply = """
+        Sounds good, see you at 10am.
+
+        ________________________________
+        From: Luke Tobin <luketobin@hotmail.com>
+        Sent: 05 December 2026 08:50
+        Subject: Re: Sticky light meter OM1
+
+        Quoted Outlook history
+        """
+        let outlookSplit = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(outlookReply)
+        #expect(outlookSplit.hasQuotedContent == true)
+        #expect(outlookSplit.primaryText == "Sounds good, see you at 10am.")
+        #expect(outlookSplit.quotedLines.first?.text.hasPrefix("____") == true)
+
+        let onlyQuoted = """
+        > Everything in this email is quoted
+        > Nothing above it
+        """
+        let onlySplit = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(onlyQuoted)
+        #expect(onlySplit.hasQuotedContent == false)
+        #expect(onlySplit.primaryText == onlyQuoted)
+
+        let interleaved = """
+        > First question
+        Inline answer here.
+
+        On 4 Dec 2026, Sender wrote:
+        > Trailing history
+        """
+        let interleavedSplit = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(interleaved)
+        #expect(interleavedSplit.hasQuotedContent == true)
+        #expect(interleavedSplit.primaryText.contains("Inline answer here."))
+        #expect(interleavedSplit.quotedLines.last?.text == "> Trailing history")
+    }
+
+    @Test("SyncEngine hydrationRevision bumps and messagesInThread reflects newly hydrated bodies")
+    @MainActor
+    func hydrationRevisionUpdatesOnHydration() throws {
+        let store = try MailStore()
+        var m1 = sampleWireMessage(id: "rev-m1", uid: -123, subject: "Re: Test", categorySlug: "personal", syncSeq: 1)
+        m1.mailbox = "Sent"
+        m1.threadKey = "<rev-thread@example.org>"
+        try store.upsertMessagesFromWire([m1], newSyncSeq: 1)
+
+        let engine = SyncEngine(store: store, credentials: InMemoryCredentialStore())
+        let initialRev = engine.hydrationRevision
+        let initialMsg = try #require(try store.getMessage(id: "rev-m1"))
+        #expect(engine.messagesInThread(for: initialMsg).first?.isHydrated == false)
+
+        let fullBody = String(repeating: "Full reply body text. ", count: 20)
+        try store.saveHydratedBodies([HydratedBodyDTO(messageId: "rev-m1", textPlain: fullBody, htmlSanitized: nil)])
+        engine.hydrationRevision &+= 1
+        engine.reloadFromLocalStore()
+
+        #expect(engine.hydrationRevision == initialRev + 1)
+        let updated = try #require(engine.messagesInThread(for: initialMsg).first)
+        #expect(updated.isHydrated == true)
+        #expect(updated.readablePlainTextBody.count > 300)
+    }
 }

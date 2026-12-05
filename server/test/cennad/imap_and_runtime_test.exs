@@ -296,5 +296,10 @@ defmodule Cennad.ImapAndRuntimeTest do
       assert String.starts_with?(Ecto.Changeset.get_change(cs, :thread_key), "sha256:")
       assert byte_size(Ecto.Changeset.get_change(cs, :thread_key)) <= 255
     end
+
+    test "Wire.parse_response_code parses APPENDUID response code" do
+      assert {%{appenduid: %{uid_validity: 42, uid: 568}}, "Append completed."} =
+               Cennad.IMAP.Wire.parse_response_code("[APPENDUID 42 568] Append completed.")
+    end
   end
 end

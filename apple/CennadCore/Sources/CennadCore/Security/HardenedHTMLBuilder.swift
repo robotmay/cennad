@@ -148,6 +148,33 @@ public enum HardenedHTMLBuilder {
             }
             .cennad-att-name { font-weight: 600; }
             .cennad-att-size { opacity: 0.65; font-size: 12.5px; }
+            details.cennad-quoted-reply {
+              margin-top: 12px;
+            }
+            summary.cennad-quote-toggle {
+              display: inline-flex;
+              align-items: center;
+              gap: 6px;
+              padding: 3px 10px;
+              border-radius: 999px;
+              background: rgba(128, 128, 128, 0.14);
+              color: rgba(128, 128, 128, 0.95);
+              font-size: 12px;
+              font-weight: 500;
+              cursor: pointer;
+              list-style: none;
+              user-select: none;
+              -webkit-user-select: none;
+            }
+            summary.cennad-quote-toggle::-webkit-details-marker { display: none; }
+            details.cennad-quoted-reply:not([open]) .cennad-quote-label-hide { display: none; }
+            details.cennad-quoted-reply[open] .cennad-quote-label-show { display: none; }
+            .cennad-quoted-body {
+              margin-top: 10px;
+              padding-left: 12px;
+              border-left: 2px solid rgba(128, 128, 128, 0.35);
+              opacity: 0.85;
+            }
             @media (prefers-color-scheme: dark) {
               body { background-color: transparent; color: #f2f2f7; }
               a { color: #60a5fa; }
@@ -155,8 +182,10 @@ public enum HardenedHTMLBuilder {
           </style>
         </head>
         <body>
+        <div id="cennad-content">
         \(body)
         \(attachmentGalleryHTML)
+        </div>
         </body>
         </html>
         """
@@ -362,6 +391,87 @@ public enum PlainTextQuoteParser {
             self.quoteDepth = quoteDepth
             self.isAttributionOrSeparator = isAttributionOrSeparator
         }
+    }
+
+    public struct BodyQuoteSplit: Equatable, Sendable {
+        public let primaryText: String
+        public let quotedLines: [ClassifiedLine]
+        public var hasQuotedContent: Bool { !quotedLines.isEmpty }
+
+        public init(primaryText: String, quotedLines: [ClassifiedLine]) {
+            self.primaryText = primaryText
+            self.quotedLines = quotedLines
+        }
+    }
+
+    public static func splitPrimaryAndTrailingQuote(_ text: String) -> BodyQuoteSplit {
+        let classified = classifyLines(text)
+        guard !classified.isEmpty else {
+            return BodyQuoteSplit(primaryText: text, quotedLines: [])
+        }
+
+        var idx = classified.count - 1
+        // Skip trailing blank lines
+        while idx >= 0 && classified[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            idx -= 1
+        }
+        guard idx >= 0 else {
+            return BodyQuoteSplit(primaryText: text, quotedLines: [])
+        }
+
+        var foundQuotedLine = false
+        var splitIndex = classified.count
+
+        while idx >= 0 {
+            let line = classified[idx]
+            let isBlank = line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if line.quoteDepth > 0 || line.isAttributionOrSeparator {
+                foundQuotedLine = true
+                splitIndex = idx
+                idx -= 1
+            } else if isBlank && foundQuotedLine {
+                splitIndex = idx
+                idx -= 1
+            } else {
+                break
+            }
+        }
+
+        guard foundQuotedLine, splitIndex > 0, splitIndex < classified.count else {
+            return BodyQuoteSplit(primaryText: text, quotedLines: [])
+        }
+
+        var primarySlice = Array(classified[..<splitIndex])
+        while let last = primarySlice.last,
+              last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            primarySlice.removeLast()
+        }
+
+        let hasPrimaryText = primarySlice.contains {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard hasPrimaryText else {
+            return BodyQuoteSplit(primaryText: text, quotedLines: [])
+        }
+
+        var quotedSlice = Array(classified[splitIndex...])
+        while let first = quotedSlice.first,
+              first.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            quotedSlice.removeFirst()
+        }
+        while let last = quotedSlice.last,
+              last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            quotedSlice.removeLast()
+        }
+
+        guard !quotedSlice.isEmpty else {
+            return BodyQuoteSplit(primaryText: text, quotedLines: [])
+        }
+
+        return BodyQuoteSplit(
+            primaryText: primarySlice.map(\.text).joined(separator: "\n"),
+            quotedLines: quotedSlice
+        )
     }
 
     public static func classifyLines(_ text: String) -> [ClassifiedLine] {
