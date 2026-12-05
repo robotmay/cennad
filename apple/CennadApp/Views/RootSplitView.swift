@@ -109,7 +109,8 @@ public struct RootSplitView: View {
                         case .drafts:
                             DraftsListView(
                                 engine: engine,
-                                onOpenDraft: { draft in triggerCompose(draft) }
+                                onOpenDraft: { draft in triggerCompose(draft) },
+                                onEditAccount: { acc in editingAccount = acc }
                             )
                         default:
                             MessageListView(
@@ -118,18 +119,9 @@ public struct RootSplitView: View {
                                 onReclassify: { msg in correctingMessage = msg },
                                 onSwitchCategory: { slug in
                                     destinationBinding.wrappedValue = .category(slug)
-                                }
+                                },
+                                onEditAccount: { acc in editingAccount = acc }
                             )
-                        }
-                    }
-                    .safeAreaInset(edge: .top, spacing: 0) {
-                        if engine.accounts.contains(where: { $0.status == "error" || !($0.lastError ?? "").isEmpty }) {
-                            VStack(spacing: 0) {
-                                AccountErrorBannerStrip(
-                                    engine: engine,
-                                    onEditAccount: { acc in editingAccount = acc }
-                                )
-                            }
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 315, ideal: 370, max: 480)
@@ -242,9 +234,13 @@ public struct RootSplitView: View {
 private struct DraftsListView: View {
     @Bindable var engine: SyncEngine
     let onOpenDraft: (ComposeDraft) -> Void
+    var onEditAccount: ((MailAccountRecord) -> Void)? = nil
 
     var body: some View {
         List {
+            if let onEditAccount {
+                AccountErrorBannerStrip(engine: engine, onEditAccount: onEditAccount)
+            }
             if !engine.drafts.isEmpty {
                 Section {
                     ForEach(engine.drafts) { draft in
@@ -533,7 +529,7 @@ private struct BulkSelectionDetailView: View {
     }
 }
 
-private struct AccountErrorBannerStrip: View {
+struct AccountErrorBannerStrip: View {
     @Bindable var engine: SyncEngine
     let onEditAccount: (MailAccountRecord) -> Void
 

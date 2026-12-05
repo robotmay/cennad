@@ -11,6 +11,7 @@ struct MessageListView: View {
     let onCompose: (ComposeDraft) -> Void
     let onReclassify: (StoredMessage) -> Void
     var onSwitchCategory: ((String) -> Void)? = nil
+    var onEditAccount: ((MailAccountRecord) -> Void)? = nil
 
     @State private var markReadTask: Task<Void, Never>?
     @State private var isPrioritySectionExpanded: Bool = false
@@ -37,6 +38,10 @@ struct MessageListView: View {
 
     var body: some View {
         List(selection: $engine.selectedMessageIds) {
+            if let onEditAccount {
+                AccountErrorBannerStrip(engine: engine, onEditAccount: onEditAccount)
+            }
+
             if engine.selectedMailboxScope == .inbox,
                engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 ForEach(engine.accountsAwaitingBackfillConfirmation) { account in
