@@ -561,9 +561,11 @@ public final class SyncEngine {
             }.value
         }
 
-        // 6. Pre-cache attachments if device mode is "recent" or "all"
+        // 6. Pre-cache attachments in the background so pull-to-refresh settles immediately
         if attachmentCacheMode != "on_demand" {
-            await prefetchAttachmentsIfConfigured(client: client, token: token)
+            Task { @MainActor [weak self] in
+                await self?.prefetchAttachmentsIfConfigured(client: client, token: token)
+            }
         }
         refreshLocalStorageStats()
 

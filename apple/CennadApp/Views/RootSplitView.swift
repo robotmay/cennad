@@ -100,12 +100,7 @@ public struct RootSplitView: View {
                     )
                     .navigationSplitViewColumnWidth(min: 235, ideal: 260, max: 320)
                 } content: {
-                    VStack(spacing: 0) {
-                        AccountErrorBannerStrip(
-                            engine: engine,
-                            onEditAccount: { acc in editingAccount = acc }
-                        )
-
+                    Group {
                         switch destination {
                         case .triageStudio:
                             TriageStudioListView(engine: engine, selectedItem: $studioSelection)
@@ -125,6 +120,16 @@ public struct RootSplitView: View {
                                     destinationBinding.wrappedValue = .category(slug)
                                 }
                             )
+                        }
+                    }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        if engine.accounts.contains(where: { $0.status == "error" || !($0.lastError ?? "").isEmpty }) {
+                            VStack(spacing: 0) {
+                                AccountErrorBannerStrip(
+                                    engine: engine,
+                                    onEditAccount: { acc in editingAccount = acc }
+                                )
+                            }
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 315, ideal: 370, max: 480)
@@ -308,6 +313,7 @@ private struct DraftsListView: View {
         .listSectionSpacing(0)
         .environment(\.defaultMinListRowHeight, 28)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.automatic, for: .navigationBar)
         .refreshable {
             await Task { @MainActor in
                 try? await engine.performFullSync()
