@@ -8,7 +8,7 @@ public final class SyncEngine {
     public var currentUser: CennadUser?
     public var isRestoringSession: Bool = false
     public var serverURLString: String
-    public static let pageSize: Int = 2_000
+    public static let pageSize: Int = 200
     public var listPageSize: Int = SyncEngine.pageSize
     private var isLoadingMorePage: Bool = false
 
@@ -1445,8 +1445,9 @@ public final class SyncEngine {
         showPriorityOnly = priorityOnly
         selectedCategorySlug = categorySlug
         selectedMessageIds = []
-        reloadMessageWindowOnly()
-        if isMessageListVisible {
+        let willMarkViewed = isMessageListVisible && currentMailboxBucketKey != nil
+        reloadMessageWindowOnly(refreshOtherSummaries: !willMarkViewed)
+        if willMarkViewed {
             markCurrentBucketViewed()
         }
     }
@@ -1918,8 +1919,7 @@ public final class SyncEngine {
 
     public func loadMoreMessagesIfNearEnd(appearingRowId: String) {
         guard hasMoreMessages && !isLoadingMorePage else { return }
-        let thresholdIndex = max(0, messageRows.count - 40)
-        if let idx = messageRows.firstIndex(where: { $0.id == appearingRowId }), idx >= thresholdIndex {
+        if messageRows.suffix(40).contains(where: { $0.id == appearingRowId }) {
             isLoadingMorePage = true
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -2086,7 +2086,7 @@ public final class SyncEngine {
         refreshOtherCategoriesNewSummaries()
     }
 
-    private func reloadMessageWindowOnly() {
+    private func reloadMessageWindowOnly(refreshOtherSummaries: Bool = true) {
         let limit = max(listPageSize, currentListLimit)
         let threaded = groupByThread
         let scope = selectedMailboxScope
@@ -2135,7 +2135,9 @@ public final class SyncEngine {
                 hasMoreMessages = false
             }
         }
-        refreshOtherCategoriesNewSummaries()
+        if refreshOtherSummaries {
+            refreshOtherCategoriesNewSummaries()
+        }
     }
 
     private func replayOfflineOutbox(client: CennadAPIClient, token: String) async {

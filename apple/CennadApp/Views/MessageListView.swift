@@ -20,13 +20,10 @@ struct MessageListView: View {
         Set(engine.accounts.map { $0.emailAddress.lowercased() })
     }
 
-    private var unreadPriorityIdSet: Set<String> {
-        Set(engine.unreadPriorityRows.map(\.id))
-    }
-
     private var regularChronologicalRows: [MessageListRow] {
         guard !engine.unreadPriorityRows.isEmpty else { return engine.messageRows }
-        return engine.messageRows.filter { !unreadPriorityIdSet.contains($0.id) }
+        let priorityIds = Set(engine.unreadPriorityRows.map(\.id))
+        return engine.messageRows.filter { !priorityIds.contains($0.id) }
     }
 
     private var visiblePriorityRows: [MessageListRow] {
@@ -167,9 +164,10 @@ struct MessageListView: View {
                 }
             }
 
-            if !engine.unreadPriorityRows.isEmpty && !regularChronologicalRows.isEmpty {
+            let regularRows = regularChronologicalRows
+            if !engine.unreadPriorityRows.isEmpty && !regularRows.isEmpty {
                 Section {
-                    regularMessagesSectionContent
+                    regularMessagesSectionContent(regularRows)
                 } header: {
                     Text("Messages")
                         .font(.footnote.weight(.semibold))
@@ -178,7 +176,7 @@ struct MessageListView: View {
                 }
             } else {
                 Section {
-                    regularMessagesSectionContent
+                    regularMessagesSectionContent(regularRows)
                 }
             }
         }
@@ -272,15 +270,12 @@ struct MessageListView: View {
         }
         .onChange(of: engine.currentMailboxBucketKey) { _, _ in
             isPrioritySectionExpanded = false
-            if engine.isMessageListVisible {
-                engine.markCurrentBucketViewed()
-            }
         }
     }
 
     @ViewBuilder
-    private var regularMessagesSectionContent: some View {
-        ForEach(regularChronologicalRows) { row in
+    private func regularMessagesSectionContent(_ rows: [MessageListRow]) -> some View {
+        ForEach(rows) { row in
             configuredMessageRow(row, isHighlightedPriority: false)
         }
 
@@ -358,15 +353,16 @@ struct MessageListView: View {
             messageContextMenu(for: row)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: engine.selectedMailboxScope != .trash) {
-            let swipeIds = engine.expandThreadMessageIds([row.id])
             if engine.selectedMailboxScope == .trash {
                 Button(role: .destructive) {
+                    let swipeIds = engine.expandThreadMessageIds([row.id])
                     Task { await engine.moveMessages(swipeIds, to: "delete_permanent") }
                 } label: {
                     Label("Delete", systemImage: "trash.slash")
                 }
 
                 Button {
+                    let swipeIds = engine.expandThreadMessageIds([row.id])
                     Task { await engine.moveMessages(swipeIds, to: "restore") }
                 } label: {
                     Label("Restore", systemImage: "arrow.uturn.backward")
@@ -374,6 +370,7 @@ struct MessageListView: View {
                 .tint(.teal)
             } else {
                 Button(role: .destructive) {
+                    let swipeIds = engine.expandThreadMessageIds([row.id])
                     Task { await engine.moveMessages(swipeIds, to: "trash") }
                 } label: {
                     Label("Trash", systemImage: "trash")
@@ -381,6 +378,7 @@ struct MessageListView: View {
 
                 if engine.selectedMailboxScope != .archive {
                     Button {
+                        let swipeIds = engine.expandThreadMessageIds([row.id])
                         Task { await engine.moveMessages(swipeIds, to: "archive") }
                     } label: {
                         Label("Archive", systemImage: "archivebox")
@@ -388,6 +386,7 @@ struct MessageListView: View {
                     .tint(.indigo)
                 } else {
                     Button {
+                        let swipeIds = engine.expandThreadMessageIds([row.id])
                         Task { await engine.moveMessages(swipeIds, to: "inbox") }
                     } label: {
                         Label("Inbox", systemImage: "tray.and.arrow.down")
@@ -397,6 +396,7 @@ struct MessageListView: View {
 
                 if row.categorySlug != "quarantine" {
                     Button {
+                        let swipeIds = engine.expandThreadMessageIds([row.id])
                         Task {
                             await engine.markVerdictBulk(
                                 swipeIds,
@@ -410,6 +410,7 @@ struct MessageListView: View {
                     .tint(.orange)
                 } else {
                     Button {
+                        let swipeIds = engine.expandThreadMessageIds([row.id])
                         Task {
                             await engine.markVerdictBulk(
                                 swipeIds,
@@ -425,9 +426,9 @@ struct MessageListView: View {
             }
         }
         .swipeActions(edge: .leading) {
-            let swipeIds = engine.expandThreadMessageIds([row.id])
             if engine.selectedMailboxScope == .trash {
                 Button {
+                    let swipeIds = engine.expandThreadMessageIds([row.id])
                     Task { await engine.moveMessages(swipeIds, to: "restore") }
                 } label: {
                     Label("Restore", systemImage: "arrow.uturn.backward")
@@ -436,6 +437,7 @@ struct MessageListView: View {
             }
 
             Button {
+                let swipeIds = engine.expandThreadMessageIds([row.id])
                 Task { await engine.setReadBulk(swipeIds, read: row.isUnread) }
             } label: {
                 Label(
@@ -471,8 +473,8 @@ struct MessageListView: View {
 
     @ViewBuilder
     private func messageContextMenu(for row: MessageListRow) -> some View {
-        let ids = targetIds(for: row)
         let isBulk = isMultiRowTarget(for: row)
+        let bulkCount = engine.selectedMessageIds.count
 
         if !isBulk {
             Button {
@@ -512,17 +514,19 @@ struct MessageListView: View {
         }
 
         Button {
+            let ids = targetIds(for: row)
             Task { await engine.setReadBulk(ids, read: row.isUnread) }
         } label: {
             Label(
                 isBulk
-                    ? (row.isUnread ? "Mark \(ids.count) as Read" : "Mark \(ids.count) as Unread")
+                    ? (row.isUnread ? "Mark \(bulkCount) as Read" : "Mark \(bulkCount) as Unread")
                     : (row.isUnread ? "Mark as Read" : "Mark as Unread"),
                 systemImage: row.isUnread ? "envelope.open" : "envelope.badge"
             )
         }
 
         Button {
+            let ids = targetIds(for: row)
             Task { await engine.setFlaggedBulk(ids, flagged: !row.isFlagged) }
         } label: {
             Label(
@@ -535,12 +539,14 @@ struct MessageListView: View {
 
         if engine.selectedMailboxScope == .trash {
             Button {
+                let ids = targetIds(for: row)
                 Task { await engine.moveMessages(ids, to: "restore") }
             } label: {
-                Label(restoreMenuTitle(for: row, isBulk: isBulk, count: ids.count), systemImage: "arrow.uturn.backward")
+                Label(restoreMenuTitle(for: row, isBulk: isBulk, count: bulkCount), systemImage: "arrow.uturn.backward")
             }
 
             Button(role: .destructive) {
+                let ids = targetIds(for: row)
                 Task { await engine.moveMessages(ids, to: "delete_permanent") }
             } label: {
                 Label("Delete Permanently", systemImage: "trash.slash")
@@ -548,12 +554,14 @@ struct MessageListView: View {
         } else {
             if engine.selectedMailboxScope != .archive {
                 Button {
+                    let ids = targetIds(for: row)
                     Task { await engine.moveMessages(ids, to: "archive") }
                 } label: {
-                    Label(isBulk ? "Archive \(ids.count) Messages" : "Archive", systemImage: "archivebox")
+                    Label(isBulk ? "Archive \(bulkCount) Messages" : "Archive", systemImage: "archivebox")
                 }
             } else {
                 Button {
+                    let ids = targetIds(for: row)
                     Task { await engine.moveMessages(ids, to: "inbox") }
                 } label: {
                     Label("Move to Inbox", systemImage: "tray.and.arrow.down")
@@ -561,9 +569,10 @@ struct MessageListView: View {
             }
 
             Button(role: .destructive) {
+                let ids = targetIds(for: row)
                 Task { await engine.moveMessages(ids, to: "trash") }
             } label: {
-                Label(isBulk ? "Move \(ids.count) to Trash" : "Move to Trash", systemImage: "trash")
+                Label(isBulk ? "Move \(bulkCount) to Trash" : "Move to Trash", systemImage: "trash")
             }
         }
 
@@ -585,6 +594,7 @@ struct MessageListView: View {
         Menu {
             ForEach(engine.categories) { cat in
                 Button {
+                    let ids = targetIds(for: row)
                     Task {
                         let verdict = cat.moveToJunk ? "junk" : "keep"
                         await engine.markVerdictBulk(ids, verdict: verdict, categorySlug: cat.slug)
@@ -605,6 +615,7 @@ struct MessageListView: View {
 
         if row.categorySlug != "quarantine" {
             Button(role: .destructive) {
+                let ids = targetIds(for: row)
                 Task {
                     await engine.markVerdictBulk(ids, verdict: "junk", categorySlug: "quarantine")
                 }
@@ -613,6 +624,7 @@ struct MessageListView: View {
             }
         } else {
             Button {
+                let ids = targetIds(for: row)
                 Task {
                     await engine.markVerdictBulk(ids, verdict: "keep", categorySlug: "personal")
                 }

@@ -1824,5 +1824,37 @@ struct CennadCoreTests {
         #expect(engine.messageRows.count == 2)
         let expanded = Set(engine.expandThreadMessageIds(engine.messageRows.map(\.id)))
         #expect(expanded == Set(["q-1a", "q-1b", "q-2a"]))
+
+        let sqlExpandedQuarantine = try store.messageIdsInSameThreadAndScope(
+            messageId: "q-1a",
+            mailboxScope: .inbox,
+            categorySlug: "quarantine"
+        )
+        #expect(Set(sqlExpandedQuarantine) == Set(["q-1a", "q-1b"]))
+
+        let sqlExpandedInbox = try store.messageIdsInSameThreadAndScope(
+            messageId: "inbox-1c",
+            mailboxScope: .inbox,
+            categorySlug: "personal"
+        )
+        #expect(sqlExpandedInbox == ["inbox-1c"])
+    }
+
+    @Test("markBucketViewed skips redundant writes once seeded and up to date")
+    func markBucketViewedNoOpFastPath() throws {
+        let store = try MailStore()
+        let key = MailStore.categoryBucketKey("personal")
+
+        let first = try store.markBucketViewed(key, upTo: 1000.0)
+        #expect(first == true)
+
+        let same = try store.markBucketViewed(key, upTo: 1000.0)
+        #expect(same == false)
+
+        let older = try store.markBucketViewed(key, upTo: 950.0)
+        #expect(older == false)
+
+        let newer = try store.markBucketViewed(key, upTo: 1050.0)
+        #expect(newer == true)
     }
 }

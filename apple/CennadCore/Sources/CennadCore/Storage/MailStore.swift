@@ -297,6 +297,21 @@ public final class MailStore: Sendable {
             }
         }
 
+        migrator.registerMigration("v11_mailbox_feed_indexes") { db in
+            try db.execute(
+                sql: "CREATE INDEX IF NOT EXISTS idx_messages_mailbox_cat_received ON messages(mailbox, categorySlug, receivedAt DESC, syncSeq DESC)"
+            )
+            try db.execute(
+                sql: "CREATE INDEX IF NOT EXISTS idx_messages_mailbox_received ON messages(mailbox, receivedAt DESC, syncSeq DESC)"
+            )
+            try db.execute(
+                sql: "CREATE INDEX IF NOT EXISTS idx_messages_category_received ON messages(categorySlug, receivedAt DESC, syncSeq DESC)"
+            )
+            try db.execute(
+                sql: "CREATE INDEX IF NOT EXISTS idx_messages_unread_priority_received ON messages(isUnreadFlag, mailbox, priority, receivedAt DESC, syncSeq DESC)"
+            )
+        }
+
         return migrator
     }
 
@@ -1720,15 +1735,21 @@ public final class MailStore: Sendable {
         categorySlug: String?
     ) throws -> [String] {
         try dbWriter.read { db in
-            guard let msg = try StoredMessage.fetchOne(db, key: messageId) else { return [messageId] }
-            let key = (msg.threadKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT threadKey, mailbox FROM messages WHERE id = ?",
+                arguments: [messageId]
+            ) else { return [messageId] }
+            let rawKey: String? = row["threadKey"]
+            let mailbox: String = row["mailbox"]
+            let key = (rawKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty else { return [messageId] }
 
             var sql = """
                 SELECT id FROM messages
-                WHERE deletedAt IS NULL AND threadKey = ? AND mailbox = ?
+                WHERE threadKey = ? AND mailbox = ?
                 """
-            let args: [DatabaseValueConvertible] = [key, msg.mailbox]
+            let args: [DatabaseValueConvertible] = [key, mailbox]
             if mailboxScope == .inbox {
                 if categorySlug == "quarantine" {
                     sql += " AND categorySlug = 'quarantine'"
@@ -2382,8 +2403,20 @@ public final class MailStore: Sendable {
 
     @discardableResult
     public func markBucketViewed(_ bucketKey: String, upTo timestamp: Double) throws -> Bool {
-        try dbWriter.write { db in
-            let metaKey = "seen_bucket_ts:\(bucketKey)"
+        let metaKey = "seen_bucket_ts:\(bucketKey)"
+        let alreadyUpToDate = try dbWriter.read { db -> Bool in
+            guard try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'seen_watermarks_seeded'") == "1",
+                  let existingRaw = try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = ?", arguments: [metaKey]),
+                  let existing = Double(existingRaw) else {
+                return false
+            }
+            return timestamp <= existing + 0.001
+        }
+        if alreadyUpToDate {
+            return false
+        }
+
+        return try dbWriter.write { db in
             let existing = (try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = ?", arguments: [metaKey]))
                 .flatMap(Double.init) ?? 0
             let nextVal = max(existing, timestamp)
