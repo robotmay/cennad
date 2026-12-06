@@ -169,12 +169,14 @@ struct SidebarView: View {
                 .keyboardShortcut("n", modifiers: [.command, .shift])
             }
             #if os(iOS)
-            ToolbarItem(placement: .bottomBar) {
+            ToolbarItemGroup(placement: .bottomBar) {
                 Button {
                     showingSettingsSheet = true
                 } label: {
                     Label("Settings", systemImage: "gearshape")
                 }
+
+                Spacer()
             }
             #endif
         }
