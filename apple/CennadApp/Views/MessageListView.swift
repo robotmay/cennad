@@ -51,6 +51,10 @@ struct MessageListView: View {
         engine.selectedMailboxScope == .inbox && engine.selectedCategorySlug == nil
     }
 
+    private var showCategoryBadgeOnRows: Bool {
+        isUnifiedInbox || !engine.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var regularChronologicalRows: [MessageListRow] {
         guard !engine.unreadPriorityRows.isEmpty else { return engine.messageRows }
         let priorityIds = Set(engine.unreadPriorityRows.map(\.id))
@@ -212,7 +216,7 @@ struct MessageListView: View {
                 }
             }
         }
-        .searchable(text: $engine.searchQuery, prompt: "Search subject, sender, or body")
+        .searchable(text: $engine.searchQuery, prompt: "Search all mail")
         .onSubmit(of: .search) {
             engine.triggerServerSearchNow()
         }
@@ -367,7 +371,7 @@ struct MessageListView: View {
 
     @ViewBuilder
     private func configuredMessageRow(_ row: MessageListRow, isHighlightedPriority: Bool) -> some View {
-        let category = isUnifiedInbox ? categoriesBySlug[row.categorySlug] : nil
+        let category = showCategoryBadgeOnRows ? categoriesBySlug[row.categorySlug] : nil
         MessageRowView(
             row: row,
             matchedContact: engine.contactsBridge.lookup(email: row.fromAddress),

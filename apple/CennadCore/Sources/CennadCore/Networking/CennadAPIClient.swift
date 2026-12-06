@@ -344,7 +344,7 @@ public final class CennadAPIClient: Sendable {
     public func searchMessages(
         token: String,
         query: String,
-        mailbox: String = "inbox",
+        mailbox: String = "all",
         limit: Int = 40
     ) async throws -> [MessageWireDTO] {
         struct Body: Encodable {

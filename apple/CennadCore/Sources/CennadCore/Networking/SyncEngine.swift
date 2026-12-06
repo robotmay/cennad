@@ -29,7 +29,7 @@ public final class SyncEngine {
         let limit = min(max(listPageSize, currentListLimit), listPageSize)
         let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSearch.isEmpty {
-            return (try? store.searchMessages(query: trimmedSearch, categorySlug: selectedCategorySlug, limit: limit)) ?? []
+            return (try? store.searchMessages(query: trimmedSearch, categorySlug: nil, limit: limit)) ?? []
         }
         return (try? store.listMessages(categorySlug: selectedCategorySlug, priorityOnly: showPriorityOnly, limit: limit)) ?? []
     }
@@ -147,7 +147,7 @@ public final class SyncEngine {
     @ObservationIgnored
     private var serverSearchTask: Task<Void, Never>?
     @ObservationIgnored
-    private var lastServerSearchQuery: String = ""
+    private var lastServerSearchKey: String = ""
     @ObservationIgnored
     private var serverSearchMatchedRows: [MessageListRow] = []
     @ObservationIgnored
@@ -437,7 +437,7 @@ public final class SyncEngine {
         serverSearchTask?.cancel()
         serverSearchTask = nil
         serverSearchMatchedRows = []
-        lastServerSearchQuery = ""
+        lastServerSearchKey = ""
         isSearchingServer = false
         isLoadingOlderFromServer = false
         hasOlderMessagesOnServer = false
@@ -1889,6 +1889,7 @@ public final class SyncEngine {
     }
 
     public func selectMailboxFilter(categorySlug: String?, priorityOnly: Bool) {
+        let prevScope = selectedMailboxScope
         currentListLimit = listPageSize
         selectedMailboxScope = .inbox
         showPriorityOnly = priorityOnly
@@ -1904,15 +1905,25 @@ public final class SyncEngine {
             markCurrentBucketViewed()
         }
         #endif
+        if prevScope != .inbox && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lastServerSearchKey = ""
+            handleSearchQueryChanged()
+        }
     }
 
     public func selectSpecialMailbox(_ scope: MailboxScope) {
+        let prevScope = selectedMailboxScope
         currentListLimit = listPageSize
         selectedMailboxScope = scope
         showPriorityOnly = false
         selectedCategorySlug = nil
         selectedMessageIds = []
         reloadMessageWindowOnly()
+
+        if scope != prevScope && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lastServerSearchKey = ""
+            handleSearchQueryChanged()
+        }
 
         if scope != .inbox {
             Task {
@@ -2428,7 +2439,7 @@ public final class SyncEngine {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else {
             isSearchingServer = false
-            lastServerSearchQuery = ""
+            lastServerSearchKey = ""
             serverSearchMatchedRows = []
             reloadMessageWindowOnly()
             return
@@ -2446,28 +2457,28 @@ public final class SyncEngine {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return }
         serverSearchTask = Task { @MainActor [weak self] in
-            await self?.executeServerSearch(trimmed)
+            await self?.executeServerSearch(trimmed, force: true)
         }
     }
 
-    public func executeServerSearch(_ query: String) async {
+    public func executeServerSearch(_ query: String, force: Bool = false) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2,
-              trimmed != lastServerSearchQuery,
-              let token = currentToken,
-              let client = try? makeClient() else { return }
-
-        isSearchingServer = true
-        defer { isSearchingServer = false }
-
         let mailboxParam: String = {
             switch selectedMailboxScope {
-            case .inbox: return "inbox"
+            case .inbox: return "all"
             case .sent: return "sent"
             case .archive: return "archive"
             case .trash: return "trash"
             }
         }()
+        let searchKey = "\(mailboxParam)::\(trimmed)"
+        guard trimmed.count >= 2,
+              force || searchKey != lastServerSearchKey,
+              let token = currentToken,
+              let client = try? makeClient() else { return }
+
+        isSearchingServer = true
+        defer { isSearchingServer = false }
 
         do {
             let found = try await client.searchMessages(
@@ -2485,7 +2496,7 @@ public final class SyncEngine {
                 return try storeRef.listMessageRows(matchingIds: found.map(\.id))
             }.value
 
-            lastServerSearchQuery = trimmed
+            lastServerSearchKey = searchKey
             serverSearchMatchedRows = foundRows
             reloadMessageWindowOnly()
         } catch {
@@ -2815,7 +2826,7 @@ public final class SyncEngine {
             if let page = try? store.searchMessageRowsPage(
                 query: trimmedSearch,
                 mailboxScope: scope,
-                categorySlug: selectedCategorySlug,
+                categorySlug: nil,
                 groupByThread: threaded,
                 limit: limit
             ) {
@@ -2824,10 +2835,11 @@ public final class SyncEngine {
                 for remoteRow in serverSearchMatchedRows where seenIds.insert(remoteRow.id).inserted {
                     combined.append(remoteRow)
                 }
+                combined.sort { $0.receivedAt > $1.receivedAt }
                 messageRows = combined
                 hasMoreMessages = page.hasMore
             } else {
-                messageRows = serverSearchMatchedRows
+                messageRows = serverSearchMatchedRows.sorted { $0.receivedAt > $1.receivedAt }
                 hasMoreMessages = false
             }
         } else {

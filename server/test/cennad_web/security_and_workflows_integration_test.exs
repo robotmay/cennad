@@ -1194,6 +1194,31 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
         uid99_msg = Enum.find(search_res["messages"], &(&1["uid"] == 99))
         assert uid99_msg["triage_status"] == "search_discovered"
 
+        # Default mailbox ("all") also searches Archive & Sent and supports multi-word queries
+        FakeImapServer.push_new_message(
+          imap,
+          "Archive",
+          301,
+          "From: Deals <hello@nordic-gear.example>\r\nSubject: Winter Clearance\r\nDate: Wed, 04 Dec 2026 10:00:00 +0000\r\n\r\nSave on arctic sleeping bags and camera pouches."
+        )
+
+        FakeImapServer.push_new_message(
+          imap,
+          "Sent",
+          401,
+          "From: Alice <alice@example.wales>\r\nTo: friend@example.org\r\nSubject: Packing list\r\nDate: Wed, 05 Dec 2026 10:00:00 +0000\r\n\r\nTaking the camera for the arctic trip."
+        )
+
+        multi_res =
+          base_conn
+          |> auth_conn(token)
+          |> post("/api/v1/messages/search", %{"query" => "arctic camera", "limit" => 20})
+          |> json_response(200)
+
+        found_boxes = Enum.map(multi_res["messages"], &{&1["mailbox"], &1["uid"]})
+        assert {"Archive", 301} in found_boxes
+        assert {"Sent", 401} in found_boxes
+
         {:ok, _} =
           Runtime.ensure_account_started(user_id, Mail.get_mail_account(user_id, acc_id),
             transport: Transport.TCP

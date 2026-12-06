@@ -1366,15 +1366,16 @@ defmodule Cennad.Ingest do
   end
 
   @doc """
-  Searches active IMAP accounts directly on the mail server (`UID SEARCH TEXT`) for messages
-  matching `query` (including older messages not cached locally on the client), fetching
-  headers-only metadata for any newly discovered UIDs so clients can immediately hydrate them on tap.
+  Searches active IMAP accounts directly on the mail server (`UID SEARCH`) for messages
+  matching `query` across target mailboxes (`INBOX`, `Archive`, and `Sent` when `mailbox: "all"`),
+  falling back to header-index search if full-body `TEXT` search times out, and fetching headers-only
+  metadata for newly discovered UIDs so clients can immediately hydrate them on tap.
   """
   @spec search_messages_remote(Ecto.UUID.t(), String.t(), keyword()) :: {:ok, [Message.t()]}
   def search_messages_remote(user_id, query, opts \\ []) when is_binary(user_id) do
     clean_query = query |> to_string() |> String.trim()
     limit = opts |> Keyword.get(:limit, 40) |> max(1) |> min(50)
-    mailbox_role = Keyword.get(opts, :mailbox, "inbox")
+    mailbox_role = Keyword.get(opts, :mailbox, "all")
 
     cond do
       clean_query == "" or byte_size(clean_query) > 200 ->
@@ -1385,7 +1386,8 @@ defmodule Cennad.Ingest do
 
       true ->
         accounts = Mail.list_mail_accounts(user_id) |> Enum.filter(&(&1.status == "active"))
-        quoted_query = Cennad.IMAP.Wire.quote_astring(clean_query)
+        text_criteria = build_imap_text_search_criteria(clean_query)
+        header_criteria = build_imap_header_search_criteria(clean_query)
         personal_cat = Mail.get_category_by_slug(user_id, "personal")
 
         results =
@@ -1396,19 +1398,28 @@ defmodule Cennad.Ingest do
                 user_id,
                 account,
                 mailbox_role,
-                quoted_query,
+                text_criteria,
+                header_criteria,
                 limit,
                 personal_cat
               )
             end,
             max_concurrency: 4,
-            timeout: 15_000,
+            timeout: 35_000,
             on_timeout: :kill_task
           )
           |> Enum.flat_map(fn
-            {:ok, msgs} when is_list(msgs) -> msgs
-            _ -> []
+            {:ok, msgs} when is_list(msgs) ->
+              msgs
+
+            {:exit, :timeout} ->
+              Logger.warning("IMAP remote search timed out after 35s for mailbox_role=#{mailbox_role}")
+              []
+
+            _ ->
+              []
           end)
+          |> Enum.uniq_by(& &1.id)
           |> Enum.sort_by(
             fn msg ->
               case msg.internal_date do
@@ -1424,149 +1435,389 @@ defmodule Cennad.Ingest do
     end
   end
 
-  defp search_single_account_imap(
-         user_id,
-         account,
-         mailbox_role,
-         quoted_query,
-         limit,
-         personal_cat
-       ) do
-    Process.flag(:sensitive, true)
+  defp build_imap_text_search_criteria(clean_query) do
+    clean_query
+    |> String.split(~r/\s+/, trim: true)
+    |> Enum.take(6)
+    |> Enum.map(&"TEXT #{Cennad.IMAP.Wire.quote_astring(&1)}")
+    |> Enum.join(" ")
+  end
+
+  defp build_imap_header_search_criteria(clean_query) do
+    clean_query
+    |> String.split(~r/\s+/, trim: true)
+    |> Enum.take(6)
+    |> Enum.map(fn term ->
+      q = Cennad.IMAP.Wire.quote_astring(term)
+      "OR SUBJECT #{q} OR FROM #{q} TO #{q}"
+    end)
+    |> Enum.join(" ")
+  end
+
+  defp target_search_mailboxes(account, "all") do
+    ["INBOX", account.archive_mailbox || "Archive", account.sent_mailbox || "Sent"]
+    |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
+    |> Enum.uniq()
+  end
+
+  defp target_search_mailboxes(account, "sent"), do: [account.sent_mailbox || "Sent"]
+  defp target_search_mailboxes(account, "archive"), do: [account.archive_mailbox || "Archive"]
+  defp target_search_mailboxes(account, "trash"), do: [account.trash_mailbox || "Trash"]
+  defp target_search_mailboxes(_account, _), do: ["INBOX"]
+
+  defp connect_search_client(account) do
     creds = account.encrypted_credentials || %{}
     transport = Application.get_env(:cennad, :imap_transport, Cennad.IMAP.Transport.SSL)
-
-    mailbox_name =
-      case mailbox_role do
-        "sent" -> account.sent_mailbox || "Sent"
-        "archive" -> account.archive_mailbox || "Archive"
-        "trash" -> account.trash_mailbox || "Trash"
-        _ -> "INBOX"
-      end
 
     with {:ok, client} <-
            Cennad.IMAP.Client.connect(
              host: account.imap_host,
              port: account.imap_port,
              transport: transport,
-             timeout: 12_000
+             timeout: 30_000
            ) do
-      try do
-        with {:ok, client} <-
-               Cennad.IMAP.Client.login(client, creds["username"], creds["password"]),
-             {:ok, client, info} <- Cennad.IMAP.Client.examine(client, mailbox_name),
-             {:ok, client, matched_uids} <-
-               Cennad.IMAP.Client.uid_search(client, "TEXT #{quoted_query}") do
-          top_uids = matched_uids |> Enum.sort(:desc) |> Enum.take(limit)
+      case Cennad.IMAP.Client.login(client, creds["username"], creds["password"]) do
+        {:ok, authed} ->
+          {:ok, authed}
 
-          if top_uids == [] do
-            []
-          else
-            uid_val = info.uid_validity || 1
+        {:error, reason} ->
+          Cennad.IMAP.Client.close(client)
+          {:error, reason}
+      end
+    end
+  end
 
-            {:ok, existing_by_uid} =
-              Repo.with_tenant(user_id, fn ->
-                from(m in Message,
-                  where:
-                    m.account_id == ^account.id and m.mailbox == ^mailbox_name and
-                      m.uid in ^top_uids and is_nil(m.deleted_at)
-                )
-                |> Repo.all(user_id: user_id)
-                |> Map.new(&{&1.uid, &1})
-              end)
+  defp search_single_account_imap(
+         user_id,
+         account,
+         mailbox_role,
+         text_criteria,
+         header_criteria,
+         limit,
+         personal_cat
+       ) do
+    Process.flag(:sensitive, true)
+    mailboxes = target_search_mailboxes(account, mailbox_role)
 
-            missing_uids = Enum.reject(top_uids, &Map.has_key?(existing_by_uid, &1))
-
-            discovered_by_uid =
-              if missing_uids == [] do
-                %{}
-              else
-                case Cennad.IMAP.Client.uid_fetch(
-                       client,
-                       missing_uids,
-                       ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[HEADER]"]
-                     ) do
-                  {:ok, _client, fetched_list} ->
-                    Enum.reduce(fetched_list, %{}, fn fetched, acc ->
-                      raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
-                      mime = MIME.parse(raw_hdr <> "\r\n\r\n")
-                      prov = Provenance.analyze(mime)
-
-                      true_date =
-                        MIME.parse_email_datetime(
-                          Map.get(fetched, :internal_date_raw),
-                          mime.envelope.date_raw
-                        )
-
-                      attrs = %{
-                        account_id: account.id,
-                        mailbox: mailbox_name,
-                        uid: fetched.uid,
-                        uid_validity: uid_val,
-                        message_id_header: mime.envelope.message_id,
-                        thread_key: mime.envelope.thread_key,
-                        flags: Map.get(fetched, :flags, []),
-                        internal_date: true_date,
-                        size_bytes: Map.get(fetched, :size_bytes, byte_size(raw_hdr)),
-                        has_attachments: false,
-                        encrypted_envelope: stringify_envelope(mime.envelope),
-                        provenance: stringify_map(prov),
-                        tracker_count: 0,
-                        unsubscribe_info: stringify_map(prov.unsubscribe),
-                        category_id:
-                          if(mailbox_name == "INBOX" and personal_cat,
-                            do: personal_cat.id,
-                            else: nil
-                          ),
-                        priority: "normal",
-                        spam_score: 0.0,
-                        triage_status: "search_discovered",
-                        ai_model: "imap_search"
-                      }
-
-                      case Mail.upsert_message_metadata(user_id, attrs) do
-                        {:ok, saved} ->
-                          Map.put(acc, saved.uid, saved)
-
-                        {:error, _} ->
-                          {:ok, raced} =
-                            Repo.with_tenant(user_id, fn ->
-                              from(m in Message,
-                                where:
-                                  m.account_id == ^account.id and m.mailbox == ^mailbox_name and
-                                    m.uid == ^fetched.uid and is_nil(m.deleted_at),
-                                limit: 1
-                              )
-                              |> Repo.one(user_id: user_id)
-                            end)
-
-                          case raced do
-                            %Message{} = raced -> Map.put(acc, raced.uid, raced)
-                            nil -> acc
-                          end
-                      end
-                    end)
-
-                  _ ->
-                    %{}
-                end
-              end
-
-            Enum.flat_map(top_uids, fn uid ->
-              case Map.get(existing_by_uid, uid) || Map.get(discovered_by_uid, uid) do
-                %Message{} = msg -> [msg]
-                nil -> []
-              end
+    case connect_search_client(account) do
+      {:ok, initial_client} ->
+        {final_client, collected} =
+          try do
+            Enum.reduce(mailboxes, {initial_client, []}, fn mailbox_name, {cur_client, acc} ->
+              search_mailbox_with_retry(
+                cur_client,
+                user_id,
+                account,
+                mailbox_name,
+                text_criteria,
+                header_criteria,
+                limit,
+                personal_cat,
+                acc
+              )
             end)
+          after
+            :ok
           end
-        else
-          _ -> []
-        end
-      after
+
+        if final_client, do: Cennad.IMAP.Client.close(final_client)
+        collected
+
+      {:error, reason} ->
+        Logger.warning(
+          "IMAP remote search connection/login failed account_id=#{account.id} reason=#{inspect(reason)}"
+        )
+
+        []
+    end
+  end
+
+  defp search_mailbox_with_retry(
+         nil,
+         user_id,
+         account,
+         mailbox_name,
+         text_criteria,
+         header_criteria,
+         limit,
+         personal_cat,
+         acc
+       ) do
+    case connect_search_client(account) do
+      {:ok, reconnected} ->
+        search_mailbox_with_retry(
+          reconnected,
+          user_id,
+          account,
+          mailbox_name,
+          text_criteria,
+          header_criteria,
+          limit,
+          personal_cat,
+          acc
+        )
+
+      {:error, _} ->
+        {nil, acc}
+    end
+  end
+
+  defp search_mailbox_with_retry(
+         client,
+         user_id,
+         account,
+         mailbox_name,
+         text_criteria,
+         header_criteria,
+         limit,
+         personal_cat,
+         acc
+       ) do
+    case Cennad.IMAP.Client.examine(client, mailbox_name) do
+      {:ok, client, info} ->
+        search_examined_mailbox(
+          client,
+          user_id,
+          account,
+          mailbox_name,
+          info.uid_validity || 1,
+          text_criteria,
+          header_criteria,
+          limit,
+          personal_cat,
+          acc
+        )
+
+      {:error, reason} ->
+        Logger.debug("IMAP search skipping unavailable mailbox=#{mailbox_name} reason=#{inspect(reason)}")
         Cennad.IMAP.Client.close(client)
+        {nil, acc}
+    end
+  end
+
+  defp search_examined_mailbox(
+         client,
+         user_id,
+         account,
+         mailbox_name,
+         uid_val,
+         text_criteria,
+         header_criteria,
+         limit,
+         personal_cat,
+         acc
+       ) do
+    case Cennad.IMAP.Client.uid_search(client, text_criteria) do
+      {:ok, client, matched_uids} ->
+        fetch_and_persist_search_uids(
+          client,
+          user_id,
+          account,
+          mailbox_name,
+          uid_val,
+          matched_uids,
+          limit,
+          personal_cat,
+          acc
+        )
+
+      {:error, reason} ->
+        Logger.warning(
+          "IMAP TEXT search failed account_id=#{account.id} mailbox=#{mailbox_name} reason=#{inspect(reason)}; falling back to header search"
+        )
+
+        Cennad.IMAP.Client.close(client)
+
+        case header_search_fallback(account, mailbox_name, header_criteria) do
+          {:ok, fallback_client, uid_val2, fallback_uids} ->
+            fetch_and_persist_search_uids(
+              fallback_client,
+              user_id,
+              account,
+              mailbox_name,
+              uid_val2,
+              fallback_uids,
+              limit,
+              personal_cat,
+              acc
+            )
+
+          {:error, fallback_client} ->
+            {fallback_client, acc}
+        end
+    end
+  end
+
+  defp header_search_fallback(account, mailbox_name, header_criteria) do
+    with {:ok, client} <- connect_search_client(account) do
+      case Cennad.IMAP.Client.examine(client, mailbox_name) do
+        {:ok, client, info} ->
+          case Cennad.IMAP.Client.uid_search(client, header_criteria) do
+            {:ok, client, uids} ->
+              {:ok, client, info.uid_validity || 1, uids}
+
+            {:error, reason} ->
+              Logger.warning(
+                "IMAP header fallback search failed account_id=#{account.id} mailbox=#{mailbox_name} reason=#{inspect(reason)}"
+              )
+
+              Cennad.IMAP.Client.close(client)
+              {:error, nil}
+          end
+
+        {:error, _reason} ->
+          Cennad.IMAP.Client.close(client)
+          {:error, nil}
       end
     else
-      _ -> []
+      _ -> {:error, nil}
+    end
+  end
+
+  defp fetch_and_persist_search_uids(
+         client,
+         user_id,
+         account,
+         mailbox_name,
+         uid_val,
+         matched_uids,
+         limit,
+         personal_cat,
+         acc
+       ) do
+    top_uids = matched_uids |> Enum.sort(:desc) |> Enum.take(limit)
+
+    if top_uids == [] do
+      {client, acc}
+    else
+      {:ok, existing_by_uid} =
+        Repo.with_tenant(user_id, fn ->
+          from(m in Message,
+            where:
+              m.account_id == ^account.id and m.mailbox == ^mailbox_name and
+                m.uid in ^top_uids and is_nil(m.deleted_at)
+          )
+          |> Repo.all(user_id: user_id)
+          |> Map.new(&{&1.uid, &1})
+        end)
+
+      missing_uids = Enum.reject(top_uids, &Map.has_key?(existing_by_uid, &1))
+
+      {next_client, discovered_by_uid} =
+        missing_uids
+        |> Enum.chunk_every(20)
+        |> Enum.reduce({client, %{}}, fn chunk, {cur_client, found_map} ->
+          if cur_client do
+            case Cennad.IMAP.Client.uid_fetch(
+                   cur_client,
+                   chunk,
+                   ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[HEADER]"]
+                 ) do
+              {:ok, updated_client, fetched_list} ->
+                next_map =
+                  Enum.reduce(fetched_list, found_map, fn fetched, map_acc ->
+                    persist_search_discovered_header(
+                      map_acc,
+                      user_id,
+                      account,
+                      mailbox_name,
+                      uid_val,
+                      personal_cat,
+                      fetched
+                    )
+                  end)
+
+                {updated_client, next_map}
+
+              {:error, reason} ->
+                Logger.warning(
+                  "IMAP search header fetch failed account_id=#{account.id} mailbox=#{mailbox_name} reason=#{inspect(reason)}"
+                )
+
+                {nil, found_map}
+            end
+          else
+            {nil, found_map}
+          end
+        end)
+
+      ordered =
+        Enum.flat_map(top_uids, fn uid ->
+          case Map.get(existing_by_uid, uid) || Map.get(discovered_by_uid, uid) do
+            %Message{} = msg -> [msg]
+            nil -> []
+          end
+        end)
+
+      {next_client, acc ++ ordered}
+    end
+  end
+
+  defp persist_search_discovered_header(
+         acc,
+         user_id,
+         account,
+         mailbox_name,
+         uid_val,
+         personal_cat,
+         fetched
+       ) do
+    raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
+    mime = MIME.parse(raw_hdr <> "\r\n\r\n")
+    prov = Provenance.analyze(mime)
+
+    true_date =
+      MIME.parse_email_datetime(
+        Map.get(fetched, :internal_date_raw),
+        mime.envelope.date_raw
+      )
+
+    attrs = %{
+      account_id: account.id,
+      mailbox: mailbox_name,
+      uid: fetched.uid,
+      uid_validity: uid_val,
+      message_id_header: mime.envelope.message_id,
+      thread_key: mime.envelope.thread_key,
+      flags: Map.get(fetched, :flags, []),
+      internal_date: true_date,
+      size_bytes: Map.get(fetched, :size_bytes, byte_size(raw_hdr)),
+      has_attachments: false,
+      encrypted_envelope: stringify_envelope(mime.envelope),
+      provenance: stringify_map(prov),
+      tracker_count: 0,
+      unsubscribe_info: stringify_map(prov.unsubscribe),
+      category_id:
+        if(mailbox_name == "INBOX" and personal_cat,
+          do: personal_cat.id,
+          else: nil
+        ),
+      priority: "normal",
+      spam_score: 0.0,
+      triage_status: "search_discovered",
+      ai_model: "imap_search"
+    }
+
+    case Mail.upsert_message_metadata(user_id, attrs) do
+      {:ok, saved} ->
+        Map.put(acc, saved.uid, saved)
+
+      {:error, _} ->
+        {:ok, raced} =
+          Repo.with_tenant(user_id, fn ->
+            from(m in Message,
+              where:
+                m.account_id == ^account.id and m.mailbox == ^mailbox_name and
+                  m.uid == ^fetched.uid and is_nil(m.deleted_at),
+              limit: 1
+            )
+            |> Repo.one(user_id: user_id)
+          end)
+
+        case raced do
+          %Message{} = raced -> Map.put(acc, raced.uid, raced)
+          nil -> acc
+        end
     end
   end
 

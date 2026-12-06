@@ -307,8 +307,8 @@ defmodule CennadWeb.ApiController do
 
     mailbox =
       case params["mailbox"] do
-        m when m in ["inbox", "sent", "archive", "trash"] -> m
-        _ -> "inbox"
+        m when m in ["all", "inbox", "sent", "archive", "trash"] -> m
+        _ -> "all"
       end
 
     categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})

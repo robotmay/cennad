@@ -346,20 +346,46 @@ defmodule Cennad.FakeImapServer do
         :ok = :gen_tcp.send(sock, [search_line, "#{tag} OK UID SEARCH completed\r\n"])
         {:cont, sess}
 
-      match = Regex.run(~r/^UID SEARCH TEXT (?:"((?:[^"\\]|\\.)*)"|(\S+))$/i, rest) ->
-        needle =
-          case match do
+      Regex.match?(~r/^UID SEARCH\s+TEXT\s+/i, rest) ->
+        terms =
+          Regex.scan(~r/TEXT\s+(?:"((?:[^"\\]|\\.)*)"|(\S+))/i, rest)
+          |> Enum.map(fn
             [_, quoted] -> quoted |> String.replace("\\\"", "\"") |> String.replace("\\\\", "\\")
             [_, "", bare] -> bare
-          end
-          |> String.downcase()
+          end)
+          |> Enum.map(&String.downcase/1)
 
         msgs = Map.get(cfg.mailboxes, sess.selected, [])
 
         uids =
           msgs
           |> Enum.filter(fn m ->
-            String.contains?(String.downcase(m.raw || ""), needle)
+            raw_lower = String.downcase(m.raw || "")
+            terms != [] and Enum.all?(terms, &String.contains?(raw_lower, &1))
+          end)
+          |> Enum.map(& &1.uid)
+          |> Enum.join(" ")
+
+        search_line = if uids == "", do: "* SEARCH\r\n", else: "* SEARCH #{uids}\r\n"
+        :ok = :gen_tcp.send(sock, [search_line, "#{tag} OK UID SEARCH completed\r\n"])
+        {:cont, sess}
+
+      Regex.match?(~r/^UID SEARCH\s+OR\s+SUBJECT\s+/i, rest) ->
+        terms =
+          Regex.scan(~r/SUBJECT\s+(?:"((?:[^"\\]|\\.)*)"|(\S+))/i, rest)
+          |> Enum.map(fn
+            [_, quoted] -> quoted |> String.replace("\\\"", "\"") |> String.replace("\\\\", "\\")
+            [_, "", bare] -> bare
+          end)
+          |> Enum.map(&String.downcase/1)
+
+        msgs = Map.get(cfg.mailboxes, sess.selected, [])
+
+        uids =
+          msgs
+          |> Enum.filter(fn m ->
+            raw_lower = String.downcase(m.raw || "")
+            terms != [] and Enum.all?(terms, &String.contains?(raw_lower, &1))
           end)
           |> Enum.map(& &1.uid)
           |> Enum.join(" ")

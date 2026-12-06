@@ -872,4 +872,99 @@ struct SyncAndSecurityIntegrationTests {
 
         await MainActor.run { try? engine.logout() }
     }
+
+    @Test("Search spans all categories locally by default, queries mailbox='all' on the server, and merges newest-first")
+    func testCrossCategoryAndAllMailboxSearch() async throws {
+        final class SearchState: @unchecked Sendable {
+            var serverCalls: [(query: String, mailbox: String)] = []
+        }
+        let state = SearchState()
+        let session = makeMockSession()
+        defer { SyncFlowMockURLProtocol.handler = nil }
+        SyncFlowMockURLProtocol.handler = { req in
+            let url = req.url!
+            let rawBody: Data = {
+                if let d = req.httpBody { return d }
+                guard let stream = req.httpBodyStream else { return Data() }
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    if n <= 0 { break }
+                    data.append(buf, count: n)
+                }
+                return data
+            }()
+            if url.path == "/api/v1/messages/search" {
+                let obj = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
+                let query = obj["query"] as? String ?? ""
+                let mailbox = obj["mailbox"] as? String ?? ""
+                state.serverCalls.append((query, mailbox))
+                let respMsg = wireDict(
+                    id: "remote-arctic-1",
+                    mailbox: "Archive",
+                    uid: 500,
+                    subject: "Arctic Archive Find",
+                    categorySlug: "newsletters",
+                    syncSeq: 50
+                )
+                return jsonResponse(url: url, json: ["messages": [respMsg]])
+            }
+            return jsonResponse(url: url, json: [:])
+        }
+
+        let store = try MailStore(path: nil)
+        try store.bindToUser("user-search-1")
+        let creds = InMemoryCredentialStore()
+        try creds.saveToken("tok-search", forServer: "https://cennad.wales")
+
+        let cats = [
+            CategoryRecord(id: "c1", slug: "personal", name: "People", icon: "person.2", color: "blue", aiDescription: "Humans", notifyPolicy: "push", moveToJunk: false, isSystem: true, sortOrder: 10),
+            CategoryRecord(id: "c2", slug: "security", name: "Security", icon: "lock.shield", color: "purple", aiDescription: "Auth", notifyPolicy: "push", moveToJunk: false, isSystem: true, sortOrder: 15),
+            CategoryRecord(id: "c3", slug: "newsletters", name: "Newsletters", icon: "newspaper", color: "teal", aiDescription: "News", notifyPolicy: "none", moveToJunk: false, isSystem: true, sortOrder: 30),
+            CategoryRecord(id: "c4", slug: "transactional", name: "Transactional", icon: "receipt", color: "amber", aiDescription: "Orders", notifyPolicy: "silent_badge", moveToJunk: false, isSystem: true, sortOrder: 20)
+        ]
+        try store.saveCategories(cats)
+        try store.upsertMessagesFromWire([
+            decodeWire(wireDict(id: "local-news", mailbox: "INBOX", uid: 10, subject: "Winter Sale", categorySlug: "newsletters", syncSeq: 1)),
+            decodeWire(wireDict(id: "local-trans", mailbox: "INBOX", uid: 11, subject: "Gear Order", categorySlug: "transactional", syncSeq: 2))
+        ], newSyncSeq: 2)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(messageId: "local-news", textPlain: "Arctic fleece jacket deals inside."),
+            HydratedBodyDTO(messageId: "local-trans", textPlain: "Shipped your Arctic tripod head.")
+        ])
+
+        let engine = await MainActor.run {
+            let e = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales", urlSession: session)
+            e.currentUser = CennadUser(id: "user-search-1", email: "alice@cennad.wales", syncSeq: 2)
+            // Select a DIFFERENT category ("security") before searching!
+            e.selectMailboxFilter(categorySlug: "security", priorityOnly: false)
+            e.searchQuery = "arctic"
+            e.reloadFromLocalStore()
+            return e
+        }
+
+        // Local FTS5 hits from newsletters + transactional still appear even while Security category is active
+        let localIds = Set(await MainActor.run { engine.messageRows.map(\.id) })
+        #expect(localIds.contains("local-news"))
+        #expect(localIds.contains("local-trans"))
+
+        // Execute remote search from Inbox/Category view -> sends mailbox = "all"
+        await engine.executeServerSearch("arctic")
+        #expect(state.serverCalls.count == 1)
+        #expect(state.serverCalls[0].query == "arctic")
+        #expect(state.serverCalls[0].mailbox == "all")
+        let allIds = Set(await MainActor.run { engine.messageRows.map(\.id) })
+        #expect(allIds == Set(["local-news", "local-trans", "remote-arctic-1"]))
+
+        // Calling executeServerSearch again with the same key dedupes unless forced (e.g. Return key)
+        await engine.executeServerSearch("arctic")
+        #expect(state.serverCalls.count == 1)
+        await engine.executeServerSearch("arctic", force: true)
+        #expect(state.serverCalls.count == 2)
+
+        await MainActor.run { try? engine.logout() }
+    }
 }
