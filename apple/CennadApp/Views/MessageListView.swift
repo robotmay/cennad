@@ -6,6 +6,29 @@ import AppKit
 import UIKit
 #endif
 
+struct CennadMessageDragPayload: Codable, Hashable, Sendable {
+    static let transferPrefix = "cennad-drag-messages:"
+
+    let messageIds: [String]
+    let sourceScopeRaw: String
+    let sourceCategorySlug: String?
+
+    func encodeToTransferString() -> String {
+        guard let data = try? JSONEncoder().encode(self),
+              let json = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return Self.transferPrefix + json
+    }
+
+    static func decode(from raw: String) -> CennadMessageDragPayload? {
+        guard raw.hasPrefix(transferPrefix) else { return nil }
+        let json = String(raw.dropFirst(transferPrefix.count))
+        guard let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(CennadMessageDragPayload.self, from: data)
+    }
+}
+
 struct MessageListView: View {
     @Bindable var engine: SyncEngine
     let onCompose: (ComposeDraft) -> Void
@@ -345,6 +368,12 @@ struct MessageListView: View {
         .equatable()
         .tag(row.id)
         .listRowBackground(isHighlightedPriority ? Color.orange.opacity(0.08) : nil)
+        #if os(macOS)
+        .contentShape(Rectangle())
+        .draggable(dragPayloadString(for: row)) {
+            dragPreview(for: row)
+        }
+        #endif
         .onAppear {
             if !isHighlightedPriority {
                 engine.loadMoreMessagesIfNearEnd(appearingRowId: row.id)
@@ -442,6 +471,54 @@ struct MessageListView: View {
             : [row.id]
         return engine.expandThreadMessageIds(baseIds)
     }
+
+    #if os(macOS)
+    private func dragPayloadString(for row: MessageListRow) -> String {
+        let baseIds: [String] = isMultiRowTarget(for: row)
+            ? Array(engine.selectedMessageIds)
+            : [row.id]
+        return CennadMessageDragPayload(
+            messageIds: baseIds,
+            sourceScopeRaw: engine.selectedMailboxScope.rawValue,
+            sourceCategorySlug: engine.selectedCategorySlug
+        ).encodeToTransferString()
+    }
+
+    @ViewBuilder
+    private func dragPreview(for row: MessageListRow) -> some View {
+        let isBulk = isMultiRowTarget(for: row)
+        let count = engine.selectedMessageIds.count
+        HStack(spacing: 8) {
+            Image(systemName: isBulk ? "tray.full.fill" : "envelope.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+            if isBulk {
+                Text("\(count) messages")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+            } else {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(row.senderPrimaryLabel)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(row.cleanSubject)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 260, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1)
+        }
+    }
+    #endif
 
     @ViewBuilder
     private func messageContextMenu(for row: MessageListRow) -> some View {

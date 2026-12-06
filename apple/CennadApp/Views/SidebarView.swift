@@ -11,6 +11,7 @@ struct SidebarView: View {
     #if os(iOS)
     @State private var showingSettingsSheet: Bool = false
     #endif
+    @State private var dropTargetedDestination: SidebarDestination? = nil
 
     var body: some View {
         List(selection: $selection) {
@@ -22,6 +23,7 @@ struct SidebarView: View {
                     unreadCount: engine.showUnreadCounts ? engine.unreadNonJunkCount : 0
                 )
                 .equatable()
+                .sidebarDropTarget(for: .allInbox, engine: engine, targetedDestination: $dropTargetedDestination)
                 .tag(SidebarDestination.allInbox)
             }
 
@@ -34,6 +36,7 @@ struct SidebarView: View {
                         unreadCount: engine.showUnreadCounts ? (engine.unreadCategoryCounts[category.slug] ?? 0) : 0
                     )
                     .equatable()
+                    .sidebarDropTarget(for: .category(category.slug), engine: engine, targetedDestination: $dropTargetedDestination)
                     .tag(SidebarDestination.category(category.slug))
                 }
 
@@ -67,9 +70,11 @@ struct SidebarView: View {
                     .tag(SidebarDestination.sent)
 
                 Label("Archive", systemImage: "archivebox")
+                    .sidebarDropTarget(for: .archive, engine: engine, targetedDestination: $dropTargetedDestination)
                     .tag(SidebarDestination.archive)
 
                 Label("Trash", systemImage: "trash")
+                    .sidebarDropTarget(for: .trash, engine: engine, targetedDestination: $dropTargetedDestination)
                     .tag(SidebarDestination.trash)
             }
 
@@ -222,5 +227,75 @@ private struct SmoothSyncIcon: View {
 private extension View {
     func unreadCountBadge(_ count: Int) -> some View {
         self.badge(count)
+    }
+
+    @ViewBuilder
+    func sidebarDropTarget(
+        for destination: SidebarDestination,
+        engine: SyncEngine,
+        targetedDestination: Binding<SidebarDestination?>
+    ) -> some View {
+        #if os(macOS)
+        let isTargeted = targetedDestination.wrappedValue == destination
+        self
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(
+                isTargeted ? Color.accentColor.opacity(0.18) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .overlay {
+                if isTargeted {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                }
+            }
+            .dropDestination(for: String.self) { items, _ in
+                let payloads = items.compactMap(CennadMessageDragPayload.decode(from:))
+                guard !payloads.isEmpty else { return false }
+                let rawIds = payloads.flatMap(\.messageIds)
+                let firstPayload = payloads[0]
+                Task { @MainActor in
+                    let expandedIds = engine.expandThreadMessageIds(rawIds)
+                    guard !expandedIds.isEmpty else { return }
+                    switch destination {
+                    case .allInbox:
+                        if firstPayload.sourceScopeRaw != MailboxScope.inbox.rawValue {
+                            await engine.moveMessages(expandedIds, to: "inbox")
+                        }
+                        if firstPayload.sourceCategorySlug == "quarantine" {
+                            await engine.markVerdictBulk(expandedIds, verdict: "keep", categorySlug: "personal")
+                        }
+                    case .category(let slug):
+                        guard let cat = engine.categories.first(where: { $0.slug == slug }) else { return }
+                        if !cat.moveToJunk &&
+                            (firstPayload.sourceScopeRaw == MailboxScope.archive.rawValue ||
+                             firstPayload.sourceScopeRaw == MailboxScope.trash.rawValue) {
+                            await engine.moveMessages(expandedIds, to: "inbox")
+                        }
+                        await engine.markVerdictBulk(
+                            expandedIds,
+                            verdict: cat.moveToJunk ? "junk" : "keep",
+                            categorySlug: cat.slug
+                        )
+                    case .archive:
+                        await engine.moveMessages(expandedIds, to: "archive")
+                    case .trash:
+                        await engine.moveMessages(expandedIds, to: "trash")
+                    default:
+                        break
+                    }
+                }
+                return true
+            } isTargeted: { targeted in
+                if targeted {
+                    targetedDestination.wrappedValue = destination
+                } else if targetedDestination.wrappedValue == destination {
+                    targetedDestination.wrappedValue = nil
+                }
+            }
+        #else
+        self
+        #endif
     }
 }
