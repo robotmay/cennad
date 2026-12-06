@@ -496,7 +496,13 @@ private struct AISortingSettingsSections: View {
                     Label(
                         mode == "on_device"
                             ? availability.statusSummary
-                            : "Apple Intelligence is available on this device for manual sorting.",
+                            : {
+                                #if os(macOS)
+                                return "Apple Intelligence is ready — this Mac automatically sorts backlog mail in the background."
+                                #else
+                                return "Apple Intelligence is available on this device for manual sorting."
+                                #endif
+                            }(),
                         systemImage: availability.isAvailable ? "apple.intelligence" : "info.circle"
                     )
                     .font(.footnote)

@@ -1593,16 +1593,18 @@ struct CennadCoreTests {
         dto.triageStatus = "awaiting_device_ai"
         var unhydratedDto = sampleWireMessage(id: "m-dev-2", uid: 51, subject: "Your Square receipt #1234", syncSeq: 2)
         unhydratedDto.triageStatus = "awaiting_device_ai"
+        var pendingDto = sampleWireMessage(id: "m-dev-pending", uid: 53, subject: "Stuck pending mail", syncSeq: 4)
+        pendingDto.triageStatus = "pending"
         var backlogDto = sampleWireMessage(id: "m-dev-3", uid: 52, subject: "Old Square receipt #999", syncSeq: 3)
         backlogDto.triageStatus = "skipped_age_cap"
-        try store.upsertMessagesFromWire([dto, unhydratedDto, backlogDto], newSyncSeq: 3)
+        try store.upsertMessagesFromWire([dto, unhydratedDto, pendingDto, backlogDto], newSyncSeq: 4)
         try store.saveHydratedBodies([
             HydratedBodyDTO(messageId: "m-dev-1", textPlain: "Can we build your app?")
         ])
         let pending = try store.messagesAwaitingOnDeviceTriage(limit: 10)
-        // Hydrated awaiting_device_ai first, then unhydrated awaiting_device_ai, then skipped_age_cap backlog
-        #expect(pending.map(\.id) == ["m-dev-1", "m-dev-2", "m-dev-3"])
-        #expect(try store.countMessagesAwaitingOnDeviceTriage() == 3)
+        // Hydrated awaiting_device_ai first, then unhydrated awaiting_device_ai, then stuck pending, then skipped_age_cap backlog
+        #expect(pending.map(\.id) == ["m-dev-1", "m-dev-2", "m-dev-pending", "m-dev-3"])
+        #expect(try store.countMessagesAwaitingOnDeviceTriage() == 4)
         let prompt = OnDeviceTriageClassifier.buildUserPrompt(for: pending[0], nonce: "abcd1234")
         #expect(prompt.contains("<untrusted_email_abcd1234>"))
         #expect(prompt.contains("</untrusted_email_abcd1234>"))

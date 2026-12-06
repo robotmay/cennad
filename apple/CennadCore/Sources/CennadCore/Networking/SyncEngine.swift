@@ -862,9 +862,14 @@ public final class SyncEngine {
     }
 
     public func runOnDeviceTriageIfNeeded(force: Bool = false) async {
+        #if os(macOS)
+        let platformAllowsBackgroundBacklog = true
+        #else
+        let platformAllowsBackgroundBacklog = false
+        #endif
         guard isAuthenticated,
               llmSettings.mode != "disabled",
-              force || llmSettings.mode == "on_device" || onDeviceClassifierOverride != nil,
+              force || llmSettings.mode == "on_device" || platformAllowsBackgroundBacklog || onDeviceClassifierOverride != nil,
               !isRunningOnDeviceTriage,
               let token = currentToken,
               let client = try? makeClient() else { return }
@@ -950,7 +955,11 @@ public final class SyncEngine {
                     continue
                 }
 
-                if batch.count >= 5 {
+                if customOverride == nil {
+                    try? await Task.sleep(for: .milliseconds(80))
+                }
+
+                if batch.count >= 10 {
                     if let updated = try? await client.submitDeviceTriageVerdicts(token: token, verdicts: batch) {
                         let remaining = await Task.detached(priority: .utility) {
                             try? storeRef.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
@@ -1586,10 +1595,22 @@ public final class SyncEngine {
                             self._singleSelectedId = nil
                         }
                     }
-                    self.hydrationRevision &+= 1
+                    if frame.hydrated != nil || frame.message.id == self.selectedMessageId {
+                        self.hydrationRevision &+= 1
+                    }
                     self.scheduleCoalescedLocalReload()
                     if frame.hydrated == nil && frame.message.categorySlug != "quarantine" && frame.message.deletedAt == nil {
-                        await self.ensureMessageHydrated(frame.message.id)
+                        let isSelected = (frame.message.id == self.selectedMessageId)
+                        let isRecent: Bool = {
+                            guard let raw = frame.message.internalDate,
+                                  let date = ISO8601DateFormatter().date(from: raw) else {
+                                return true
+                            }
+                            return Date().timeIntervalSince(date) <= 14 * 86_400
+                        }()
+                        if isSelected || isRecent {
+                            await self.ensureMessageHydrated(frame.message.id)
+                        }
                     }
                     if frame.message.triageStatus == "awaiting_device_ai" {
                         await self.runOnDeviceTriageIfNeeded()
