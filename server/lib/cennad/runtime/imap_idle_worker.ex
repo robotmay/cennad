@@ -44,6 +44,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
           Application.get_env(:cennad, :imap_transport, Transport.SSL),
       connect_opts: Map.get(config, :connect_opts, []),
       idle_refresh_ms: Map.get(config, :idle_refresh_ms, @default_idle_refresh_ms),
+      check_now_throttle_ms: Map.get(config, :check_now_throttle_ms, @check_now_throttle_ms),
       on_new_uids: Map.get(config, :on_new_uids),
       last_uid: Map.get(config, :initial_last_uid, 0) || 0,
       uid_validity: Map.get(config, :initial_uid_validity),
@@ -88,12 +89,14 @@ defmodule Cennad.Runtime.ImapIdleWorker do
   def handle_cast(:check_now, %{client: %Client{idling?: true} = client} = state) do
     now_ms = System.monotonic_time(:millisecond)
 
-    if is_integer(state.last_check_ms) and now_ms - state.last_check_ms < @check_now_throttle_ms do
+    if is_integer(state.last_check_ms) and
+         now_ms - state.last_check_ms < state.check_now_throttle_ms do
       {:noreply, state, :hibernate}
     else
       prev_last_uid = state.last_uid
 
       with {:ok, client, _events} <- Client.exit_idle(client),
+           {:ok, client} <- Client.noop(client),
            {:ok, client, state} <- discover_and_reconcile_uids(client, state),
            {:ok, client} <- Client.enter_idle(client) do
         state =
@@ -120,6 +123,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
     prev_last_uid = state.last_uid
 
     with {:ok, client, _events} <- Client.exit_idle(client),
+         {:ok, client} <- Client.noop(client),
          {:ok, client, state} <- discover_and_reconcile_uids(client, state),
          {:ok, client} <- Client.enter_idle(client) do
       state =
@@ -200,6 +204,10 @@ defmodule Cennad.Runtime.ImapIdleWorker do
          {:ok, client, state} <- discover_and_reconcile_uids(client, state),
          {:ok, client} <- Client.enter_idle(client) do
       {backfill_attrs, state} = Map.pop(state, :pending_backfill_attrs, %{})
+
+      Logger.info(
+        "IMAP IDLE connected account=#{state.account_id} mailbox=#{state.mailbox} exists=#{client.exists} last_uid=#{state.last_uid}"
+      )
 
       state =
         %{
@@ -588,6 +596,10 @@ defmodule Cennad.Runtime.ImapIdleWorker do
   end
 
   defp emit_new_uids(state, new_uids, is_backfill?, opts \\ []) do
+    Logger.info(
+      "IMAP IDLE discovered uids account=#{state.account_id} mailbox=#{state.mailbox} count=#{length(new_uids)} gap_reconcile=#{Keyword.get(opts, :gap_reconcile, false)}"
+    )
+
     event = %{
       user_id: state.user_id,
       account_id: state.account_id,

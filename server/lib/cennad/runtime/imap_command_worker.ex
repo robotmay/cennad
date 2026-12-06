@@ -192,16 +192,31 @@ defmodule Cennad.Runtime.ImapCommandWorker do
 
   # Helpers
 
-  defp run_with_mailbox(state, mailbox, fun) do
+  defp run_with_mailbox(state, mailbox, fun, allow_retry? \\ true) do
+    was_warm? = not is_nil(state.client)
+
     with {:ok, client, state} <- ensure_connected(state),
          {:ok, client} <- ensure_selected(client, mailbox),
          {:ok, client, result} <- fun.(client) do
       {:reply, {:ok, result}, bump_inactivity_timer(%{state | client: client}), :hibernate}
     else
       {:error, reason} ->
-        {:reply, {:error, reason}, reset_connection(state), :hibernate}
+        reset_state = reset_connection(state)
+
+        if was_warm? and allow_retry? and transient_transport_error?(reason) do
+          run_with_mailbox(reset_state, mailbox, fun, false)
+        else
+          {:reply, {:error, reason}, reset_state, :hibernate}
+        end
     end
   end
+
+  defp transient_transport_error?(reason)
+       when reason in [:closed, :econnaborted, :econnreset, :etimedout, :timeout],
+       do: true
+
+  defp transient_transport_error?({:tls_alert, _}), do: true
+  defp transient_transport_error?(_), do: false
 
   defp ensure_connected(%{client: %Client{} = client} = state), do: {:ok, client, state}
 
@@ -215,7 +230,9 @@ defmodule Cennad.Runtime.ImapCommandWorker do
     end
   end
 
-  defp ensure_selected(%Client{selected_mailbox: mailbox} = client, mailbox), do: {:ok, client}
+  defp ensure_selected(%Client{selected_mailbox: mailbox} = client, mailbox) do
+    Client.noop(client)
+  end
 
   defp ensure_selected(client, mailbox) do
     case Client.select(client, mailbox) do

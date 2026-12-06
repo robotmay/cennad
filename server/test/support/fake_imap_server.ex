@@ -27,6 +27,10 @@ defmodule Cennad.FakeImapServer do
     GenServer.call(server, {:push_message, mailbox, uid, raw_rfc5322, flags})
   end
 
+  def add_message_without_push(server, mailbox, uid, raw_rfc5322, flags \\ []) do
+    GenServer.call(server, {:add_message_silent, mailbox, uid, raw_rfc5322, flags})
+  end
+
   @impl true
   def init(opts) do
     capabilities = Keyword.get(opts, :capabilities, ["IMAP4rev1", "IDLE", "MOVE", "UIDPLUS"])
@@ -121,6 +125,17 @@ defmodule Cennad.FakeImapServer do
       end
     end
 
+    {:reply, :ok, %{state | mailboxes: mailboxes}}
+  end
+
+  def handle_call({:add_message_silent, mailbox, uid, raw, flags}, _from, state) do
+    existing = Map.get(state.mailboxes, mailbox, [])
+
+    updated =
+      existing ++
+        [%{uid: uid, raw: raw, flags: flags, parts: %{"2" => "ATTACHMENT-BYTES-#{uid}"}}]
+
+    mailboxes = Map.put(state.mailboxes, mailbox, updated)
     {:reply, :ok, %{state | mailboxes: mailboxes}}
   end
 
@@ -262,6 +277,18 @@ defmodule Cennad.FakeImapServer do
         GenServer.call(server, {:register_idle, sock})
         :ok = :gen_tcp.send(sock, "+ idling\r\n")
         {:cont, %{sess | idling_tag: tag}}
+
+      Regex.match?(~r/^NOOP\z/i, rest) ->
+        resp =
+          if is_binary(sess.selected) do
+            msgs = Map.get(cfg.mailboxes, sess.selected, [])
+            ["* #{length(msgs)} EXISTS\r\n", "#{tag} OK NOOP completed\r\n"]
+          else
+            "#{tag} OK NOOP completed\r\n"
+          end
+
+        :ok = :gen_tcp.send(sock, resp)
+        {:cont, sess}
 
       match = Regex.run(~r/^UID SEARCH UID (\d+):\*$/i, rest) ->
         [_, min_str] = match

@@ -45,7 +45,10 @@ defmodule Cennad.IMAP.Transport do
           _ -> String.to_charlist(host)
         end
 
-      socket_opts = [:binary, active: false, packet: :raw] ++ tls_opts
+      inet_family_opt =
+        if is_tuple(pinned_ip) and tuple_size(pinned_ip) == 8, do: [:inet6], else: []
+
+      socket_opts = inet_family_opt ++ [:binary, active: false, packet: :raw] ++ tls_opts
       :ssl.connect(dial_target, port, socket_opts, timeout)
     end
 

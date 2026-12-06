@@ -61,6 +61,12 @@ defmodule Cennad.Ingest do
                  45_000
                ) do
             {:ok, fetched_list} ->
+              if length(fetched_list) < length(uid_batch) do
+                Logger.warning(
+                  "IMAP hydrate_messages partial result account_id=#{account_id} requested=#{length(uid_batch)} fetched=#{length(fetched_list)}"
+                )
+              end
+
               ingest_fetched_batch_concurrently(
                 user_id,
                 account,
@@ -680,6 +686,20 @@ defmodule Cennad.Ingest do
       end
 
       {:ok, msg}
+    else
+      {:error, %Ecto.Changeset{} = cs} ->
+        Logger.error(
+          "Ingest upsert failed account_id=#{account.id} uid=#{uid} fields=#{inspect(Keyword.keys(cs.errors))}"
+        )
+
+        {:error, cs}
+
+      {:error, reason} ->
+        Logger.error(
+          "Ingest upsert failed account_id=#{account.id} uid=#{uid} reason=#{inspect(reason)}"
+        )
+
+        {:error, reason}
     end
   end
 
@@ -781,8 +801,18 @@ defmodule Cennad.Ingest do
       on_timeout: :kill_task
     )
     |> Enum.flat_map(fn
-      {:ok, {:ok, msg}} -> [msg]
-      _ -> []
+      {:ok, {:ok, msg}} ->
+        [msg]
+
+      {:exit, reason} ->
+        Logger.warning(
+          "Ingest task exited abnormally account_id=#{account.id} reason=#{inspect(reason)}"
+        )
+
+        []
+
+      _ ->
+        []
     end)
   end
 

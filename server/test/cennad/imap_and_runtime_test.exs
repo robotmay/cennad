@@ -301,5 +301,187 @@ defmodule Cennad.ImapAndRuntimeTest do
       assert {%{appenduid: %{uid_validity: 42, uid: 568}}, "Append completed."} =
                Cennad.IMAP.Wire.parse_response_code("[APPENDUID 42 568] Append completed.")
     end
+
+    test "Client.noop/1 updates exists count and empty INBOX discovers missed mail on :check_now",
+         ctx do
+      {:ok, empty_imap} =
+        FakeImapServer.start_link(
+          username: "alice@cennad.wales",
+          password: "imap-secret-password",
+          messages: %{"INBOX" => [], "Junk" => [], "Sent" => []}
+        )
+
+      empty_port = FakeImapServer.port(empty_imap)
+
+      # Direct Client.noop/1 updates exists count on an open selected session
+      {:ok, direct} =
+        Cennad.IMAP.Client.connect(host: "127.0.0.1", port: empty_port, transport: Transport.TCP)
+
+      {:ok, direct} = Cennad.IMAP.Client.login(direct, "alice@cennad.wales", "imap-secret-password")
+      {:ok, direct, info} = Cennad.IMAP.Client.select(direct, "INBOX")
+      assert info.exists == 0
+
+      :ok =
+        FakeImapServer.add_message_without_push(
+          empty_imap,
+          "INBOX",
+          1,
+          "From: sender@wales.org\r\nSubject: Silent delivery\r\n\r\nHi\r\n"
+        )
+
+      {:ok, direct} = Cennad.IMAP.Client.noop(direct)
+      assert direct.exists == 1
+      Cennad.IMAP.Client.close(direct)
+
+      # Remove UID 1 again so worker connects to an empty INBOX (exists == 0)
+      {:ok, idle_imap} =
+        FakeImapServer.start_link(
+          username: "alice@cennad.wales",
+          password: "imap-secret-password",
+          messages: %{"INBOX" => [], "Junk" => [], "Sent" => []}
+        )
+
+      idle_port = FakeImapServer.port(idle_imap)
+
+      {:ok, empty_acc} =
+        Mail.create_mail_account(ctx.alice.id, %{
+          label: "Inbox Zero",
+          email_address: "zero@cennad.wales",
+          imap_host: "127.0.0.1",
+          imap_port: idle_port,
+          smtp_host: "127.0.0.1",
+          smtp_port: 2525,
+          encrypted_credentials: %{
+            "username" => "alice@cennad.wales",
+            "password" => "imap-secret-password"
+          }
+        })
+
+      Phoenix.PubSub.subscribe(Cennad.PubSub, Runtime.user_topic(ctx.alice.id))
+
+      {:ok, _} =
+        Runtime.ensure_account_started(ctx.alice.id, empty_acc,
+          transport: Transport.TCP,
+          check_now_throttle_ms: 0
+        )
+
+      assert_receive {:imap_idle_connected, %{account_id: acc_id}}, 2_000
+      assert acc_id == empty_acc.id
+      assert {:ok, %{connected?: true, idling?: true, last_uid: 0}} =
+               Runtime.idle_status(ctx.alice.id, empty_acc.id)
+
+      # Deliver mail silently without pushing * 1 EXISTS over IDLE, then trigger :check_now
+      :ok =
+        FakeImapServer.add_message_without_push(
+          idle_imap,
+          "INBOX",
+          25,
+          "From: silent@wales.org\r\nSubject: Missed push\r\n\r\nShould still arrive!\r\n"
+        )
+
+      [{idle_pid, _}] =
+        Registry.lookup(Cennad.Runtime.Registry, {:imap_idle, ctx.alice.id, empty_acc.id})
+
+      GenServer.cast(idle_pid, :check_now)
+
+      assert_receive {:imap_new_uids, %{account_id: ^acc_id, uids: [25], mailbox: "INBOX"}}, 2_000
+    end
+
+    test "ImapCommandWorker refreshes warm INBOX selection with NOOP and recovers on stale disconnect",
+         ctx do
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+
+      {:ok, port} = :inet.port(listener)
+      parent = self()
+
+      server_task =
+        Task.async(fn ->
+          # Connection 1: LOGIN -> SELECT -> UID FETCH(501) -> NOOP -> UID FETCH(502), then drop socket
+          {:ok, sock1} = :gen_tcp.accept(listener)
+          :ok = :gen_tcp.send(sock1, "* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n")
+
+          {:ok, _login1} = :gen_tcp.recv(sock1, 0, 5_000)
+          :ok = :gen_tcp.send(sock1, "C0001 OK LOGIN completed\r\n")
+
+          {:ok, _select1} = :gen_tcp.recv(sock1, 0, 5_000)
+          :ok = :gen_tcp.send(sock1, "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] Ok\r\nC0002 OK SELECT completed\r\n")
+
+          {:ok, _fetch1} = :gen_tcp.recv(sock1, 0, 5_000)
+
+          :ok =
+            :gen_tcp.send(
+              sock1,
+              "* 1 FETCH (UID 501 FLAGS () RFC822.SIZE 4 BODY[] {4}\r\nmsg1)\r\nC0003 OK UID FETCH completed\r\n"
+            )
+
+          {:ok, noop_cmd} = :gen_tcp.recv(sock1, 0, 5_000)
+          send(parent, {:warm_noop_cmd, noop_cmd})
+          [noop_tag | _] = String.split(noop_cmd, " ")
+          :ok = :gen_tcp.send(sock1, "* 2 EXISTS\r\n#{noop_tag} OK NOOP completed\r\n")
+
+          {:ok, _fetch2} = :gen_tcp.recv(sock1, 0, 5_000)
+
+          :ok =
+            :gen_tcp.send(
+              sock1,
+              "* 2 FETCH (UID 502 FLAGS () RFC822.SIZE 4 BODY[] {4}\r\nmsg2)\r\nC0005 OK UID FETCH completed\r\n"
+            )
+
+          # Now expect another NOOP for call #3 and close the socket cleanly mid-turn to simulate stale timeout
+          {:ok, _noop2} = :gen_tcp.recv(sock1, 0, 5_000)
+          :gen_tcp.close(sock1)
+
+          # Connection 2: transparent retry reconnects -> LOGIN -> SELECT -> UID FETCH(503)
+          {:ok, sock2} = :gen_tcp.accept(listener)
+          :ok = :gen_tcp.send(sock2, "* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n")
+          {:ok, _login2} = :gen_tcp.recv(sock2, 0, 5_000)
+          :ok = :gen_tcp.send(sock2, "C0001 OK LOGIN completed\r\n")
+          {:ok, _select2} = :gen_tcp.recv(sock2, 0, 5_000)
+          :ok = :gen_tcp.send(sock2, "* 3 EXISTS\r\n* OK [UIDVALIDITY 1] Ok\r\nC0002 OK SELECT completed\r\n")
+          {:ok, _fetch3} = :gen_tcp.recv(sock2, 0, 5_000)
+
+          :ok =
+            :gen_tcp.send(
+              sock2,
+              "* 3 FETCH (UID 503 FLAGS () RFC822.SIZE 4 BODY[] {4}\r\nmsg3)\r\nC0003 OK UID FETCH completed\r\n"
+            )
+
+          :gen_tcp.close(sock2)
+          :gen_tcp.close(listener)
+        end)
+
+      {:ok, cmd_acc} =
+        Mail.create_mail_account(ctx.alice.id, %{
+          label: "Warm Cmd Account",
+          email_address: "warm@cennad.wales",
+          imap_host: "127.0.0.1",
+          imap_port: port,
+          smtp_host: "127.0.0.1",
+          smtp_port: 2525,
+          encrypted_credentials: %{"username" => "alice", "password" => "pw"}
+        })
+
+      {:ok, _} =
+        Runtime.ensure_account_started(ctx.alice.id, cmd_acc,
+          transport: Transport.TCP,
+          auto_connect: false
+        )
+
+      assert {:ok, [%{uid: 501, bodies: %{"BODY[]" => "msg1"}}]} =
+               Runtime.hydrate_messages(ctx.alice.id, cmd_acc.id, "INBOX", [501])
+
+      assert {:ok, [%{uid: 502, bodies: %{"BODY[]" => "msg2"}}]} =
+               Runtime.hydrate_messages(ctx.alice.id, cmd_acc.id, "INBOX", [502])
+
+      assert_receive {:warm_noop_cmd, noop_wire}, 2_000
+      assert noop_wire =~ "NOOP"
+
+      # Call #3 hits closed warm socket during NOOP and transparently reconnects once
+      assert {:ok, [%{uid: 503, bodies: %{"BODY[]" => "msg3"}}]} =
+               Runtime.hydrate_messages(ctx.alice.id, cmd_acc.id, "INBOX", [503])
+
+      Task.await(server_task, 5_000)
+    end
   end
 end

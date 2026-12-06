@@ -209,6 +209,61 @@ defmodule Cennad.MimeAndProvenanceTest do
       assert Enum.any?(imp_prov.warnings, &(&1 =~ "matches a known contact"))
     end
 
+    test "allows authenticated privacy relays (Apple Hide My Email, Firefox Relay) to include real sender in display name without false-positive suspicion" do
+      apple_relay_raw =
+        Enum.join(
+          [
+            "Return-Path: <bounce@privaterelay.appleid.com>",
+            "Authentication-Results: mx.local; spf=pass; dkim=pass header.d=privaterelay.appleid.com; dmarc=pass",
+            "From: \"alerts@vendor.example (replies_at_relay_firefox_com)\" <abc123@privaterelay.appleid.com>",
+            "To: alex@cennad.example",
+            "Subject: Security Alert",
+            "",
+            "Your login succeeded."
+          ],
+          "\r\n"
+        )
+
+      apple_prov = apple_relay_raw |> MIME.parse() |> Provenance.analyze()
+      assert apple_prov.trust_level == "verified"
+      refute Enum.any?(apple_prov.warnings, &(&1 =~ "disguised email address"))
+
+      firefox_relay_raw =
+        Enum.join(
+          [
+            "Return-Path: <bounces@mozmail.com>",
+            "Authentication-Results: mx.local; spf=pass; dkim=pass header.d=mozmail.com; dmarc=pass",
+            "From: \"Billing <billing@service.example> via Relay\" <mask123@mozmail.com>",
+            "To: alex@cennad.example",
+            "Subject: Security code",
+            "",
+            "Code: 123456"
+          ],
+          "\r\n"
+        )
+
+      firefox_prov = firefox_relay_raw |> MIME.parse() |> Provenance.analyze()
+      assert firefox_prov.trust_level == "verified"
+      refute Enum.any?(firefox_prov.warnings, &(&1 =~ "disguised email address"))
+
+      spoofed_relay_raw =
+        Enum.join(
+          [
+            "Authentication-Results: mx.local; spf=fail; dkim=fail header.d=privaterelay.appleid.com; dmarc=fail",
+            "From: \"security@apple.com\" <fake@privaterelay.appleid.com>",
+            "To: alex@cennad.example",
+            "Subject: Urgent Security Notice",
+            "",
+            "Verify your password."
+          ],
+          "\r\n"
+        )
+
+      spoofed_prov = spoofed_relay_raw |> MIME.parse() |> Provenance.analyze()
+      assert spoofed_prov.trust_level == "suspicious"
+      assert Enum.any?(spoofed_prov.warnings, &(&1 =~ "disguised email address"))
+    end
+
     test "embeds inline cid images even when filename is present and decodes base64 IMAP part fetches" do
       tiny_png = <<137, 80, 78, 71, 13, 10, 26, 10>>
 

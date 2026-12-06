@@ -547,5 +547,43 @@ defmodule Cennad.AiTriageAndLearningTest do
       )
 
     assert Provenance.analyze(bulk_mime).is_bulk_or_automated == true
+
+    # 6. Authenticated privacy relay security emails keep `security` instead of being force-quarantined
+    relay_mime =
+      MIME.parse(
+        Enum.join(
+          [
+            "Return-Path: <bounce@privaterelay.appleid.com>",
+            "Authentication-Results: mx.local; spf=pass; dkim=pass header.d=privaterelay.appleid.com; dmarc=pass",
+            "From: \"security@service.example\" <mask@privaterelay.appleid.com>",
+            "To: triage@cennad.wales",
+            "Subject: Sign-in alert",
+            "",
+            "New sign-in detected."
+          ],
+          "\r\n"
+        )
+      )
+
+    relay_prov = Provenance.analyze(relay_mime)
+    assert relay_prov.trust_level == "verified"
+
+    relay_res =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        relay_mime.envelope,
+        relay_prov,
+        %{disguised_links: []},
+        %{
+          category_slug: "security",
+          priority: "normal",
+          spam_score: 0.05,
+          model_used: "test-model",
+          reasoning: "Verified Hide My Email sign-in alert"
+        }
+      )
+
+    assert relay_res.category_slug == "security"
   end
 end

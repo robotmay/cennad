@@ -70,6 +70,26 @@ defmodule Cennad.Provenance do
                       "Mixmax"
                     ])
 
+  @trusted_privacy_relay_domains MapSet.new([
+                                   "privaterelay.appleid.com",
+                                   "mozmail.com",
+                                   "relay.firefox.com",
+                                   "duck.com",
+                                   "simplelogin.co",
+                                   "simplelogin.com",
+                                   "simplelogin.fr",
+                                   "simplelogin.io",
+                                   "slmail.me",
+                                   "passmail.net",
+                                   "passmail.com",
+                                   "passinbox.com",
+                                   "passfwd.com",
+                                   "aleeas.com",
+                                   "anonaddy.me",
+                                   "anonaddy.com",
+                                   "addy.io"
+                                 ])
+
   @doc """
   Computes a structured provenance, authentication, and outreach-fingerprint map
   from a parsed `Cennad.MIME` message.
@@ -109,16 +129,22 @@ defmodule Cennad.Provenance do
       Regex.match?(~r/^\s*(?:re|fwd|fw)\s*:/i, env.subject || "") and
         is_nil(env.in_reply_to) and (env.references || []) == []
 
-    email_in_display_name? =
-      case env.from_name do
-        name when is_binary(name) ->
-          case Regex.run(~r/([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/i, name) do
-            [_, embedded] -> String.downcase(embedded) != String.downcase(from_addr)
-            nil -> false
-          end
+    privacy_relay? = authenticated_privacy_relay?(from_domain, from_org, auth)
 
-        _ ->
-          false
+    email_in_display_name? =
+      if privacy_relay? do
+        false
+      else
+        case env.from_name do
+          name when is_binary(name) ->
+            case Regex.run(~r/([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/i, name) do
+              [_, embedded] -> String.downcase(embedded) != String.downcase(from_addr)
+              nil -> false
+            end
+
+          _ ->
+            false
+        end
       end
 
     impersonates_known_contact? =
@@ -223,6 +249,16 @@ defmodule Cennad.Provenance do
   end
 
   # Internal forensics helpers
+
+  defp authenticated_privacy_relay?(from_domain, from_org, auth) do
+    norm_domain = String.downcase(from_domain || "")
+
+    relay_domain? =
+      MapSet.member?(@trusted_privacy_relay_domains, norm_domain) or
+        MapSet.member?(@trusted_privacy_relay_domains, from_org || "")
+
+    relay_domain? and auth.dmarc == "pass" and auth.dkim_aligned == true
+  end
 
   defp extract_authentication(header_map, from_org) do
     # Trust ONLY the topmost Authentication-Results header written by the receiving MX

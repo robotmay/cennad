@@ -248,16 +248,20 @@ private extension View {
         #if os(macOS)
         let isTargeted = targetedDestination.wrappedValue == destination
         self
-            .padding(.horizontal, 4)
-            .padding(.vertical, 2)
-            .background(
-                isTargeted ? Color.accentColor.opacity(0.18) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6)
-            )
+            .background {
+                if isTargeted {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.accentColor.opacity(0.18))
+                        .padding(.horizontal, -6)
+                        .padding(.vertical, -2)
+                }
+            }
             .overlay {
                 if isTargeted {
                     RoundedRectangle(cornerRadius: 6)
                         .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                        .padding(.horizontal, -6)
+                        .padding(.vertical, -2)
                 }
             }
             .dropDestination(for: String.self) { items, _ in

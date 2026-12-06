@@ -198,6 +198,14 @@ defmodule Cennad.IMAP.Client do
     do_select(client, "EXAMINE", mailbox)
   end
 
+  @spec noop(t()) :: {:ok, t()} | {:error, term()}
+  def noop(%__MODULE__{} = client) do
+    case execute_command(client, "NOOP") do
+      {:ok, client, _untagged, _text} -> {:ok, client}
+      {:error, reason, _client} -> {:error, reason}
+    end
+  end
+
   @spec uid_search(t(), String.t()) :: {:ok, t(), [pos_integer()]} | {:error, term()}
   def uid_search(%__MODULE__{} = client, criteria \\ "ALL") when is_binary(criteria) do
     case execute_command(client, "UID SEARCH #{criteria}") do
