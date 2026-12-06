@@ -180,8 +180,8 @@ defmodule Cennad.AI.Provider do
           categories: [
             %{
               slug: "personal",
-              name: "Personal",
-              ai_description: "Direct human correspondence."
+              name: "People",
+              ai_description: "Direct 1:1 emails written by a real human being."
             },
             %{
               slug: "transactional",

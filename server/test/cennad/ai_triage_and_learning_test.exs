@@ -445,4 +445,107 @@ defmodule Cennad.AiTriageAndLearningTest do
     assert hitched.category_slug == "personal"
     assert hitched.priority == "urgent"
   end
+
+  test "People category naming, people prompt alias, and strict non-human / company mailing-list blocking" do
+    # 1. Default system category is named "People" (internal slug "personal")
+    people_def = Enum.find(Cennad.Mail.Category.default_definitions(), &(&1.slug == "personal"))
+    assert people_def.name == "People"
+
+    {:ok, user} =
+      Accounts.register_user(%{
+        email: "people-category@cennad.wales",
+        password: "super-secure-password-123"
+      })
+
+    categories = Mail.list_categories(user.id)
+    assert Enum.find(categories, &(&1.slug == "personal")).name == "People"
+
+    # 2. Prompt presents `people` (never `personal`) and parser maps "people" -> "personal"
+    sys_prompt = Cennad.AI.Prompts.build_triage_system_prompt(categories, nil)
+    assert sys_prompt =~ "`people` (People):"
+    refute sys_prompt =~ "`personal`"
+
+    assert {:ok, %{category_slug: "personal"}} =
+             Cennad.AI.Prompts.parse_classification_response(
+               ~s({"category_slug":"people","priority":"normal","spam_score":0.0,"reasoning":"Direct reply from Luke."}),
+               "test-model"
+             )
+
+    # 3. Company/service/mailing-list emails addressed to the user by name are clamped out of People
+    for {addr, domain, subj, prov_overrides, expected_slug} <- [
+          {"scottishwidows@emails.scottishwidows.co.uk", "emails.scottishwidows.co.uk",
+           "Alex, information about your pension", %{}, "transactional"},
+          {"noreply@guardcover.co.uk", "guardcover.co.uk",
+           "Welcome to photoGuard - We've got you covered!", %{}, "transactional"},
+          {"noreply@battle.net", "battle.net",
+           "Your Battle.net Account has been updated", %{}, "transactional"},
+          {"notifications@buttondown.email", "buttondown.email",
+           "New reply to Weekly stock update", %{}, "newsletters"},
+          {"hello@watsi.org", "watsi.org",
+           "Let's keep the good going", %{unsubscribe: %{url: "https://watsi.org/unsub"}}, "newsletters"},
+          {"updates@acme-corp.com", "acme-corp.com",
+           "Alex, your monthly update", %{sending_esp: "SendGrid"}, "newsletters"},
+          {"list@community-club.org", "community-club.org",
+           "Weekend digest", %{is_bulk_or_automated: true}, "newsletters"}
+        ] do
+      prov =
+        Map.merge(
+          %{trust_level: "verified", cold_outreach_signals: [], unsubscribe: %{}, return_path_aligned: true},
+          prov_overrides
+        )
+
+      res =
+        Triage.apply_post_llm_clamps(
+          user.id,
+          categories,
+          %{from_address: addr, from_domain: domain, subject: subj},
+          prov,
+          %{disguised_links: []},
+          %{
+            category_slug: "personal",
+            priority: "normal",
+            spam_score: 0.02,
+            model_used: "test-model",
+            reasoning: "Addressed to Alex"
+          }
+        )
+
+      assert res.category_slug == expected_slug,
+             "expected #{addr} (#{subj}) -> #{expected_slug}, got #{res.category_slug}"
+    end
+
+    # 4. Real 1:1 human correspondence via Gmail / Microsoft 365 stays in People ("personal")
+    human_res =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{from_address: "luketobin@hotmail.com", from_domain: "hotmail.com", subject: "Re: Sticky light meter OM1"},
+        %{
+          trust_level: "verified",
+          cold_outreach_signals: [],
+          sending_esp: "Microsoft 365",
+          is_bulk_or_automated: false,
+          return_path_aligned: true,
+          unsubscribe: %{}
+        },
+        %{disguised_links: []},
+        %{
+          category_slug: "personal",
+          priority: "normal",
+          spam_score: 0.0,
+          model_used: "test-model",
+          reasoning: "Direct human reply"
+        }
+      )
+
+    assert human_res.category_slug == "personal"
+
+    # 5. Provenance detects bulk/mailing-list headers (Precedence: bulk, List-Id)
+    bulk_mime =
+      MIME.parse(
+        "From: Acme <team@acme.example>\r\nPrecedence: bulk\r\nList-Id: <news.acme.example>\r\nSubject: News\r\n\r\nHello"
+      )
+
+    assert Provenance.analyze(bulk_mime).is_bulk_or_automated == true
+  end
 end

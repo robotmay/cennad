@@ -37,6 +37,22 @@ defmodule Cennad.Provenance do
     {"Mailchimp / Mandrill", ["mcsv.net", "mandrillapp.com", "rsgsv.net"]},
     {"Klaviyo", ["klaviyomail.com"]},
     {"Substack", ["substack.com", "mg1.substack.com"]},
+    {"Buttondown", ["buttondown.email", "buttondown.com"]},
+    {"Brevo / Sendinblue", ["sendinblue.com", "brevo.com", "sendibtd.com"]},
+    {"ConvertKit / Kit", ["convertkit.com", "ck.page", "kit.com"]},
+    {"Campaign Monitor", ["createsend.com", "cmail19.com", "cmail20.com"]},
+    {"Constant Contact", ["constantcontact.com", "rs6.net"]},
+    {"SparkPost", ["sparkpostmail.com"]},
+    {"Customer.io", ["customer.io"]},
+    {"Braze", ["braze.com"]},
+    {"Salesforce Marketing Cloud", ["exacttarget.com", "sfmc"]},
+    {"MailerLite", ["mailerlite.com"]},
+    {"Beehiiv", ["beehiiv.com"]},
+    {"Ghost", ["ghost.io"]},
+    {"Mailjet", ["mailjet.com"]},
+    {"Resend", ["resend.dev", "resend.com"]},
+    {"Zendesk", ["zendesk.com"]},
+    {"Intercom", ["intercom-mail.com"]},
     {"Google Workspace / Gmail", ["google.com", "gmail.com"]},
     {"Fastmail", ["messagingengine.com", "fastmail.com"]},
     {"iCloud Mail", ["icloud.com", "me.com", "apple.com"]},
@@ -87,6 +103,7 @@ defmodule Cennad.Provenance do
     relays = extract_received_relays(Map.get(header_map, "received", []))
     sending_esp = detect_sending_esp(header_map, return_path_domain, auth.dkim_domains, relays)
     unsubscribe = extract_unsubscribe(header_map)
+    is_bulk_or_automated = bulk_or_automated_headers?(header_map, unsubscribe)
 
     fake_reply? =
       Regex.match?(~r/^\s*(?:re|fwd|fw)\s*:/i, env.subject || "") and
@@ -173,6 +190,7 @@ defmodule Cennad.Provenance do
       warnings: warnings,
       relays: relays,
       sending_esp: sending_esp,
+      is_bulk_or_automated: is_bulk_or_automated,
       cold_outreach_signals: outreach_signals,
       unsubscribe: unsubscribe
     }
@@ -375,6 +393,23 @@ defmodule Cennad.Provenance do
       [v | _] -> v
       _ -> ""
     end
+  end
+
+  @bulk_indicator_headers ~w(
+    list-id list-post feedback-id x-auto-response-suppress x-campaign-id
+    x-mc-user x-mailgun-sid x-sg-eid x-ses-outgoing x-postmark-message-id
+    x-klaviyo-message-id x-hubspot-mid x-brevo-message-id x-mailerlite-id
+  )
+
+  defp bulk_or_automated_headers?(header_map, unsubscribe) do
+    precedence = first_val(header_map, "precedence") |> String.downcase()
+    auto_submitted = first_val(header_map, "auto-submitted") |> String.trim() |> String.downcase()
+
+    Regex.match?(~r/\b(bulk|list|junk|auto[-_]?reply)\b/i, precedence) or
+      (auto_submitted != "" and auto_submitted != "no") or
+      Enum.any?(@bulk_indicator_headers, &has_header?(header_map, &1)) or
+      not is_nil(unsubscribe.url) or
+      not is_nil(unsubscribe.mailto)
   end
 
   defp has_header?(map, key), do: Map.has_key?(map, key)

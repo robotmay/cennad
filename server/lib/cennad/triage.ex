@@ -682,6 +682,7 @@ defmodule Cennad.Triage do
           dkim_aligned: provenance.auth.dkim_aligned,
           dmarc: provenance.auth.dmarc,
           sending_esp: provenance.sending_esp,
+          is_bulk_or_automated: Map.get(provenance, :is_bulk_or_automated, false),
           has_list_unsubscribe: has_list_unsub?,
           cold_outreach_signals: provenance.cold_outreach_signals,
           prompt_manipulation_signals: manipulation_signals,
@@ -848,10 +849,11 @@ defmodule Cennad.Triage do
           ai_res.category_slug
       end
 
-    # 2. Personal strictly-human & subscribed-platform guardrails
+    # 2. People (internal slug "personal") strictly-human & subscribed-platform guardrails
     clamped_out_of_personal? =
-      sec_slug == "personal" and not known_contact? and
-        non_personal_automated_or_platform?(env, provenance)
+      sec_slug == "personal" and
+        (strict_automated_or_bulk?(env, provenance) or
+           (not known_contact? and non_personal_automated_or_platform?(env, provenance)))
 
     rescued_from_quarantine? =
       sec_slug == "quarantine" and not explicit_injection_untrusted? and
@@ -862,7 +864,8 @@ defmodule Cennad.Triage do
     effective_slug =
       cond do
         clamped_out_of_personal? ->
-          if explicitly_transactional_message?(env) or system_ops_or_status_notification?(env) do
+          if explicitly_transactional_message?(env) or system_ops_or_status_notification?(env) or
+               account_or_service_notice?(env) do
             if(find_category(categories, "transactional"), do: "transactional", else: "newsletters")
           else
             if(find_category(categories, "newsletters"), do: "newsletters", else: "transactional")
@@ -931,8 +934,8 @@ defmodule Cennad.Triage do
 
         clamped_out_of_personal? ->
           if matched_cat.slug == "transactional",
-            do: "Automated transactional or system notification",
-            else: "Automated platform or newsletter update"
+            do: "Automated transactional or service notification",
+            else: "Automated mailing list, newsletter, or platform update"
 
         rescued_from_quarantine? ->
           "Verified update from a subscribed platform"
@@ -1292,11 +1295,23 @@ defmodule Cennad.Triage do
     news promo promotions marketing community team hello info
     cron daemon robot bot backup backups status monitor monitoring
     security auth verify verification otp 2fa login signin
+    support help helpdesk service services customerservice customer-service customer_service
+    care customercare concierge accounts account membership members member
+    sales contact enquiries inquiries admin administrator webmaster press media pr
+    events editor editorial publisher publishing weekly daily monthly
+    offers deals rewards loyalty welcome onboarding auto-confirm order-update
+    shipment-tracking store-news mail email e-mail reply communications comms
+    notices notice statements statement pension pensions insurance policy claims
   )
 
   @automated_subdomain_prefixes ~w(
-    messaging. mail. email. notify. notifications. alerts. transactional.
-    bounce. bounces. em. e. mg. post.
+    messaging. mail. email. emails. mails. notify. notifications. alerts. transactional.
+    bounce. bounces. em. e. mg. post. news. newsletter. newsletters. info.
+    updates. update. promo. marketing. mailer. comms. comm. account. accounts.
+    billing. support. hello. connect. creator. creators. members. member.
+    community. events. shop. store. orders. delivery. dispatch. service. services.
+    secure. security. auth. verify. cloud. app. noreply. no-reply. send. mx. m. go.
+    link. click. track.
   )
 
   @platform_broadcast_domains ~w(
@@ -1304,7 +1319,22 @@ defmodule Cennad.Triage do
     substack.com medium.com twitch.tv redditmail.com pinterest.com
     soundcloud.com vimeo.com kickstarter.com eventbrite.com meetup.com
     goodreads.com spotify.com discord.com steampowered.com itch.io
+    buttondown.email buttondown.com beehiiv.com ghost.io mailchimp.com
+    convertkit.com kit.com
   )
+
+  @human_mail_providers MapSet.new([
+                          "Google Workspace / Gmail",
+                          "Fastmail",
+                          "iCloud Mail",
+                          "Microsoft 365"
+                        ])
+
+  defp bulk_sending_esp?(esp) when is_binary(esp) and esp != "" do
+    not MapSet.member?(@human_mail_providers, esp)
+  end
+
+  defp bulk_sending_esp?(_), do: false
 
   @doc """
   Returns true when `domain_or_address` belongs to a known consumer, creator, or marketplace
@@ -1349,15 +1379,53 @@ defmodule Cennad.Triage do
 
   def automated_sender_address?(_), do: false
 
-  defp non_personal_automated_or_platform?(env, provenance) do
+  defp strict_automated_or_bulk?(env, provenance) do
     from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""
     from_domain = Map.get(env, :from_domain) || Map.get(env, "from_domain") || from_addr
     in_reply_to = Map.get(env, :in_reply_to) || Map.get(env, "in_reply_to")
+    sending_esp = Map.get(provenance, :sending_esp) || Map.get(provenance, "sending_esp")
+
+    is_bulk? =
+      Map.get(provenance, :is_bulk_or_automated) == true or
+        Map.get(provenance, "is_bulk_or_automated") == true
 
     platform_broadcast_domain?(from_domain) or
       platform_broadcast_domain?(from_addr) or
       automated_sender_address?(from_addr) or
+      is_bulk? or
+      bulk_sending_esp?(sending_esp) or
       (has_unsubscribe_header?(provenance) and is_nil(in_reply_to))
+  end
+
+  defp non_personal_automated_or_platform?(env, provenance) do
+    in_reply_to = Map.get(env, :in_reply_to) || Map.get(env, "in_reply_to")
+
+    return_path_aligned =
+      case {Map.fetch(provenance, :return_path_aligned),
+            Map.fetch(provenance, "return_path_aligned")} do
+        {{:ok, v}, _} -> v
+        {_, {:ok, v}} -> v
+        _ -> true
+      end
+
+    strict_automated_or_bulk?(env, provenance) or
+      (return_path_aligned == false and is_nil(in_reply_to))
+  end
+
+  defp account_or_service_notice?(env) do
+    from_addr =
+      (Map.get(env, :from_address) || Map.get(env, "from_address") || "")
+      |> to_string()
+      |> String.downcase()
+
+    local_part = from_addr |> String.split("@") |> List.first() || ""
+    subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
+
+    local_part in ~w(support help helpdesk service services customerservice customer-service customer_service care customercare concierge accounts account membership members member welcome onboarding notice notices statements statement pension pensions insurance policy claims) or
+      Regex.match?(
+        ~r/\b(welcome\s+to|your\s+account|account\s+has\s+been|pension|policy|insurance|membership|renewal|statement|support\s+ticket|case\s*#?\d+)\b/i,
+        subject
+      )
   end
 
   defp system_ops_or_status_notification?(env) do
@@ -1412,11 +1480,19 @@ defmodule Cennad.Triage do
 
   defp automated_or_transactional_message?(env, provenance) do
     from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""
+    from_domain = Map.get(env, :from_domain) || Map.get(env, "from_domain") || from_addr
     subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
     sending_esp = Map.get(provenance, :sending_esp) || Map.get(provenance, "sending_esp")
 
+    is_bulk? =
+      Map.get(provenance, :is_bulk_or_automated) == true or
+        Map.get(provenance, "is_bulk_or_automated") == true
+
     automated_sender_address?(from_addr) or
-      not is_nil(sending_esp) or
+      platform_broadcast_domain?(from_domain) or
+      platform_broadcast_domain?(from_addr) or
+      bulk_sending_esp?(sending_esp) or
+      is_bulk? or
       has_unsubscribe_header?(provenance) or
       Regex.match?(
         ~r/\b(receipt|invoice|order\s*#|order\s+confirmation|payment|payout|refund|dispatched|shipped|statement|transfer\s+sent|verification\s+code|one[- ]time|passcode|2fa|otp|sign[- ]in|login|password\s+reset|security\s+alert)\b/i,

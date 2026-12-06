@@ -393,6 +393,7 @@ public struct MessageProvenance: Codable, Sendable, Equatable {
     public var warnings: [String]
     public var relays: [String]?
     public var sendingEsp: String?
+    public var isBulkOrAutomated: Bool?
     public var coldOutreachSignals: [String]?
     public var disguisedLinks: [DisguisedLinkWarning]?
 
@@ -411,6 +412,7 @@ public struct MessageProvenance: Codable, Sendable, Equatable {
         case warnings
         case relays
         case sendingEsp = "sending_esp"
+        case isBulkOrAutomated = "is_bulk_or_automated"
         case coldOutreachSignals = "cold_outreach_signals"
         case disguisedLinks = "disguised_links"
     }
@@ -424,6 +426,7 @@ public struct MessageProvenance: Codable, Sendable, Equatable {
         returnPath: String? = nil,
         replyToMismatch: Bool? = false,
         sendingEsp: String? = nil,
+        isBulkOrAutomated: Bool? = nil,
         relays: [String]? = []
     ) {
         self.trustLevel = trustLevel
@@ -434,6 +437,7 @@ public struct MessageProvenance: Codable, Sendable, Equatable {
         self.returnPath = returnPath
         self.replyToMismatch = replyToMismatch
         self.sendingEsp = sendingEsp
+        self.isBulkOrAutomated = isBulkOrAutomated
         self.relays = relays
     }
 }

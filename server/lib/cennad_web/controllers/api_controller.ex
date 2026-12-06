@@ -710,6 +710,8 @@ defmodule CennadWeb.ApiController do
             trust_level: prov_map["trust_level"] || "neutral",
             cold_outreach_signals: prov_map["cold_outreach_signals"] || [],
             sending_esp: prov_map["sending_esp"],
+            is_bulk_or_automated: prov_map["is_bulk_or_automated"] == true,
+            return_path_aligned: Map.get(prov_map, "return_path_aligned", true),
             unsubscribe: msg.unsubscribe_info || %{}
           }
 

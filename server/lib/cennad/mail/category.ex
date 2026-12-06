@@ -49,11 +49,11 @@ defmodule Cennad.Mail.Category do
     [
       %{
         slug: "personal",
-        name: "Personal",
+        name: "People",
         icon: "person.2",
         color: "blue",
         ai_description:
-          "Direct, genuine correspondence from real people, colleagues, clients, or active threads requiring human attention.",
+          "ONLY direct 1:1 emails written by a real individual human being (friends, family, colleagues, customers, active human replies). NEVER automated emails, company notifications, account/pension/billing alerts, newsletters, mailing lists, creator/platform updates, or no-reply senders — even when addressed to the user by name.",
         notify_policy: "push",
         move_to_junk: false,
         is_system: true,

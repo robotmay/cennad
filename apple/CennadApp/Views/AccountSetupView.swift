@@ -276,7 +276,7 @@ struct MailAccountFormSheet: View {
                     TextField(
                         "Context",
                         text: $triageContext,
-                        prompt: Text(verbatim: "e.g. Work inbox for client projects. Direct client replies are Personal; billing and automated vendor emails are Transactional."),
+                        prompt: Text(verbatim: "e.g. Work inbox for client projects. Direct client replies are People; billing and automated vendor emails are Transactional."),
                         axis: .vertical
                     )
                     .lineLimit(3...6)
