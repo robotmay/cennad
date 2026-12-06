@@ -24,34 +24,39 @@ defmodule Cennad.Repo do
                    "triage_playbooks",
                    "user_preferences",
                    "compose_drafts",
-                   "device_contact_digests"
+                   "device_contact_digests",
+                   "user_tokens"
                  ])
 
   @tenant_process_key {__MODULE__, :current_tenant_user_id}
 
   @impl true
   def prepare_query(_operation, query, opts) do
-    case source_table(query) do
-      table when is_binary(table) ->
-        if MapSet.member?(@tenant_tables, table) and
-             not Keyword.get(opts, :skip_tenant_check, false) do
-          user_id = Keyword.get(opts, :user_id) || Process.get(@tenant_process_key)
+    tables = query_tables(query)
+    tenant_tables_hit = Enum.filter(tables, &MapSet.member?(@tenant_tables, &1))
 
-          case valid_uuid?(user_id) do
-            true ->
-              {where(query, [row], row.user_id == ^user_id), opts}
+    if tenant_tables_hit != [] and not Keyword.get(opts, :skip_tenant_check, false) do
+      user_id = Keyword.get(opts, :user_id) || Process.get(@tenant_process_key)
 
-            false ->
-              raise Cennad.TenantIsolationError,
-                message:
-                  "Query on tenant table #{inspect(table)} requires a valid :user_id option (or Repo.with_tenant/2)"
+      case valid_uuid?(user_id) do
+        true ->
+          case source_table(query) do
+            table when is_binary(table) ->
+              if MapSet.member?(@tenant_tables, table),
+                do: {where(query, [row], row.user_id == ^user_id), opts},
+                else: {query, opts}
+
+            _ ->
+              {query, opts}
           end
-        else
-          {query, opts}
-        end
 
-      _ ->
-        {query, opts}
+        false ->
+          raise Cennad.TenantIsolationError,
+            message:
+              "Query on tenant table(s) #{inspect(tenant_tables_hit)} requires a valid :user_id option (or Repo.with_tenant/2)"
+      end
+    else
+      {query, opts}
     end
   end
 
@@ -77,34 +82,64 @@ defmodule Cennad.Repo do
 
     previous = Process.get(@tenant_process_key)
 
+    if is_binary(previous) and previous != user_id do
+      raise Cennad.TenantIsolationError,
+        message: "Cannot switch tenant inside an active Repo.with_tenant/2 transaction"
+    end
+
+    same_tenant_nested? = previous == user_id and in_transaction?()
+
     transaction(fn ->
       Process.put(@tenant_process_key, user_id)
 
       try do
-        query!("SELECT set_config('app.current_user_id', $1, true)", [user_id])
-        query!("SET LOCAL ROLE cennad_tenant", [])
+        if not same_tenant_nested? do
+          query!("SELECT set_config('app.current_user_id', $1, true)", [user_id])
+          query!("SET LOCAL ROLE cennad_tenant", [])
+        end
+
         fun.()
       after
-        _ =
-          try do
-            query!("RESET ROLE", [])
-          rescue
-            _ -> :ok
-          end
+        if is_nil(previous) do
+          _ =
+            try do
+              query!("RESET ROLE", [])
+            rescue
+              _ -> :ok
+            end
 
-        _ =
-          try do
-            query!("SELECT set_config('app.current_user_id', $1, true)", [previous || ""])
-          rescue
-            _ -> :ok
-          end
+          _ =
+            try do
+              query!("SELECT set_config('app.current_user_id', '', true)", [])
+            rescue
+              _ -> :ok
+            end
 
-        if previous,
-          do: Process.put(@tenant_process_key, previous),
-          else: Process.delete(@tenant_process_key)
+          Process.delete(@tenant_process_key)
+        else
+          Process.put(@tenant_process_key, previous)
+        end
       end
     end)
   end
+
+  defp query_tables(%Ecto.Query{from: from_expr, joins: joins}) do
+    from_tbl =
+      case from_expr do
+        %Ecto.Query.FromExpr{source: {table, _}} when is_binary(table) -> [table]
+        _ -> []
+      end
+
+    join_tbls =
+      Enum.flat_map(joins || [], fn
+        %Ecto.Query.JoinExpr{source: {table, _}} when is_binary(table) -> [table]
+        _ -> []
+      end)
+
+    from_tbl ++ join_tbls
+  end
+
+  defp query_tables(_), do: []
 
   defp source_table(%Ecto.Query{from: %Ecto.Query.FromExpr{source: {table, _schema}}})
        when is_binary(table),

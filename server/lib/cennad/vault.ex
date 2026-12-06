@@ -5,11 +5,13 @@ defmodule Cennad.Vault do
   """
 
   @version 1
+  @version_aad 2
   @aad "cennad.vault.v1"
 
-  @spec encrypt(binary()) :: {:ok, binary()} | :error
-  def encrypt(plaintext) when is_binary(plaintext) do
+  @spec encrypt(binary(), binary()) :: {:ok, binary()} | :error
+  def encrypt(plaintext, aad \\ @aad) when is_binary(plaintext) and is_binary(aad) do
     iv = :crypto.strong_rand_bytes(12)
+    ver = if aad == @aad, do: @version, else: @version_aad
 
     {ciphertext, tag} =
       :crypto.crypto_one_time_aead(
@@ -17,17 +19,19 @@ defmodule Cennad.Vault do
         derive_key(:encryption),
         iv,
         plaintext,
-        @aad,
+        aad,
         true
       )
 
-    {:ok, <<@version::8, iv::binary-size(12), tag::binary-size(16), ciphertext::binary>>}
+    {:ok, <<ver::8, iv::binary-size(12), tag::binary-size(16), ciphertext::binary>>}
   rescue
     _ -> :error
   end
 
-  @spec decrypt(binary()) :: {:ok, binary()} | :error
-  def decrypt(<<@version::8, iv::binary-size(12), tag::binary-size(16), ciphertext::binary>>) do
+  @spec decrypt(binary(), binary()) :: {:ok, binary()} | :error
+  def decrypt(ciphertext, aad \\ @aad)
+
+  def decrypt(<<@version::8, iv::binary-size(12), tag::binary-size(16), ciphertext::binary>>, _aad) do
     case :crypto.crypto_one_time_aead(
            :aes_256_gcm,
            derive_key(:encryption),
@@ -42,16 +46,45 @@ defmodule Cennad.Vault do
     end
   end
 
-  def decrypt(_), do: :error
+  def decrypt(
+        <<@version_aad::8, iv::binary-size(12), tag::binary-size(16), ciphertext::binary>>,
+        aad
+      )
+      when is_binary(aad) do
+    case :crypto.crypto_one_time_aead(
+           :aes_256_gcm,
+           derive_key(:encryption),
+           iv,
+           ciphertext,
+           aad,
+           tag,
+           false
+         ) do
+      plaintext when is_binary(plaintext) -> {:ok, plaintext}
+      :error -> :error
+    end
+  end
+
+  def decrypt(_, _aad), do: :error
 
   @doc """
-  Computes a deterministic, domain-separated HMAC-SHA256 blind index
-  (e.g., for normalized email addresses in `trusted_contacts`).
+  Computes a deterministic, domain-separated HMAC-SHA256 blind index.
   """
   @spec blind_index(String.t(), String.t()) :: binary()
   def blind_index(domain, value) when is_binary(domain) and is_binary(value) do
     normalized = value |> String.trim() |> String.downcase()
     :crypto.mac(:hmac, :sha256, derive_key({:blind_index, domain}), normalized)
+  end
+
+  @doc """
+  Computes a strictly tenant-scoped deterministic HMAC-SHA256 blind index bound to
+  `{user_id, domain}` so identical contacts across different users produce distinct digests.
+  """
+  @spec tenant_blind_index(String.t(), String.t(), String.t()) :: binary()
+  def tenant_blind_index(user_id, domain, value)
+      when is_binary(user_id) and is_binary(domain) and is_binary(value) do
+    normalized = value |> String.trim() |> String.downcase()
+    :crypto.mac(:hmac, :sha256, derive_key({:blind_index, "#{domain}:#{user_id}"}), normalized)
   end
 
   @doc """

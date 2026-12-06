@@ -45,7 +45,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
 
         let api = CennadAPIClient(baseURL: serverURL)
         Task.detached {
-            if let delta = try? await api.syncDelta(token: token, sinceSeq: (try? store.lastSyncSeq()) ?? 0) {
+            let sinceSeq = (try? store.lastSyncSeq()) ?? 0
+            if sinceSeq > 0, let delta = try? await api.syncDelta(token: token, sinceSeq: sinceSeq) {
                 try? store.upsertMessagesFromWire(delta.messages, newSyncSeq: delta.syncSeq)
             }
             if let hydrated = try? await api.hydrateMessages(token: token, messageIds: [messageId]) {

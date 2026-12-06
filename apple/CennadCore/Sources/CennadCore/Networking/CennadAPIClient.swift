@@ -31,6 +31,7 @@ public struct BootstrapResponse: Codable, Sendable {
     public let preferences: SyncedPreferencesDTO?
     public let drafts: [ServerDraftDTO]?
     public let contacts: [String]?
+    public let blockingRules: [BlockingRuleDTO]?
     public let contactHmacKey: String?
 
     enum CodingKeys: String, CodingKey {
@@ -41,6 +42,7 @@ public struct BootstrapResponse: Codable, Sendable {
         case preferences
         case drafts
         case contacts
+        case blockingRules = "blocking_rules"
         case contactHmacKey = "contact_hmac_key"
     }
 }
@@ -85,13 +87,28 @@ public enum LiveChannelEvent: Sendable {
     case mailSynced(LivePushFrame)
     case preferencesUpdated(SyncedPreferencesDTO)
     case accountStatusChanged(AccountStatusEventDTO)
+    case draftsUpdated(DraftUpdatedEventDTO)
+    case categoriesUpdated([CategoryRecord])
+    case accountsUpdated(AccountsUpdatedEventDTO)
+    case playbookUpdated(TriagePlaybookDTO?)
+    case rulesUpdated([BlockingRuleDTO])
+    case syncRequired(String)
 }
 
 public final class CennadAPIClient: Sendable {
     public let baseURL: URL
     private let session: URLSession
 
-    public init(baseURL: URL, session: URLSession = .shared) {
+    public static let ephemeralSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
+    public init(baseURL: URL, session: URLSession = CennadAPIClient.ephemeralSession) {
         self.baseURL = baseURL
         self.session = session
     }
@@ -853,61 +870,109 @@ public final class CennadAPIClient: Sendable {
         return try JSONDecoder().decode(Wrapper.self, from: data).preferences
     }
 
+    public func buildWebSocketRequest(token: String) -> URLRequest? {
+        guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
+        comps.scheme = (comps.scheme == "https") ? "wss" : "ws"
+        comps.path = "/socket/websocket"
+        comps.queryItems = [
+            URLQueryItem(name: "vsn", value: "2.0.0")
+        ]
+        guard let wsURL = comps.url else { return nil }
+        var req = URLRequest(url: wsURL)
+        req.setValue(token, forHTTPHeaderField: "X-Cennad-Token")
+        return req
+    }
+
     // MARK: - Phoenix Channel V2 WebSocket Stream
+
+    private actor LiveSocketLiveness {
+        var lastActivityAt = Date()
+        var joinConfirmed = false
+        func touch() { lastActivityAt = Date() }
+        func confirmJoin() {
+            joinConfirmed = true
+            lastActivityAt = Date()
+        }
+        func staleSince(_ cutoff: Date) -> Bool {
+            lastActivityAt < cutoff
+        }
+    }
 
     public func connectLiveChannel(
         token: String,
         userId: String,
         onReconnect: (@Sendable () -> Void)? = nil,
+        onAuthFailure: (@Sendable () -> Void)? = nil,
         onEvent: @escaping @Sendable (LiveChannelEvent) -> Void
     ) -> Task<Void, Never> {
         Task {
-            guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return }
-            comps.scheme = (comps.scheme == "https") ? "wss" : "ws"
-            comps.path = "/socket/websocket"
-            comps.queryItems = [
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "vsn", value: "2.0.0")
-            ]
-            guard let wsURL = comps.url else { return }
+            guard let wsRequest = buildWebSocketRequest(token: token) else { return }
 
             var attempt = 0
             while !Task.isCancelled {
-                let wsTask = session.webSocketTask(with: wsURL)
+                let wsTask = session.webSocketTask(with: wsRequest)
                 wsTask.maximumMessageSize = 16 * 1024 * 1024
                 wsTask.resume()
 
+                let liveness = LiveSocketLiveness()
                 let topic = "user:\(userId)"
                 let joinPayload = #"["1","1","\#(topic)","phx_join",{}]"#
                 try? await wsTask.send(.string(joinPayload))
-
-                if attempt > 0 {
-                    onReconnect?()
-                }
 
                 let heartbeat = Task {
                     var hbRef = 2
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .seconds(25))
+                        if Task.isCancelled { break }
+                        let sentAt = Date()
                         let hb = #"[null,"\#(hbRef)","phoenix","heartbeat",{}]"#
                         hbRef += 1
-                        try? await wsTask.send(.string(hb))
+                        do {
+                            try await wsTask.send(.string(hb))
+                        } catch {
+                            wsTask.cancel(with: .abnormalClosure, reason: nil)
+                            break
+                        }
+                        try? await Task.sleep(for: .seconds(15))
+                        if Task.isCancelled { break }
+                        if await liveness.staleSince(sentAt) {
+                            wsTask.cancel(with: .abnormalClosure, reason: nil)
+                            break
+                        }
                     }
                 }
 
                 var receivedAny = false
+                var authRejected = false
                 while !Task.isCancelled {
                     guard let msg = try? await wsTask.receive() else { break }
                     receivedAny = true
-                    if case .string(let text) = msg,
-                       let event = Self.decodePhoenixV2Event(text) {
-                        onEvent(event)
+                    await liveness.touch()
+                    if case .string(let text) = msg {
+                        if let joinStatus = Self.decodePhoenixJoinReplyStatus(text) {
+                            if joinStatus == "ok" {
+                                let alreadyConfirmed = await liveness.joinConfirmed
+                                await liveness.confirmJoin()
+                                if !alreadyConfirmed && attempt > 0 {
+                                    onReconnect?()
+                                }
+                            } else if joinStatus == "error" {
+                                authRejected = true
+                                break
+                            }
+                        } else if let event = Self.decodePhoenixV2Event(text) {
+                            onEvent(event)
+                        }
                     }
                 }
 
                 heartbeat.cancel()
                 wsTask.cancel(with: .goingAway, reason: nil)
 
+                if authRejected {
+                    onAuthFailure?()
+                    break
+                }
                 if Task.isCancelled { break }
                 attempt = receivedAny ? 1 : min(attempt + 1, 4)
                 let delay = min(1.5 * pow(2.0, Double(attempt - 1)), 15.0)
@@ -916,8 +981,22 @@ public final class CennadAPIClient: Sendable {
         }
     }
 
-    /// Parses Phoenix V2 JSON array `[join_ref, ref, topic, event, payload]` for `"mail_synced"`
-    /// and `"preferences_updated"`.
+    public static func decodePhoenixJoinReplyStatus(_ text: String) -> String? {
+        guard let data = text.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+              arr.count >= 5,
+              let ref = arr[1] as? String,
+              ref == "1",
+              let event = arr[3] as? String,
+              event == "phx_reply",
+              let payload = arr[4] as? [String: Any],
+              let status = payload["status"] as? String else {
+            return nil
+        }
+        return status
+    }
+
+    /// Parses Phoenix V2 JSON array `[join_ref, ref, topic, event, payload]` for all Cennad live channel events.
     public static func decodePhoenixV2Event(_ text: String) -> LiveChannelEvent? {
         guard let data = text.data(using: .utf8),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
@@ -950,6 +1029,40 @@ public final class CennadAPIClient: Sendable {
                 return .accountStatusChanged(evt)
             }
             return nil
+
+        case "drafts_updated":
+            if let evt = try? JSONDecoder().decode(DraftUpdatedEventDTO.self, from: payloadData) {
+                return .draftsUpdated(evt)
+            }
+            return nil
+
+        case "categories_updated":
+            if let evt = try? JSONDecoder().decode(CategoriesUpdatedEventDTO.self, from: payloadData) {
+                return .categoriesUpdated(evt.categories)
+            }
+            return nil
+
+        case "accounts_updated":
+            if let evt = try? JSONDecoder().decode(AccountsUpdatedEventDTO.self, from: payloadData) {
+                return .accountsUpdated(evt)
+            }
+            return nil
+
+        case "playbook_updated":
+            if let evt = try? JSONDecoder().decode(PlaybookUpdatedEventDTO.self, from: payloadData) {
+                return .playbookUpdated(evt.playbook)
+            }
+            return nil
+
+        case "rules_updated":
+            if let evt = try? JSONDecoder().decode(RulesUpdatedEventDTO.self, from: payloadData) {
+                return .rulesUpdated(evt.rules)
+            }
+            return nil
+
+        case "sync_required":
+            let evt = try? JSONDecoder().decode(SyncRequiredEventDTO.self, from: payloadData)
+            return .syncRequired(evt?.reason ?? "server_update")
 
         default:
             return nil

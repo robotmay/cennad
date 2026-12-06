@@ -22,8 +22,12 @@ defmodule Cennad.SMTP do
     with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, account_id),
          {:ok, sender} <- Mail.MailAccount.resolve_sender_identity(account, attrs),
          :ok <- validate_addr_spec(sender.email),
-         :ok <-
-           ImageProxy.validate_mail_endpoint(account.smtp_host, account.smtp_port, [465, 587]),
+         {:ok, %{pinned_ip: pinned_ip}} <-
+           ImageProxy.resolve_validated_mail_endpoint(
+             account.smtp_host,
+             account.smtp_port,
+             [465, 587]
+           ),
          {:ok, to_addrs} when to_addrs != [] <-
            normalize_and_validate_recipients(attrs[:to] || attrs["to"], :required),
          {:ok, cc_addrs} <-
@@ -47,7 +51,8 @@ defmodule Cennad.SMTP do
              attachments: decoded_atts
            }),
          all_rcpts = Enum.uniq(to_addrs ++ cc_addrs ++ bcc_addrs),
-         :ok <- smtp_sender.(account, sender.email, all_rcpts, raw_rfc5322) do
+         :ok <-
+           invoke_smtp_sender(smtp_sender, account, sender.email, all_rcpts, raw_rfc5322, pinned_ip) do
       # Best-effort APPEND to upstream Sent folder if account runtime is active
       append_opts =
         case Runtime.append_message(
@@ -188,8 +193,16 @@ defmodule Cennad.SMTP do
 
   defp decode_outbound_attachments(_), do: {:error, :invalid_attachments}
 
-  defp default_smtp_send(account, from_email, rcpts, raw_rfc5322) do
-    smtp_opts = build_smtp_options(account)
+  defp invoke_smtp_sender(smtp_sender, account, from_email, rcpts, raw_rfc5322, pinned_ip) do
+    if smtp_sender == (&default_smtp_send/4) do
+      default_smtp_send(account, from_email, rcpts, raw_rfc5322, pinned_ip)
+    else
+      smtp_sender.(account, from_email, rcpts, raw_rfc5322)
+    end
+  end
+
+  defp default_smtp_send(account, from_email, rcpts, raw_rfc5322, pinned_ip \\ nil) do
+    smtp_opts = build_smtp_options(account, pinned_ip)
     envelope = {from_email, rcpts, raw_rfc5322}
 
     case :gen_smtp_client.send_blocking(envelope, smtp_opts) do
@@ -200,11 +213,12 @@ defmodule Cennad.SMTP do
   end
 
   @doc false
-  @spec build_smtp_options(Mail.MailAccount.t()) :: keyword()
-  def build_smtp_options(%Mail.MailAccount{} = account) do
+  @spec build_smtp_options(Mail.MailAccount.t(), :inet.ip_address() | nil) :: keyword()
+  def build_smtp_options(%Mail.MailAccount{} = account, pinned_ip \\ nil) do
     creds = account.encrypted_credentials || %{}
     ssl? = account.smtp_port == 465
     host_charlist = String.to_charlist(account.smtp_host)
+    relay_target = if(is_tuple(pinned_ip), do: pinned_ip, else: host_charlist)
 
     tls_opts = [
       verify: :verify_peer,
@@ -217,7 +231,7 @@ defmodule Cennad.SMTP do
     ]
 
     base_opts = [
-      relay: host_charlist,
+      relay: relay_target,
       port: account.smtp_port,
       no_mx_lookups: true,
       username: String.to_charlist(creds["username"] || ""),
@@ -235,7 +249,7 @@ defmodule Cennad.SMTP do
     end
   end
 
-  defp record_outbound_sent_message(user_id, account, raw_rfc5322, opts \\ []) do
+  defp record_outbound_sent_message(user_id, account, raw_rfc5322, opts) do
     mime = MIME.parse(raw_rfc5322)
     prov = Cennad.Provenance.analyze(mime)
 

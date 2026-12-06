@@ -140,7 +140,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
       when tag in [:ssl, :tcp] and is_binary(chunk) do
     case Client.handle_idle_chunk(client, chunk) do
       {:ok, client, events} ->
-        if Enum.any?(events, &match?({:exists, _}, &1)) do
+        if Enum.any?(events, &idle_actionable_event?/1) do
           prev_last_uid = state.last_uid
 
           with {:ok, client, exit_events} <- Client.exit_idle(client),
@@ -175,6 +175,11 @@ defmodule Cennad.Runtime.ImapIdleWorker do
   end
 
   def handle_info(_other, state), do: {:noreply, state}
+
+  defp idle_actionable_event?({:exists, _}), do: true
+  defp idle_actionable_event?({:expunge, _}), do: true
+  defp idle_actionable_event?({:fetch, _, _}), do: true
+  defp idle_actionable_event?(_), do: false
 
   @impl true
   def terminate(_reason, %{client: %Client{} = client}) do
@@ -232,6 +237,22 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
   defp sync_uid_validity(%{uid_validity: prev} = state, current)
        when not is_nil(prev) and not is_nil(current) and prev != current do
+    stale =
+      Cennad.Mail.soft_delete_stale_uid_validity_messages(
+        state.user_id,
+        state.account_id,
+        state.mailbox,
+        current
+      )
+
+    if stale != [] do
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Runtime.user_topic(state.user_id),
+        {:sync_required, %{user_id: state.user_id, reason: "uid_validity_changed"}}
+      )
+    end
+
     %{state | uid_validity: current, last_uid: 0}
   end
 
@@ -242,7 +263,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
   defp sync_uid_validity(state, nil), do: state
 
   defp maybe_check_new_uids(client, events, state) do
-    if Enum.any?(events, &match?({:exists, _}, &1)) do
+    if Enum.any?(events, &idle_actionable_event?/1) do
       discover_and_reconcile_uids(client, state)
     else
       {:ok, client, state}
@@ -257,7 +278,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
       state = %{state | backfill_status: live_status}
 
-      if state.last_uid > 0 and live_status == "completed" do
+      if state.last_uid > 0 do
         reconcile_recent_uid_gaps(client, state)
       else
         {:ok, client, state}
@@ -275,25 +296,128 @@ defmodule Cennad.Runtime.ImapIdleWorker do
         known = Cennad.Mail.known_inbox_uids_in(state.user_id, state.account_id, recent_uids)
 
         missing =
-          recent_uids
-          |> Enum.reject(&MapSet.member?(known, &1))
-          |> Enum.reject(&Map.has_key?(in_flight, &1))
-          |> Enum.sort()
+          if state.backfill_status == "completed" do
+            recent_uids
+            |> Enum.reject(&MapSet.member?(known, &1))
+            |> Enum.reject(&Map.has_key?(in_flight, &1))
+            |> Enum.sort()
+          else
+            []
+          end
 
-        if missing != [] do
-          emit_new_uids(state, missing, false, gap_reconcile: true)
-          next_in_flight = mark_in_flight(in_flight, missing, now_ms)
-          next_last_uid = max(state.last_uid, List.last(missing))
-          {:ok, client, %{state | in_flight_uids: next_in_flight, last_uid: next_last_uid}}
-        else
-          {:ok, client, %{state | in_flight_uids: in_flight}}
-        end
+        {next_in_flight, next_last_uid} =
+          if missing != [] do
+            emit_new_uids(state, missing, false, gap_reconcile: true)
+            {mark_in_flight(in_flight, missing, now_ms), max(state.last_uid, List.last(missing))}
+          else
+            {in_flight, state.last_uid}
+          end
+
+        updated_state = %{state | in_flight_uids: next_in_flight, last_uid: next_last_uid}
+        reconcile_recent_flags_and_expunges(client, updated_state, recent_uids)
 
       {:ok, client, _empty} ->
-        {:ok, client, %{state | in_flight_uids: in_flight}}
+        updated_state = %{state | in_flight_uids: in_flight}
+        reconcile_recent_flags_and_expunges(client, updated_state, [])
 
       {:error, _reason} ->
         {:ok, client, %{state | in_flight_uids: in_flight}}
+    end
+  end
+
+  defp reconcile_recent_flags_and_expunges(client, state, recent_uids) do
+    recent_set = MapSet.new(recent_uids)
+    # Use a 12-day DB cutoff for the 14-day IMAP SINCE search to avoid timezone boundary false-positives
+    safe_expunge_cutoff = DateTime.add(DateTime.utc_now(), -(@gap_reconcile_days - 2) * 86_400, :second)
+
+    db_recent =
+      Cennad.Mail.list_recent_mailbox_messages(
+        state.user_id,
+        state.account_id,
+        state.mailbox,
+        @gap_reconcile_days,
+        200
+      )
+
+    {present_on_imap, missing_on_imap} =
+      Enum.split_with(db_recent, fn msg -> MapSet.member?(recent_set, msg.uid) end)
+
+    expunged_candidates =
+      Enum.filter(missing_on_imap, fn msg ->
+        is_integer(msg.uid) and msg.uid > 0 and msg.uid <= state.last_uid and
+          not Map.has_key?(state.in_flight_uids, msg.uid) and
+          is_struct(msg.internal_date, DateTime) and
+          DateTime.compare(msg.internal_date, safe_expunge_cutoff) == :gt
+      end)
+
+    categories_map =
+      if expunged_candidates != [] or present_on_imap != [] do
+        Cennad.Mail.list_categories(state.user_id) |> Map.new(&{&1.id, &1})
+      else
+        %{}
+      end
+
+    Enum.each(expunged_candidates, fn msg ->
+      case Cennad.Mail.soft_delete_message(state.user_id, msg) do
+        {:ok, deleted} ->
+          serialized = Cennad.Ingest.serialize_message_metadata(deleted, categories_map)
+
+          Phoenix.PubSub.broadcast(
+            Cennad.PubSub,
+            Runtime.user_topic(state.user_id),
+            {:mail_synced,
+             %{user_id: state.user_id, notify_policy: "none", message: serialized, hydrated: nil}}
+          )
+
+        _ ->
+          :ok
+      end
+    end)
+
+    uids_to_check = present_on_imap |> Enum.take(100) |> Enum.map(& &1.uid)
+
+    if uids_to_check != [] do
+      by_uid = Map.new(present_on_imap, &{&1.uid, &1})
+
+      case Client.uid_fetch(client, uids_to_check, ["UID", "FLAGS"]) do
+        {:ok, client, fetched_items} ->
+          Enum.each(fetched_items, fn fetched ->
+            with uid when is_integer(uid) <- fetched[:uid],
+                 msg when not is_nil(msg) <- Map.get(by_uid, uid),
+                 remote_flags when is_list(remote_flags) <- fetched[:flags] do
+              if MapSet.new(remote_flags) != MapSet.new(msg.flags || []) do
+                case Cennad.Mail.update_message_by_id(state.user_id, msg.id, %{flags: remote_flags}) do
+                  {:ok, updated} ->
+                    serialized = Cennad.Ingest.serialize_message_metadata(updated, categories_map)
+
+                    Phoenix.PubSub.broadcast(
+                      Cennad.PubSub,
+                      Runtime.user_topic(state.user_id),
+                      {:mail_synced,
+                       %{
+                         user_id: state.user_id,
+                         notify_policy: "none",
+                         message: serialized,
+                         hydrated: nil
+                       }}
+                    )
+
+                  _ ->
+                    :ok
+                end
+              end
+            else
+              _ -> :ok
+            end
+          end)
+
+          {:ok, client, state}
+
+        {:error, _reason} ->
+          {:ok, client, state}
+      end
+    else
+      {:ok, client, state}
     end
   end
 

@@ -32,7 +32,16 @@ defmodule Cennad.Privacy.ImageProxy do
   """
   @spec validate_mail_endpoint(String.t(), integer(), [pos_integer()], keyword()) ::
           :ok | {:error, atom()}
-  def validate_mail_endpoint(host, port, allowed_ports, opts \\ [])
+  def validate_mail_endpoint(host, port, allowed_ports, opts \\ []) do
+    case resolve_validated_mail_endpoint(host, port, allowed_ports, opts) do
+      {:ok, _resolved} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @spec resolve_validated_mail_endpoint(String.t(), integer(), [pos_integer()], keyword()) ::
+          {:ok, %{host: String.t(), pinned_ip: :inet.ip_address() | nil}} | {:error, atom()}
+  def resolve_validated_mail_endpoint(host, port, allowed_ports, opts \\ [])
       when is_binary(host) and is_integer(port) and is_list(allowed_ports) do
     enforce_ssrf? =
       Keyword.get(
@@ -48,7 +57,7 @@ defmodule Cennad.Privacy.ImageProxy do
         {:error, :invalid_host}
 
       not enforce_ssrf? and port > 0 and port < 65_536 ->
-        :ok
+        {:ok, %{host: trimmed_host, pinned_ip: nil}}
 
       port not in allowed_ports ->
         {:error, :disallowed_mail_port}
@@ -57,7 +66,7 @@ defmodule Cennad.Privacy.ImageProxy do
         resolver = Keyword.get(opts, :resolver, &resolve_all_ips/1)
 
         case resolve_and_check_public_ips(trimmed_host, resolver) do
-          {:ok, _ips} -> :ok
+          {:ok, [first_ip | _]} -> {:ok, %{host: trimmed_host, pinned_ip: first_ip}}
           {:error, reason} -> {:error, reason}
         end
     end
@@ -114,6 +123,7 @@ defmodule Cennad.Privacy.ImageProxy do
   @spec fetch_image(Ecto.UUID.t(), String.t(), keyword()) ::
           {:ok, %{content_type: String.t(), body: binary()}} | {:error, atom()}
   def fetch_image(user_id, token, opts \\ []) do
+    opts = Keyword.merge(Application.get_env(:cennad, :image_proxy_opts, []), opts)
     custom_get = Keyword.get(opts, :http_get)
 
     with {:ok, url} <- verify_token(user_id, token),
@@ -259,49 +269,22 @@ defmodule Cennad.Privacy.ImageProxy do
     custom_get.(url)
   end
 
-  defp perform_pinned_get(_url, %{uri: uri, host: host, pinned_ip: pinned_ip}, _nil) do
-    ip_host = format_ip_host_for_uri(pinned_ip)
-    pinned_url = URI.to_string(%{uri | host: ip_host})
+  defp perform_pinned_get(_url, target, _nil) do
+    headers = [
+      {"user-agent", "CennadPrivacyProxy/1.0"},
+      {"accept", "image/avif,image/webp,image/apng,image/png,image/jpeg,image/gif,*/*;q=0.5"}
+    ]
 
-    # Stream chunks with a hard @max_image_bytes cap so oversized responses halt immediately
-    collector = fn {:data, chunk}, {req, resp} ->
-      prev = Req.Response.get_private(resp, :acc_bytes, <<>>)
-      new_size = byte_size(prev) + byte_size(chunk)
-
-      if new_size > @max_image_bytes do
-        {:halt, {req, Req.Response.put_private(resp, :too_large, true)}}
-      else
-        {:cont, {req, Req.Response.put_private(resp, :acc_bytes, prev <> chunk)}}
-      end
-    end
-
-    case Req.get(pinned_url,
-           redirect: false,
-           receive_timeout: 10_000,
-           connect_options: [hostname: host],
-           headers: [
-             {"host", host},
-             {"user-agent", "CennadPrivacyProxy/1.0"},
-             {"accept",
-              "image/avif,image/webp,image/apng,image/png,image/jpeg,image/gif,*/*;q=0.5"}
-           ],
-           into: collector
+    case Cennad.HTTP.PinnedClient.request(:get, target,
+           headers: headers,
+           max_bytes: @max_image_bytes,
+           receive_timeout: 10_000
          ) do
-      {:ok, %Req.Response{} = resp} ->
-        if Req.Response.get_private(resp, :too_large, false) do
-          {:error, :image_too_large}
-        else
-          body = Req.Response.get_private(resp, :acc_bytes, <<>>)
-          {:ok, %{status: resp.status, headers: resp.headers, body: body}}
-        end
-
-      {:error, reason} ->
-        {:error, reason}
+      {:ok, resp} -> {:ok, resp}
+      {:error, :response_too_large} -> {:error, :image_too_large}
+      {:error, reason} -> {:error, reason}
     end
   end
-
-  defp format_ip_host_for_uri({_, _, _, _} = v4), do: :inet.ntoa(v4) |> to_string()
-  defp format_ip_host_for_uri(v6), do: "[#{:inet.ntoa(v6)}]"
 
   defp extract_content_type(headers) when is_map(headers) do
     case Map.get(headers, "content-type") do

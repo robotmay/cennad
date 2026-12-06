@@ -556,7 +556,10 @@ defmodule Cennad.PromptInjectionLlmSyncAndBackfillTest do
 
       acc_id = acc_resp["account"]["id"]
 
-      {:ok, ws} = Phoenix.ChannelTest.connect(UserSocket, %{"token" => ios_token})
+      {:ok, ws} =
+        Phoenix.ChannelTest.connect(UserSocket, %{},
+          connect_info: %{x_headers: [{"x-cennad-token", ios_token}]}
+        )
       {:ok, _, _chan} = subscribe_and_join(ws, MailChannel, "user:#{user_id}")
 
       acc_struct = Mail.get_mail_account(user_id, acc_id)
@@ -773,7 +776,10 @@ defmodule Cennad.PromptInjectionLlmSyncAndBackfillTest do
           })
       end
 
-      {:ok, ws} = Phoenix.ChannelTest.connect(UserSocket, %{"token" => token})
+      {:ok, ws} =
+        Phoenix.ChannelTest.connect(UserSocket, %{},
+          connect_info: %{x_headers: [{"x-cennad-token", token}]}
+        )
       {:ok, _, _chan} = subscribe_and_join(ws, MailChannel, "user:#{user_id}")
 
       acc_struct = Mail.get_mail_account(user_id, acc_id)

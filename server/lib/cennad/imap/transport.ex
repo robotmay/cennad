@@ -22,6 +22,7 @@ defmodule Cennad.IMAP.Transport do
     def connect(host, port, opts \\ []) when is_binary(host) and is_integer(port) do
       timeout = Keyword.get(opts, :timeout, 15_000)
       verify_peer = Keyword.get(opts, :verify_peer, true)
+      pinned_ip = Keyword.get(opts, :pinned_ip)
 
       tls_opts =
         if verify_peer do
@@ -29,6 +30,7 @@ defmodule Cennad.IMAP.Transport do
             verify: :verify_peer,
             cacerts: :public_key.cacerts_get(),
             depth: 4,
+            server_name_indication: String.to_charlist(host),
             customize_hostname_check: [
               match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
             ]
@@ -37,8 +39,14 @@ defmodule Cennad.IMAP.Transport do
           [verify: :verify_none]
         end
 
+      dial_target =
+        case pinned_ip do
+          ip when is_tuple(ip) -> ip
+          _ -> String.to_charlist(host)
+        end
+
       socket_opts = [:binary, active: false, packet: :raw] ++ tls_opts
-      :ssl.connect(String.to_charlist(host), port, socket_opts, timeout)
+      :ssl.connect(dial_target, port, socket_opts, timeout)
     end
 
     @impl true

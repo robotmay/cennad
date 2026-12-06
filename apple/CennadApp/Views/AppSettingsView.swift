@@ -337,10 +337,12 @@ private struct AccountOverviewSection: View {
                 HStack {
                     Spacer()
                     Button("Sign out of Cennad", role: .destructive) {
-                        try? engine.logout()
-                        #if os(iOS)
-                        dismiss()
-                        #endif
+                        Task {
+                            try? await engine.logoutAndRevoke()
+                            #if os(iOS)
+                            dismiss()
+                            #endif
+                        }
                     }
                 }
             } else {

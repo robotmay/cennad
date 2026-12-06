@@ -31,11 +31,21 @@ defmodule Cennad.Triage.TrustedContact do
   end
 
   defp put_email_hash(changeset) do
-    case get_field(changeset, :encrypted_email) do
-      email when is_binary(email) and email != "" ->
+    email = get_field(changeset, :encrypted_email)
+    user_id = get_field(changeset, :user_id)
+
+    cond do
+      is_binary(email) and email != "" and is_binary(user_id) and user_id != "" ->
+        put_change(
+          changeset,
+          :email_hash,
+          Cennad.Vault.tenant_blind_index(user_id, "trusted_contact", email)
+        )
+
+      is_binary(email) and email != "" ->
         put_change(changeset, :email_hash, Cennad.Vault.blind_index("trusted_contact", email))
 
-      _ ->
+      true ->
         changeset
     end
   end

@@ -52,21 +52,37 @@ defmodule Cennad.Accounts do
     end
   end
 
+  @spec valid_apns_token?(term()) :: boolean()
+  def valid_apns_token?(token) when is_binary(token) do
+    Regex.match?(~r/\A[0-9a-f]{16,200}\z/i, String.trim(token))
+  end
+
+  def valid_apns_token?(_), do: false
+
   @spec issue_api_token(User.t(), keyword()) :: {:ok, String.t(), UserToken.t()}
   def issue_api_token(%User{id: user_id}, opts \\ []) do
     raw_bytes = :crypto.strong_rand_bytes(32)
     encoded_token = Base.url_encode64(raw_bytes, padding: false)
     token_hash = :crypto.hash(:sha256, raw_bytes)
 
-    record =
-      Repo.insert!(%UserToken{
-        user_id: user_id,
-        token_hash: token_hash,
-        context: @api_context,
-        device_name: Keyword.get(opts, :device_name),
-        encrypted_apns_token: Keyword.get(opts, :apns_token),
-        last_used_at: DateTime.utc_now()
-      })
+    raw_apns = Keyword.get(opts, :apns_token)
+
+    clean_apns =
+      if valid_apns_token?(raw_apns),
+        do: raw_apns |> String.trim() |> String.downcase(),
+        else: nil
+
+    {:ok, record} =
+      Repo.with_tenant(user_id, fn ->
+        Repo.insert!(%UserToken{
+          user_id: user_id,
+          token_hash: token_hash,
+          context: @api_context,
+          device_name: Keyword.get(opts, :device_name),
+          encrypted_apns_token: clean_apns,
+          last_used_at: DateTime.utc_now()
+        })
+      end)
 
     {:ok, encoded_token, record}
   end
@@ -92,7 +108,7 @@ defmodule Cennad.Accounts do
               t.inserted_at > ago(@token_max_age_days, "day"),
           select: {u, t.id}
 
-      case Repo.one(query) do
+      case Repo.one(query, skip_tenant_check: true) do
         {%User{} = user, token_id} -> {:ok, user, token_id}
         nil -> :error
       end
@@ -108,8 +124,8 @@ defmodule Cennad.Accounts do
         query =
           from(t in UserToken, where: t.context == ^@api_context and t.token_hash == ^token_hash)
 
-        revoked_ids = Repo.all(from(t in query, select: t.id))
-        _ = Repo.delete_all(query)
+        revoked_ids = Repo.all(from(t in query, select: t.id), skip_tenant_check: true)
+        _ = Repo.delete_all(query, skip_tenant_check: true)
         disconnect_revoked_sockets(revoked_ids)
         :ok
 
@@ -118,59 +134,73 @@ defmodule Cennad.Accounts do
     end
   end
 
-  @spec update_apns_token(String.t(), String.t(), String.t() | nil) :: :ok | {:error, :not_found}
+  @spec update_apns_token(String.t(), String.t(), String.t() | nil) ::
+          :ok | {:error, :not_found | :invalid_apns_token}
   def update_apns_token(encoded_token, apns_token_hex, device_name \\ nil)
       when is_binary(encoded_token) and is_binary(apns_token_hex) do
     clean_hex = apns_token_hex |> String.trim() |> String.downcase()
 
-    with {:ok, token_hash} <- decode_token_hash(encoded_token),
-         %UserToken{} = rec <-
-           Repo.one(
-             from(t in UserToken,
-               where: t.context == ^@api_context and t.token_hash == ^token_hash
-             )
-           ) do
-      changes =
-        %{
-          encrypted_apns_token: clean_hex,
-          last_used_at: DateTime.utc_now()
-        }
-        |> then(fn map ->
-          if is_binary(device_name) and String.trim(device_name) != "",
-            do: Map.put(map, :device_name, String.trim(device_name)),
-            else: map
-        end)
-
-      rec
-      |> Ecto.Changeset.change(changes)
-      |> Repo.update!()
-
-      :ok
+    if not valid_apns_token?(clean_hex) do
+      {:error, :invalid_apns_token}
     else
-      _ -> {:error, :not_found}
+      with {:ok, token_hash} <- decode_token_hash(encoded_token),
+           %UserToken{} = rec <-
+             Repo.one(
+               from(t in UserToken,
+                 where: t.context == ^@api_context and t.token_hash == ^token_hash
+               ),
+               skip_tenant_check: true
+             ) do
+        changes =
+          %{
+            encrypted_apns_token: clean_hex,
+            last_used_at: DateTime.utc_now()
+          }
+          |> then(fn map ->
+            if is_binary(device_name) and String.trim(device_name) != "",
+              do: Map.put(map, :device_name, String.trim(device_name)),
+              else: map
+          end)
+
+        {:ok, _} =
+          Repo.with_tenant(rec.user_id, fn ->
+            rec
+            |> Ecto.Changeset.change(changes)
+            |> Repo.update!()
+          end)
+
+        :ok
+      else
+        _ -> {:error, :not_found}
+      end
     end
   end
 
   @spec list_apns_tokens_for_user(Ecto.UUID.t()) :: [%{id: Ecto.UUID.t(), apns_token: String.t()}]
   def list_apns_tokens_for_user(user_id) when is_binary(user_id) do
-    from(t in UserToken,
-      where:
-        t.user_id == ^user_id and t.context == ^@api_context and
-          not is_nil(t.encrypted_apns_token) and
-          t.inserted_at > ago(@token_max_age_days, "day")
-    )
-    |> Repo.all()
-    |> Enum.flat_map(fn t ->
-      case t.encrypted_apns_token do
-        hex when is_binary(hex) and hex != "" -> [%{id: t.id, apns_token: hex}]
-        _ -> []
-      end
-    end)
+    {:ok, tokens} =
+      Repo.with_tenant(user_id, fn ->
+        from(t in UserToken,
+          where:
+            t.context == ^@api_context and
+              not is_nil(t.encrypted_apns_token) and
+              t.inserted_at > ago(@token_max_age_days, "day")
+        )
+        |> Repo.all(user_id: user_id)
+        |> Enum.flat_map(fn t ->
+          case t.encrypted_apns_token do
+            hex when is_binary(hex) and hex != "" -> [%{id: t.id, apns_token: hex}]
+            _ -> []
+          end
+        end)
+      end)
+
+    tokens
   end
 
   @spec clear_apns_token_by_token_id(Ecto.UUID.t()) :: :ok
   def clear_apns_token_by_token_id(token_id) when is_binary(token_id) do
-    if rec = Repo.get(UserToken, token_id) do
+    if rec = Repo.get(UserToken, token_id, skip_tenant_check: true) do
       rec
       |> Ecto.Changeset.change(%{encrypted_apns_token: nil})
       |> Repo.update!()
@@ -187,35 +217,46 @@ defmodule Cennad.Accounts do
         _ -> nil
       end
 
-    from(t in UserToken,
-      where:
-        t.user_id == ^user_id and t.context == ^@api_context and
-          t.inserted_at > ago(@token_max_age_days, "day"),
-      order_by: [desc: t.last_used_at, desc: t.inserted_at]
-    )
-    |> Repo.all()
-    |> Enum.map(fn t ->
-      %{
-        id: t.id,
-        device_name: t.device_name || "Cennad Client",
-        has_push_token: is_binary(t.encrypted_apns_token) and t.encrypted_apns_token != "",
-        is_current: current_hash != nil and t.token_hash == current_hash,
-        last_used_at: t.last_used_at,
-        inserted_at: t.inserted_at
-      }
-    end)
+    {:ok, sessions} =
+      Repo.with_tenant(user_id, fn ->
+        from(t in UserToken,
+          where:
+            t.context == ^@api_context and
+              t.inserted_at > ago(@token_max_age_days, "day"),
+          order_by: [desc: t.last_used_at, desc: t.inserted_at]
+        )
+        |> Repo.all(user_id: user_id)
+        |> Enum.map(fn t ->
+          %{
+            id: t.id,
+            device_name: t.device_name || "Cennad Client",
+            has_push_token:
+              is_binary(t.encrypted_apns_token) and t.encrypted_apns_token != "",
+            is_current: current_hash != nil and t.token_hash == current_hash,
+            last_used_at: t.last_used_at,
+            inserted_at: t.inserted_at
+          }
+        end)
+      end)
+
+    sessions
   end
 
   @spec revoke_session_by_id(Ecto.UUID.t(), Ecto.UUID.t()) :: :ok | {:error, :not_found}
   def revoke_session_by_id(user_id, session_id)
       when is_binary(user_id) and is_binary(session_id) do
-    query =
-      from(t in UserToken,
-        where: t.user_id == ^user_id and t.id == ^session_id and t.context == ^@api_context
-      )
+    {:ok, {deleted, revoked_ids}} =
+      Repo.with_tenant(user_id, fn ->
+        query =
+          from(t in UserToken,
+            where: t.id == ^session_id and t.context == ^@api_context
+          )
 
-    revoked_ids = Repo.all(from(t in query, select: t.id))
-    {deleted, _} = Repo.delete_all(query)
+        revoked_ids = Repo.all(from(t in query, select: t.id), user_id: user_id)
+        {deleted, _} = Repo.delete_all(query, user_id: user_id)
+        {deleted, revoked_ids}
+      end)
+
     disconnect_revoked_sockets(revoked_ids)
 
     if deleted > 0, do: :ok, else: {:error, :not_found}
@@ -233,27 +274,33 @@ defmodule Cennad.Accounts do
     if not Bcrypt.verify_pass(current_password, user.password_hash) do
       {:error, :invalid_current_password}
     else
-      case user |> User.password_changeset(%{password: new_password}) |> Repo.update() do
-        {:ok, updated_user} ->
-          query =
-            case keep_encoded_token && decode_token_hash(keep_encoded_token) do
-              {:ok, keep_hash} ->
-                from(t in UserToken,
-                  where: t.user_id == ^user.id and t.token_hash != ^keep_hash
-                )
+      Repo.with_tenant(user.id, fn ->
+        case user |> User.password_changeset(%{password: new_password}) |> Repo.update() do
+          {:ok, updated_user} ->
+            query =
+              case keep_encoded_token && decode_token_hash(keep_encoded_token) do
+                {:ok, keep_hash} ->
+                  from(t in UserToken, where: t.token_hash != ^keep_hash)
 
-              _ ->
-                from(t in UserToken, where: t.user_id == ^user.id)
-            end
+                _ ->
+                  from(t in UserToken)
+              end
 
-          revoked_ids = Repo.all(from(t in query, select: t.id))
-          _ = Repo.delete_all(query)
+            revoked_ids = Repo.all(from(t in query, select: t.id), user_id: user.id)
+            _ = Repo.delete_all(query, user_id: user.id)
+            {updated_user, revoked_ids}
+
+          {:error, cs} ->
+            Repo.rollback(cs)
+        end
+      end)
+      |> case do
+        {:ok, {updated_user, revoked_ids}} ->
           disconnect_revoked_sockets(revoked_ids)
-
           {:ok, updated_user}
 
-        {:error, cs} ->
-          {:error, cs}
+        {:error, reason} ->
+          {:error, reason}
       end
     end
   end
@@ -301,19 +348,24 @@ defmodule Cennad.Accounts do
 
   @spec get_preferences(Ecto.UUID.t()) :: map()
   def get_preferences(user_id) when is_binary(user_id) do
-    case Repo.one(from(p in UserPreference), user_id: user_id) do
-      %UserPreference{} = pref ->
-        serialize_preference(pref)
+    {:ok, result} =
+      Repo.with_tenant(user_id, fn ->
+        case Repo.one(from(p in UserPreference), user_id: user_id) do
+          %UserPreference{} = pref ->
+            serialize_preference(pref)
 
-      nil ->
-        %{
-          version: 0,
-          sender_formats: %{},
-          general: %{},
-          bucket_watermarks: %{},
-          llm: serialize_llm_settings(%{})
-        }
-    end
+          nil ->
+            %{
+              version: 0,
+              sender_formats: %{},
+              general: %{},
+              bucket_watermarks: %{},
+              llm: serialize_llm_settings(%{})
+            }
+        end
+      end)
+
+    result
   end
 
   @doc """
@@ -323,10 +375,15 @@ defmodule Cennad.Accounts do
   """
   @spec get_raw_llm_settings(Ecto.UUID.t()) :: map()
   def get_raw_llm_settings(user_id) when is_binary(user_id) do
-    case Repo.one(from(p in UserPreference), user_id: user_id) do
-      %UserPreference{encrypted_settings: %{"llm" => llm}} when is_map(llm) -> llm
-      _ -> %{}
-    end
+    {:ok, result} =
+      Repo.with_tenant(user_id, fn ->
+        case Repo.one(from(p in UserPreference), user_id: user_id) do
+          %UserPreference{encrypted_settings: %{"llm" => llm}} when is_map(llm) -> llm
+          _ -> %{}
+        end
+      end)
+
+    result
   end
 
   @doc """

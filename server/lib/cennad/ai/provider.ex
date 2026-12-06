@@ -230,11 +230,21 @@ defmodule Cennad.AI.Provider do
           {:error, {:invalid_ai_json, _}} ->
             {:error, "Connected to model, but it did not return valid classification JSON."}
 
-          {:error, reason} ->
-            {:error, "Connection failed: #{inspect(reason)}"}
+          {:error, :missing_ai_api_key} ->
+            {:error, "An API key is required to test this LLM provider."}
+
+          {:error, {:ai_transport_error, reason}} ->
+            {:error, "Could not reach LLM provider (#{format_transport_error(reason)})."}
+
+          {:error, _reason} ->
+            {:error, "Failed to connect to the LLM provider."}
         end
     end
   end
+
+  defp format_transport_error(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_transport_error(%{reason: reason}) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_transport_error(_), do: "network_error"
 
   defp server_default_config do
     app_cfg = Application.get_env(:cennad, :ai, []) |> Map.new()

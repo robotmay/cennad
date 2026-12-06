@@ -88,6 +88,8 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
     public var backfillPendingCount: Int
     public var junkMailbox: String
     public var sentMailbox: String
+    public var archiveMailbox: String?
+    public var trashMailbox: String?
     public var identities: [MailIdentity]
     public var triageContext: String?
 
@@ -105,6 +107,8 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         case backfillPendingCount = "backfill_pending_count"
         case junkMailbox = "junk_mailbox"
         case sentMailbox = "sent_mailbox"
+        case archiveMailbox = "archive_mailbox"
+        case trashMailbox = "trash_mailbox"
         case identities
         case triageContext = "triage_context"
     }
@@ -124,7 +128,9 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         junkMailbox: String = "Junk",
         sentMailbox: String = "Sent",
         identities: [MailIdentity] = [],
-        triageContext: String? = nil
+        triageContext: String? = nil,
+        archiveMailbox: String? = nil,
+        trashMailbox: String? = nil
     ) {
         self.id = id
         self.label = label
@@ -139,6 +145,8 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         self.backfillPendingCount = backfillPendingCount
         self.junkMailbox = junkMailbox
         self.sentMailbox = sentMailbox
+        self.archiveMailbox = archiveMailbox
+        self.trashMailbox = trashMailbox
         self.identities = identities
         self.triageContext = triageContext
     }
@@ -158,6 +166,8 @@ public struct MailAccountRecord: Codable, Sendable, Equatable, Identifiable, Fet
         self.backfillPendingCount = (try? c.decodeIfPresent(Int.self, forKey: .backfillPendingCount)) ?? 0
         self.junkMailbox = (try? c.decodeIfPresent(String.self, forKey: .junkMailbox)) ?? "Junk"
         self.sentMailbox = (try? c.decodeIfPresent(String.self, forKey: .sentMailbox)) ?? "Sent"
+        self.archiveMailbox = try? c.decodeIfPresent(String.self, forKey: .archiveMailbox)
+        self.trashMailbox = try? c.decodeIfPresent(String.self, forKey: .trashMailbox)
         self.identities = (try? c.decodeIfPresent([MailIdentity].self, forKey: .identities)) ?? []
         self.triageContext = try? c.decodeIfPresent(String.self, forKey: .triageContext)
     }
@@ -1237,6 +1247,71 @@ public struct AccountStatusEventDTO: Codable, Sendable, Equatable {
     }
 }
 
+public struct DraftUpdatedEventDTO: Codable, Sendable, Equatable {
+    public let action: String
+    public let draft: ServerDraftDTO?
+    public let draftId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case draft
+        case draftId = "draft_id"
+    }
+
+    public init(action: String, draft: ServerDraftDTO? = nil, draftId: String? = nil) {
+        self.action = action
+        self.draft = draft
+        self.draftId = draftId
+    }
+}
+
+public struct AccountsUpdatedEventDTO: Codable, Sendable, Equatable {
+    public let accounts: [MailAccountRecord]
+    public let deletedAccountId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case accounts
+        case deletedAccountId = "deleted_account_id"
+    }
+
+    public init(accounts: [MailAccountRecord], deletedAccountId: String? = nil) {
+        self.accounts = accounts
+        self.deletedAccountId = deletedAccountId
+    }
+}
+
+public struct CategoriesUpdatedEventDTO: Codable, Sendable, Equatable {
+    public let categories: [CategoryRecord]
+
+    public init(categories: [CategoryRecord]) {
+        self.categories = categories
+    }
+}
+
+public struct PlaybookUpdatedEventDTO: Codable, Sendable, Equatable {
+    public let playbook: TriagePlaybookDTO?
+
+    public init(playbook: TriagePlaybookDTO?) {
+        self.playbook = playbook
+    }
+}
+
+public struct RulesUpdatedEventDTO: Codable, Sendable, Equatable {
+    public let rules: [BlockingRuleDTO]
+
+    public init(rules: [BlockingRuleDTO]) {
+        self.rules = rules
+    }
+}
+
+public struct SyncRequiredEventDTO: Codable, Sendable, Equatable {
+    public let reason: String?
+
+    public init(reason: String? = nil) {
+        self.reason = reason
+    }
+}
+
 public struct SyncedPreferencesDTO: Codable, Sendable, Equatable {
     public var version: Int64
     public var senderFormats: [String: String]
@@ -1648,6 +1723,20 @@ public struct ServerDraftDTO: Codable, Sendable, Equatable, Identifiable {
         case payload
         case syncSeq = "sync_seq"
         case updatedAt = "updated_at"
+    }
+
+    public init(
+        id: String,
+        accountId: String? = nil,
+        payload: DraftPayloadDTO,
+        syncSeq: Int64? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.id = id
+        self.accountId = accountId
+        self.payload = payload
+        self.syncSeq = syncSeq
+        self.updatedAt = updatedAt
     }
 
     public func toComposeDraft() -> ComposeDraft? {

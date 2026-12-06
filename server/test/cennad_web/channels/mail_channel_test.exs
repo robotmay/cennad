@@ -16,8 +16,13 @@ defmodule CennadWeb.MailChannelTest do
 
     {:ok, alice_token, _} = Accounts.issue_api_token(alice, device_name: "Alex's MacBook Pro")
 
-    assert :error = connect(UserSocket, %{"token" => "invalid-token"})
-    assert {:ok, socket} = connect(UserSocket, %{"token" => alice_token})
+    assert :error =
+             connect(UserSocket, %{}, connect_info: %{x_headers: [{"x-cennad-token", "invalid-token"}]})
+
+    assert :error = connect(UserSocket, %{"token" => alice_token})
+
+    assert {:ok, socket} =
+             connect(UserSocket, %{}, connect_info: %{x_headers: [{"x-cennad-token", alice_token}]})
 
     # Joining Bob's topic with Alice's authenticated socket must be rejected
     assert {:error, %{reason: "unauthorized_tenant"}} =

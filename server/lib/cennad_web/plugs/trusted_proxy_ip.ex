@@ -65,9 +65,10 @@ defmodule CennadWeb.Plugs.TrustedProxyIp do
 
   defp forwarded_for_client(conn) do
     case get_req_header(conn, "x-forwarded-for") do
-      [raw | _] ->
+      [_ | _] = headers ->
         parsed =
-          raw
+          headers
+          |> Enum.join(",")
           |> String.split(",")
           |> Enum.map(&String.trim/1)
           |> Enum.reject(&(&1 == ""))

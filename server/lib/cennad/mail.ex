@@ -2,6 +2,8 @@ defmodule Cennad.Mail do
   @moduledoc """
   Tenant-isolated operations for IMAP mail accounts, structured/custom categories,
   message metadata delta sync, trusted contacts, and vector few-shot triage memory.
+  All tenant reads and mutations execute inside `Repo.with_tenant/2` so PostgreSQL
+  Row-Level Security (`cennad_tenant`) is enforced consistently alongside Ecto guards.
   """
   import Ecto.Query
 
@@ -14,47 +16,64 @@ defmodule Cennad.Mail do
 
   @spec list_mail_accounts(Ecto.UUID.t()) :: [MailAccount.t()]
   def list_mail_accounts(user_id) do
-    MailAccount
-    |> order_by([a], asc: a.inserted_at)
-    |> Repo.all(user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      MailAccount
+      |> order_by([a], asc: a.inserted_at)
+      |> Repo.all(user_id: user_id)
+    end)
   end
 
   @spec get_mail_account(Ecto.UUID.t(), Ecto.UUID.t()) :: MailAccount.t() | nil
   def get_mail_account(user_id, account_id) do
-    Repo.get(MailAccount, account_id, user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      Repo.get(MailAccount, account_id, user_id: user_id)
+    end)
   end
 
   @spec create_mail_account(Ecto.UUID.t(), map()) ::
           {:ok, MailAccount.t()} | {:error, Ecto.Changeset.t()}
   def create_mail_account(user_id, attrs) when is_map(attrs) do
-    %MailAccount{}
-    |> MailAccount.changeset(Map.put(attrs, :user_id, user_id))
-    |> Repo.insert(user_id: user_id)
+    Repo.with_tenant(user_id, fn ->
+      case %MailAccount{}
+           |> MailAccount.changeset(Map.put(attrs, :user_id, user_id))
+           |> Repo.insert(user_id: user_id) do
+        {:ok, acc} -> acc
+        {:error, cs} -> Repo.rollback(cs)
+      end
+    end)
   end
 
   @spec update_mail_account(Ecto.UUID.t(), Ecto.UUID.t(), map()) ::
           {:ok, MailAccount.t()} | {:error, :not_found | Ecto.Changeset.t()}
   def update_mail_account(user_id, account_id, attrs) when is_map(attrs) do
-    case get_mail_account(user_id, account_id) do
-      %MailAccount{} = acc ->
-        acc
-        |> MailAccount.changeset(attrs)
-        |> Repo.update(user_id: user_id)
+    Repo.with_tenant(user_id, fn ->
+      case Repo.get(MailAccount, account_id, user_id: user_id) do
+        %MailAccount{} = acc ->
+          case acc |> MailAccount.changeset(attrs) |> Repo.update(user_id: user_id) do
+            {:ok, updated} -> updated
+            {:error, cs} -> Repo.rollback(cs)
+          end
 
-      nil ->
-        {:error, :not_found}
-    end
+        nil ->
+          Repo.rollback(:not_found)
+      end
+    end)
   end
 
   @spec delete_mail_account(Ecto.UUID.t(), Ecto.UUID.t()) :: :ok | {:error, :not_found}
   def delete_mail_account(user_id, account_id) do
-    case get_mail_account(user_id, account_id) do
-      %MailAccount{} = acc ->
-        Repo.delete!(acc, user_id: user_id)
-        :ok
+    case Repo.with_tenant(user_id, fn ->
+           case Repo.get(MailAccount, account_id, user_id: user_id) do
+             %MailAccount{} = acc ->
+               Repo.delete!(acc, user_id: user_id)
+               :ok
 
-      nil ->
-        {:error, :not_found}
+             nil ->
+               Repo.rollback(:not_found)
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -83,11 +102,31 @@ defmodule Cennad.Mail do
   @spec account_backfill_status(Ecto.UUID.t(), Ecto.UUID.t()) :: String.t() | nil
   def account_backfill_status(user_id, account_id)
       when is_binary(user_id) and is_binary(account_id) do
-    from(ma in MailAccount,
-      where: ma.id == ^account_id,
-      select: ma.backfill_status
-    )
-    |> Repo.one(user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      from(ma in MailAccount,
+        where: ma.id == ^account_id,
+        select: ma.backfill_status
+      )
+      |> Repo.one(user_id: user_id)
+    end)
+  end
+
+  @spec get_message(Ecto.UUID.t(), Ecto.UUID.t()) :: Message.t() | nil
+  def get_message(user_id, message_id) when is_binary(user_id) and is_binary(message_id) do
+    with_tenant_value!(user_id, fn ->
+      Repo.get(Message, message_id, user_id: user_id)
+    end)
+  end
+
+  @spec list_messages_by_ids(Ecto.UUID.t(), [Ecto.UUID.t()]) :: [Message.t()]
+  def list_messages_by_ids(user_id, []), do: if(is_binary(user_id), do: [], else: [])
+
+  def list_messages_by_ids(user_id, message_ids)
+      when is_binary(user_id) and is_list(message_ids) do
+    with_tenant_value!(user_id, fn ->
+      from(m in Message, where: m.id in ^message_ids)
+      |> Repo.all(user_id: user_id)
+    end)
   end
 
   @spec get_message_by_uid(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), non_neg_integer()) ::
@@ -95,41 +134,130 @@ defmodule Cennad.Mail do
   def get_message_by_uid(user_id, account_id, mailbox, uid)
       when is_binary(user_id) and is_binary(account_id) and is_binary(mailbox) and
              is_integer(uid) do
-    from(m in Message,
-      where:
-        m.account_id == ^account_id and m.mailbox == ^mailbox and m.uid == ^uid and
-          is_nil(m.deleted_at),
-      limit: 1
-    )
-    |> Repo.one(user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      from(m in Message,
+        where:
+          m.account_id == ^account_id and m.mailbox == ^mailbox and m.uid == ^uid and
+            is_nil(m.deleted_at),
+        limit: 1
+      )
+      |> Repo.one(user_id: user_id)
+    end)
+  end
+
+  @spec list_recent_mailbox_messages(
+          Ecto.UUID.t(),
+          Ecto.UUID.t(),
+          String.t(),
+          non_neg_integer() | nil,
+          pos_integer()
+        ) :: [Message.t()]
+  def list_recent_mailbox_messages(user_id, account_id, mailbox, days \\ 14, limit \\ 200)
+      when is_binary(user_id) and is_binary(account_id) and is_binary(mailbox) do
+    with_tenant_value!(user_id, fn ->
+      base =
+        from(m in Message,
+          where:
+            m.account_id == ^account_id and m.mailbox == ^mailbox and m.uid > 0 and
+              is_nil(m.deleted_at),
+          order_by: [desc: m.uid],
+          limit: ^limit
+        )
+
+      scoped =
+        if is_integer(days) and days > 0 do
+          cutoff = DateTime.add(DateTime.utc_now(), -days * 86_400, :second)
+          from(m in base, where: m.internal_date >= ^cutoff)
+        else
+          base
+        end
+
+      Repo.all(scoped, user_id: user_id)
+    end)
+  end
+
+  @spec list_requeue_candidates(Ecto.UUID.t(), boolean()) :: [Message.t()]
+  def list_requeue_candidates(user_id, all_non_manual?) when is_binary(user_id) do
+    seven_days_ago = DateTime.add(DateTime.utc_now(), -7 * 86_400, :second)
+
+    with_tenant_value!(user_id, fn ->
+      base_query =
+        from(m in Message,
+          where:
+            m.mailbox == "INBOX" and is_nil(m.deleted_at) and
+              m.triage_status != "manual",
+          order_by: [desc: m.internal_date, desc: m.uid],
+          limit: 2_000
+        )
+
+      query =
+        if all_non_manual? do
+          base_query
+        else
+          from(m in base_query,
+            where:
+              m.triage_status in [
+                "skipped_age_cap",
+                "pending",
+                "search_discovered",
+                "awaiting_device_ai"
+              ] or
+                m.ai_model in [
+                  "backfill_cap",
+                  "local_heuristics",
+                  "pending_on_device",
+                  "unconfigured"
+                ] or
+                (m.ai_model == "apple_foundation_models" and m.priority == "urgent") or
+                (m.priority == "urgent" and m.internal_date < ^seven_days_ago) or
+                is_nil(m.ai_model)
+          )
+        end
+
+      Repo.all(query, user_id: user_id)
+    end)
   end
 
   @spec mark_message_awaiting_device_ai(Ecto.UUID.t(), Ecto.UUID.t()) ::
           {:ok, Message.t()} | {:error, term()}
   def mark_message_awaiting_device_ai(user_id, message_id)
       when is_binary(user_id) and is_binary(message_id) do
-    Repo.with_tenant(user_id, fn ->
-      case Repo.get(Message, message_id, user_id: user_id) do
-        %Message{} = msg ->
-          seq = Accounts.next_sync_seq!(user_id)
+    result =
+      Repo.with_tenant(user_id, fn ->
+        case Repo.get(Message, message_id, user_id: user_id) do
+          %Message{} = msg ->
+            seq = Accounts.next_sync_seq!(user_id)
 
-          msg
-          |> Message.changeset(%{
-            triage_status: "awaiting_device_ai",
-            ai_model: "pending_on_device",
-            ai_reasoning_encrypted:
-              "Historical message queued for on-device Apple Intelligence classification",
-            sync_seq: seq
-          })
-          |> Repo.update(user_id: user_id)
+            case msg
+                 |> Message.changeset(%{
+                   triage_status: "awaiting_device_ai",
+                   ai_model: "pending_on_device",
+                   ai_reasoning_encrypted:
+                     "Historical message queued for on-device Apple Intelligence classification",
+                   sync_seq: seq
+                 })
+                 |> Repo.update(user_id: user_id) do
+              {:ok, updated} -> updated
+              {:error, cs} -> Repo.rollback(cs)
+            end
 
-        nil ->
-          {:error, :not_found}
-      end
-    end)
-    |> case do
-      {:ok, res} -> res
-      err -> err
+          nil ->
+            Repo.rollback(:not_found)
+        end
+      end)
+
+    case result do
+      {:ok, %Message{} = updated} ->
+        Phoenix.PubSub.broadcast(
+          Cennad.PubSub,
+          Cennad.Runtime.user_topic(user_id),
+          {:sync_required, %{user_id: user_id, reason: "device_ai_queued"}}
+        )
+
+        {:ok, updated}
+
+      err ->
+        err
     end
   end
 
@@ -182,55 +310,92 @@ defmodule Cennad.Mail do
 
   @spec list_categories(Ecto.UUID.t()) :: [Category.t()]
   def list_categories(user_id) do
-    Category
-    |> order_by([c], asc: c.sort_order, asc: c.name)
-    |> Repo.all(user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      Category
+      |> order_by([c], asc: c.sort_order, asc: c.name)
+      |> Repo.all(user_id: user_id)
+    end)
   end
 
   @spec get_category_by_slug(Ecto.UUID.t(), String.t()) :: Category.t() | nil
   def get_category_by_slug(user_id, slug) when is_binary(slug) do
-    Category
-    |> where([c], c.slug == ^slug)
-    |> Repo.one(user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      Category
+      |> where([c], c.slug == ^slug)
+      |> Repo.one(user_id: user_id)
+    end)
   end
 
   @spec create_category(Ecto.UUID.t(), map()) ::
           {:ok, Category.t()} | {:error, Ecto.Changeset.t()}
   def create_category(user_id, attrs) when is_map(attrs) do
-    %Category{}
-    |> Category.changeset(attrs |> Map.put(:user_id, user_id) |> Map.put(:is_system, false))
-    |> Repo.insert(user_id: user_id)
+    Repo.with_tenant(user_id, fn ->
+      case %Category{}
+           |> Category.changeset(attrs |> Map.put(:user_id, user_id) |> Map.put(:is_system, false))
+           |> Repo.insert(user_id: user_id) do
+        {:ok, cat} -> cat
+        {:error, cs} -> Repo.rollback(cs)
+      end
+    end)
   end
 
   @spec update_category(Ecto.UUID.t(), Ecto.UUID.t(), map()) ::
           {:ok, Category.t()} | {:error, :not_found | Ecto.Changeset.t()}
   def update_category(user_id, category_id, attrs) when is_map(attrs) do
-    case Repo.get(Category, category_id, user_id: user_id) do
-      %Category{} = cat ->
-        allowed = Map.drop(attrs, [:slug, "slug", :is_system, "is_system", :user_id, "user_id"])
+    Repo.with_tenant(user_id, fn ->
+      case Repo.get(Category, category_id, user_id: user_id) do
+        %Category{} = cat ->
+          allowed = Map.drop(attrs, [:slug, "slug", :is_system, "is_system", :user_id, "user_id"])
 
-        cat
-        |> Category.changeset(allowed)
-        |> Repo.update(user_id: user_id)
+          case cat |> Category.changeset(allowed) |> Repo.update(user_id: user_id) do
+            {:ok, updated} -> updated
+            {:error, cs} -> Repo.rollback(cs)
+          end
 
-      nil ->
-        {:error, :not_found}
-    end
+        nil ->
+          Repo.rollback(:not_found)
+      end
+    end)
   end
 
   @spec delete_category(Ecto.UUID.t(), Ecto.UUID.t()) ::
           :ok | {:error, :not_found | :system_category}
   def delete_category(user_id, category_id) do
-    case Repo.get(Category, category_id, user_id: user_id) do
-      %Category{is_system: true} ->
-        {:error, :system_category}
+    case Repo.with_tenant(user_id, fn ->
+           case Repo.get(Category, category_id, user_id: user_id) do
+             %Category{is_system: true} ->
+               Repo.rollback(:system_category)
 
-      %Category{} = cat ->
-        Repo.delete!(cat, user_id: user_id)
-        :ok
+             %Category{} = cat ->
+               fallback =
+                 Category
+                 |> where([c], c.slug == "personal")
+                 |> Repo.one(user_id: user_id)
 
-      nil ->
-        {:error, :not_found}
+               affected_msgs =
+                 from(m in Message, where: m.category_id == ^cat.id and is_nil(m.deleted_at))
+                 |> Repo.all(user_id: user_id)
+
+               for msg <- affected_msgs do
+                 seq = Accounts.next_sync_seq!(user_id)
+
+                 msg
+                 |> Message.changeset(%{
+                   category_id: fallback && fallback.id,
+                   sync_seq: seq
+                 })
+                 |> Repo.update!(user_id: user_id)
+               end
+
+               Repo.delete!(cat, user_id: user_id)
+               length(affected_msgs)
+
+             nil ->
+               Repo.rollback(:not_found)
+           end
+         end) do
+      {:ok, _reassigned_count} -> :ok
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -241,7 +406,7 @@ defmodule Cennad.Mail do
   @spec upsert_message_metadata(Ecto.UUID.t(), map()) ::
           {:ok, Message.t()} | {:error, Ecto.Changeset.t()}
   def upsert_message_metadata(user_id, attrs) when is_map(attrs) do
-    Repo.transaction(fn ->
+    Repo.with_tenant(user_id, fn ->
       seq = Accounts.next_sync_seq!(user_id)
 
       full_attrs =
@@ -269,16 +434,43 @@ defmodule Cennad.Mail do
     end)
   end
 
+  @doc """
+  Atomically updates an existing `Message` row by primary key ID inside `Repo.with_tenant/2`,
+  bumping `sync_seq` without risking duplicate-row inserts during concurrent UID repairs.
+  """
+  @spec update_message_by_id(Ecto.UUID.t(), Ecto.UUID.t(), map()) ::
+          {:ok, Message.t()} | {:error, :not_found | Ecto.Changeset.t()}
+  def update_message_by_id(user_id, message_id, attrs)
+      when is_binary(user_id) and is_binary(message_id) and is_map(attrs) do
+    Repo.with_tenant(user_id, fn ->
+      case Repo.get(Message, message_id, user_id: user_id) do
+        %Message{} = msg ->
+          seq = Accounts.next_sync_seq!(user_id)
+          safe_attrs = Map.put(attrs, :sync_seq, seq)
+
+          case msg |> Message.changeset(safe_attrs) |> Repo.update(user_id: user_id) do
+            {:ok, updated} -> updated
+            {:error, cs} -> Repo.rollback(cs)
+          end
+
+        nil ->
+          Repo.rollback(:not_found)
+      end
+    end)
+  end
+
   @spec list_changes_since(Ecto.UUID.t(), non_neg_integer(), keyword()) :: [Message.t()]
   def list_changes_since(user_id, since_seq, opts \\ []) when is_integer(since_seq) do
     limit = Keyword.get(opts, :limit, 250)
 
-    from(m in Message,
-      where: m.sync_seq > ^since_seq,
-      order_by: [asc: m.sync_seq],
-      limit: ^limit
-    )
-    |> Repo.all(user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      from(m in Message,
+        where: m.sync_seq > ^since_seq,
+        order_by: [asc: m.sync_seq],
+        limit: ^limit
+      )
+      |> Repo.all(user_id: user_id)
+    end)
   end
 
   @doc """
@@ -290,32 +482,33 @@ defmodule Cennad.Mail do
     limit = opts |> Keyword.get(:limit, 500) |> max(1) |> min(5_000)
     window_days = Keyword.get(opts, :window_days)
 
-    base =
-      from(m in Message,
-        where: is_nil(m.deleted_at),
-        order_by: [desc: m.internal_date, desc: m.sync_seq]
-      )
+    with_tenant_value!(user_id, fn ->
+      base =
+        from(m in Message,
+          where: is_nil(m.deleted_at),
+          order_by: [desc: m.internal_date, desc: m.sync_seq]
+        )
 
-    scoped =
-      if is_integer(window_days) and window_days > 0 do
-        cutoff = DateTime.add(DateTime.utc_now(), -window_days * 86_400, :second)
-        from(m in base, where: m.internal_date >= ^cutoff)
-      else
-        base
-      end
+      scoped =
+        if is_integer(window_days) and window_days > 0 do
+          cutoff = DateTime.add(DateTime.utc_now(), -window_days * 86_400, :second)
+          from(m in base, where: m.internal_date >= ^cutoff)
+        else
+          base
+        end
 
-    rows = scoped |> limit(^(limit + 1)) |> Repo.all(user_id: user_id)
+      rows = scoped |> limit(^(limit + 1)) |> Repo.all(user_id: user_id)
 
-    # Dormant accounts with no mail in `window_days` still receive their latest 50 rows
-    rows =
-      if rows == [] and is_integer(window_days) and window_days > 0 do
-        fallback_limit = min(limit, 50)
-        base |> limit(^(fallback_limit + 1)) |> Repo.all(user_id: user_id)
-      else
-        rows
-      end
+      rows =
+        if rows == [] and is_integer(window_days) and window_days > 0 do
+          fallback_limit = min(limit, 50)
+          base |> limit(^(fallback_limit + 1)) |> Repo.all(user_id: user_id)
+        else
+          rows
+        end
 
-    {Enum.take(rows, limit), length(rows) > limit}
+      {Enum.take(rows, limit), length(rows) > limit}
+    end)
   end
 
   @doc """
@@ -329,39 +522,43 @@ defmodule Cennad.Mail do
     mailbox = Keyword.get(opts, :mailbox)
     category_id = Keyword.get(opts, :category_id)
 
-    query =
-      from(m in Message,
-        where: is_nil(m.deleted_at) and m.internal_date < ^before_dt,
-        order_by: [desc: m.internal_date, desc: m.sync_seq],
-        limit: ^(limit + 1)
-      )
+    with_tenant_value!(user_id, fn ->
+      query =
+        from(m in Message,
+          where: is_nil(m.deleted_at) and m.internal_date < ^before_dt,
+          order_by: [desc: m.internal_date, desc: m.sync_seq],
+          limit: ^(limit + 1)
+        )
 
-    query =
-      if is_binary(mailbox) and mailbox != "" do
-        from(m in query, where: m.mailbox == ^mailbox)
-      else
-        query
-      end
+      query =
+        if is_binary(mailbox) and mailbox != "" do
+          from(m in query, where: m.mailbox == ^mailbox)
+        else
+          query
+        end
 
-    query =
-      if is_binary(category_id) and category_id != "" do
-        from(m in query, where: m.category_id == ^category_id)
-      else
-        query
-      end
+      query =
+        if is_binary(category_id) and category_id != "" do
+          from(m in query, where: m.category_id == ^category_id)
+        else
+          query
+        end
 
-    rows = Repo.all(query, user_id: user_id)
-    {Enum.take(rows, limit), length(rows) > limit}
+      rows = Repo.all(query, user_id: user_id)
+      {Enum.take(rows, limit), length(rows) > limit}
+    end)
   end
 
   @spec known_inbox_uids(Ecto.UUID.t(), Ecto.UUID.t()) :: MapSet.t(non_neg_integer())
   def known_inbox_uids(user_id, account_id) when is_binary(user_id) and is_binary(account_id) do
-    from(m in Message,
-      where: m.account_id == ^account_id and m.mailbox == "INBOX" and is_nil(m.deleted_at),
-      select: m.uid
-    )
-    |> Repo.all(user_id: user_id)
-    |> MapSet.new()
+    with_tenant_value!(user_id, fn ->
+      from(m in Message,
+        where: m.account_id == ^account_id and m.mailbox == "INBOX" and is_nil(m.deleted_at),
+        select: m.uid
+      )
+      |> Repo.all(user_id: user_id)
+      |> MapSet.new()
+    end)
   end
 
   @spec known_inbox_uids_in(Ecto.UUID.t(), Ecto.UUID.t(), [integer()]) :: MapSet.t(integer())
@@ -369,20 +566,22 @@ defmodule Cennad.Mail do
 
   def known_inbox_uids_in(user_id, account_id, uids)
       when is_binary(user_id) and is_binary(account_id) and is_list(uids) do
-    junk_mailbox =
-      case get_mail_account(user_id, account_id) do
-        %MailAccount{junk_mailbox: j} when is_binary(j) and j != "" -> j
-        _ -> "Junk"
-      end
+    with_tenant_value!(user_id, fn ->
+      junk_mailbox =
+        case Repo.get(MailAccount, account_id, user_id: user_id) do
+          %MailAccount{junk_mailbox: j} when is_binary(j) and j != "" -> j
+          _ -> "Junk"
+        end
 
-    from(m in Message,
-      where:
-        m.account_id == ^account_id and m.uid in ^uids and is_nil(m.deleted_at) and
-          m.mailbox in ["INBOX", ^junk_mailbox],
-      select: m.uid
-    )
-    |> Repo.all(user_id: user_id)
-    |> MapSet.new()
+      from(m in Message,
+        where:
+          m.account_id == ^account_id and m.uid in ^uids and is_nil(m.deleted_at) and
+            m.mailbox in ["INBOX", ^junk_mailbox],
+        select: m.uid
+      )
+      |> Repo.all(user_id: user_id)
+      |> MapSet.new()
+    end)
   end
 
   @spec active_account_user_ids() :: [Ecto.UUID.t()]
@@ -408,51 +607,81 @@ defmodule Cennad.Mail do
           {:ok, TrustedContact.t()} | {:error, Ecto.Changeset.t()}
   def trust_contact(user_id, email, source \\ "sent") when is_binary(email) do
     now = DateTime.utc_now()
-    hash = Vault.blind_index("trusted_contact", email)
+    scoped_hash = Vault.tenant_blind_index(user_id, "trusted_contact", email)
+    legacy_hash = Vault.blind_index("trusted_contact", email)
 
-    case Repo.one(from(tc in TrustedContact, where: tc.email_hash == ^hash), user_id: user_id) do
-      %TrustedContact{} = existing ->
-        existing
-        |> TrustedContact.changeset(%{last_seen_at: now})
-        |> Repo.update(user_id: user_id)
+    Repo.with_tenant(user_id, fn ->
+      case Repo.one(
+             from(tc in TrustedContact,
+               where: tc.email_hash in ^[scoped_hash, legacy_hash],
+               limit: 1
+             ),
+             user_id: user_id
+           ) do
+        %TrustedContact{} = existing ->
+          case existing
+               |> TrustedContact.changeset(%{
+                 user_id: user_id,
+                 encrypted_email: email,
+                 last_seen_at: now
+               })
+               |> Repo.update(user_id: user_id) do
+            {:ok, saved} -> saved
+            {:error, cs} -> Repo.rollback(cs)
+          end
 
-      nil ->
-        %TrustedContact{}
-        |> TrustedContact.changeset(%{
-          user_id: user_id,
-          encrypted_email: email,
-          source: source,
-          last_seen_at: now
-        })
-        |> Repo.insert(user_id: user_id)
-    end
+        nil ->
+          case %TrustedContact{}
+               |> TrustedContact.changeset(%{
+                 user_id: user_id,
+                 encrypted_email: email,
+                 source: source,
+                 last_seen_at: now
+               })
+               |> Repo.insert(user_id: user_id) do
+            {:ok, saved} -> saved
+            {:error, cs} -> Repo.rollback(cs)
+          end
+      end
+    end)
   end
 
   @spec trusted_contact?(Ecto.UUID.t(), String.t()) :: boolean()
   def trusted_contact?(user_id, email) when is_binary(email) do
-    hash = Vault.blind_index("trusted_contact", email)
+    scoped_hash = Vault.tenant_blind_index(user_id, "trusted_contact", email)
+    legacy_hash = Vault.blind_index("trusted_contact", email)
 
-    from(tc in TrustedContact, where: tc.email_hash == ^hash)
-    |> Repo.exists?(user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      from(tc in TrustedContact, where: tc.email_hash in ^[scoped_hash, legacy_hash])
+      |> Repo.exists?(user_id: user_id)
+    end)
   end
 
   @spec untrust_contact(Ecto.UUID.t(), String.t()) :: non_neg_integer()
   def untrust_contact(user_id, email) when is_binary(email) do
-    hash = Vault.blind_index("trusted_contact", email)
+    scoped_hash = Vault.tenant_blind_index(user_id, "trusted_contact", email)
+    legacy_hash = Vault.blind_index("trusted_contact", email)
 
-    {deleted, _} =
-      from(tc in TrustedContact, where: tc.email_hash == ^hash)
-      |> Repo.delete_all(user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      {deleted, _} =
+        from(tc in TrustedContact, where: tc.email_hash in ^[scoped_hash, legacy_hash])
+        |> Repo.delete_all(user_id: user_id)
 
-    deleted
+      deleted
+    end)
   end
 
   @spec record_triage_example(Ecto.UUID.t(), map()) ::
           {:ok, TriageExample.t()} | {:error, Ecto.Changeset.t()}
   def record_triage_example(user_id, attrs) when is_map(attrs) do
-    %TriageExample{}
-    |> TriageExample.changeset(Map.put(attrs, :user_id, user_id))
-    |> Repo.insert(user_id: user_id)
+    Repo.with_tenant(user_id, fn ->
+      case %TriageExample{}
+           |> TriageExample.changeset(Map.put(attrs, :user_id, user_id))
+           |> Repo.insert(user_id: user_id) do
+        {:ok, ex} -> ex
+        {:error, cs} -> Repo.rollback(cs)
+      end
+    end)
   end
 
   @spec similar_triage_examples(Ecto.UUID.t(), [float()], keyword()) :: [
@@ -463,54 +692,67 @@ defmodule Cennad.Mail do
     limit = Keyword.get(opts, :limit, 5)
     verdict = Keyword.get(opts, :verdict)
 
-    base =
-      if verdict do
-        from(te in TriageExample, where: te.verdict == ^verdict)
-      else
-        from(te in TriageExample)
-      end
+    with_tenant_value!(user_id, fn ->
+      base =
+        if verdict do
+          from(te in TriageExample, where: te.verdict == ^verdict)
+        else
+          from(te in TriageExample)
+        end
 
-    base
-    |> Repo.all(user_id: user_id)
-    |> Enum.map(fn ex ->
-      %{
-        example: ex,
-        similarity: Vault.Vector.cosine_similarity(query_embedding, ex.encrypted_embedding)
-      }
+      base
+      |> Repo.all(user_id: user_id)
+      |> Enum.map(fn ex ->
+        %{
+          example: ex,
+          similarity: Vault.Vector.cosine_similarity(query_embedding, ex.encrypted_embedding)
+        }
+      end)
+      |> Enum.sort_by(& &1.similarity, :desc)
+      |> Enum.take(limit)
     end)
-    |> Enum.sort_by(& &1.similarity, :desc)
-    |> Enum.take(limit)
   end
 
   @spec record_tracker_detections(Ecto.UUID.t(), Ecto.UUID.t(), [map()]) :: non_neg_integer()
-  def record_tracker_detections(user_id, message_id, detections) when is_list(detections) do
-    Enum.reduce(detections, 0, fn attrs, count ->
-      full =
-        attrs
-        |> Map.put(:user_id, user_id)
-        |> Map.put(:message_id, message_id)
+  def record_tracker_detections(_user_id, _message_id, []), do: 0
 
-      case %TrackerDetection{}
-           |> TrackerDetection.changeset(full)
-           |> Repo.insert(user_id: user_id) do
-        {:ok, _} -> count + 1
-        {:error, _} -> count
-      end
+  def record_tracker_detections(user_id, message_id, detections) when is_list(detections) do
+    with_tenant_value!(user_id, fn ->
+      Enum.reduce(detections, 0, fn attrs, count ->
+        full =
+          attrs
+          |> Map.put(:user_id, user_id)
+          |> Map.put(:message_id, message_id)
+
+        case %TrackerDetection{}
+             |> TrackerDetection.changeset(full)
+             |> Repo.insert(user_id: user_id) do
+          {:ok, _} -> count + 1
+          {:error, _} -> count
+        end
+      end)
     end)
   end
 
   @spec create_blocking_rule(Ecto.UUID.t(), map()) ::
           {:ok, BlockingRule.t()} | {:error, Ecto.Changeset.t()}
   def create_blocking_rule(user_id, attrs) when is_map(attrs) do
-    %BlockingRule{}
-    |> BlockingRule.changeset(Map.put(attrs, :user_id, user_id))
-    |> Repo.insert(user_id: user_id)
+    Repo.with_tenant(user_id, fn ->
+      case %BlockingRule{}
+           |> BlockingRule.changeset(Map.put(attrs, :user_id, user_id))
+           |> Repo.insert(user_id: user_id) do
+        {:ok, rule} -> rule
+        {:error, cs} -> Repo.rollback(cs)
+      end
+    end)
   end
 
   @spec latest_playbook(Ecto.UUID.t()) :: TriagePlaybook.t() | nil
   def latest_playbook(user_id) do
-    from(p in TriagePlaybook, order_by: [desc: p.version], limit: 1)
-    |> Repo.one(user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      from(p in TriagePlaybook, order_by: [desc: p.version], limit: 1)
+      |> Repo.one(user_id: user_id)
+    end)
   end
 
   @spec move_message_mailbox(Ecto.UUID.t(), Message.t(), String.t(), keyword()) ::
@@ -526,10 +768,9 @@ defmodule Cennad.Mail do
         true -> nil
       end
 
-    Repo.transaction(fn ->
+    Repo.with_tenant(user_id, fn ->
       seq = Accounts.next_sync_seq!(user_id)
 
-      # Clear any pre-existing collision on (account_id, dest_mailbox, uid_validity, uid)
       from(m in Message,
         where:
           m.id != ^msg.id and m.account_id == ^msg.account_id and
@@ -609,7 +850,7 @@ defmodule Cennad.Mail do
   @spec soft_delete_message(Ecto.UUID.t(), Message.t()) ::
           {:ok, Message.t()} | {:error, Ecto.Changeset.t()}
   def soft_delete_message(user_id, %Message{} = msg) do
-    Repo.transaction(fn ->
+    Repo.with_tenant(user_id, fn ->
       seq = Accounts.next_sync_seq!(user_id)
 
       case msg
@@ -621,29 +862,64 @@ defmodule Cennad.Mail do
     end)
   end
 
+  @spec soft_delete_stale_uid_validity_messages(
+          Ecto.UUID.t(),
+          Ecto.UUID.t(),
+          String.t(),
+          pos_integer()
+        ) :: [Message.t()]
+  def soft_delete_stale_uid_validity_messages(user_id, account_id, mailbox, current_uid_validity)
+      when is_binary(user_id) and is_binary(account_id) and is_binary(mailbox) and
+             is_integer(current_uid_validity) do
+    with_tenant_value!(user_id, fn ->
+      stale =
+        from(m in Message,
+          where:
+            m.account_id == ^account_id and m.mailbox == ^mailbox and is_nil(m.deleted_at) and
+              m.uid_validity != ^current_uid_validity and m.uid > 0
+        )
+        |> Repo.all(user_id: user_id)
+
+      now = DateTime.utc_now()
+
+      Enum.flat_map(stale, fn msg ->
+        seq = Accounts.next_sync_seq!(user_id)
+
+        case msg
+             |> Message.changeset(%{deleted_at: now, sync_seq: seq})
+             |> Repo.update(user_id: user_id) do
+          {:ok, deleted} -> [deleted]
+          _ -> []
+        end
+      end)
+    end)
+  end
+
   # --- Encrypted Cross-Device Compose Drafts ---
 
   @spec list_compose_drafts(Ecto.UUID.t()) :: [ComposeDraft.t()]
   def list_compose_drafts(user_id) when is_binary(user_id) do
-    from(d in ComposeDraft,
-      where: is_nil(d.deleted_at),
-      order_by: [desc: d.updated_at]
-    )
-    |> Repo.all(user_id: user_id)
+    with_tenant_value!(user_id, fn ->
+      from(d in ComposeDraft,
+        where: is_nil(d.deleted_at),
+        order_by: [desc: d.updated_at]
+      )
+      |> Repo.all(user_id: user_id)
+    end)
   end
 
   @spec upsert_compose_draft(Ecto.UUID.t(), Ecto.UUID.t(), Ecto.UUID.t() | nil, map()) ::
           {:ok, ComposeDraft.t()} | {:error, Ecto.Changeset.t()}
   def upsert_compose_draft(user_id, draft_id, account_id, payload)
       when is_binary(user_id) and is_binary(draft_id) and is_map(payload) do
-    Repo.transaction(fn ->
+    Repo.with_tenant(user_id, fn ->
       seq = Accounts.next_sync_seq!(user_id)
       existing = Repo.get(ComposeDraft, draft_id, user_id: user_id) || %ComposeDraft{id: draft_id}
 
       valid_acct_id =
         case account_id && Ecto.UUID.cast(account_id) do
           {:ok, uuid} ->
-            if get_mail_account(user_id, uuid), do: uuid, else: nil
+            if Repo.get(MailAccount, uuid, user_id: user_id), do: uuid, else: nil
 
           _ ->
             nil
@@ -667,32 +943,36 @@ defmodule Cennad.Mail do
 
   @spec delete_compose_draft(Ecto.UUID.t(), Ecto.UUID.t()) :: :ok
   def delete_compose_draft(user_id, draft_id) when is_binary(user_id) and is_binary(draft_id) do
-    if existing = Repo.get(ComposeDraft, draft_id, user_id: user_id) do
-      seq = Accounts.next_sync_seq!(user_id)
+    with_tenant_value!(user_id, fn ->
+      if existing = Repo.get(ComposeDraft, draft_id, user_id: user_id) do
+        seq = Accounts.next_sync_seq!(user_id)
 
-      existing
-      |> ComposeDraft.changeset(%{deleted_at: DateTime.utc_now(), sync_seq: seq})
-      |> Repo.update!(user_id: user_id)
-    end
+        existing
+        |> ComposeDraft.changeset(%{deleted_at: DateTime.utc_now(), sync_seq: seq})
+        |> Repo.update!(user_id: user_id)
+      end
 
-    :ok
+      :ok
+    end)
   end
 
   @spec list_trusted_contact_addresses(Ecto.UUID.t(), pos_integer()) :: [String.t()]
   def list_trusted_contact_addresses(user_id, limit \\ 200) when is_binary(user_id) do
-    from(tc in TrustedContact,
-      order_by: [desc: tc.last_seen_at],
-      limit: ^limit
-    )
-    |> Repo.all(user_id: user_id)
-    |> Enum.map(& &1.encrypted_email)
-    |> Enum.filter(&(is_binary(&1) and &1 != ""))
-    |> Enum.uniq()
+    with_tenant_value!(user_id, fn ->
+      from(tc in TrustedContact,
+        order_by: [desc: tc.last_seen_at],
+        limit: ^limit
+      )
+      |> Repo.all(user_id: user_id)
+      |> Enum.map(& &1.encrypted_email)
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+    end)
   end
 
   @doc """
-  Returns true when `email` matches an opaque 32-byte HMAC-SHA256 digest synced from the user's
-  on-device Apple Contacts (`device_contact_digests`).
+  Returns true when `email` matches an opaque 32-byte HMAC-SHA256 digest synced from any of the
+  user's Apple devices (`device_contact_digests`).
   """
   @spec device_contact?(Ecto.UUID.t(), String.t()) :: boolean()
   def device_contact?(user_id, email) when is_binary(user_id) and is_binary(email) do
@@ -703,20 +983,28 @@ defmodule Cennad.Mail do
     else
       digest = Vault.device_contact_digest(user_id, trimmed)
 
-      from(dcd in DeviceContactDigest, where: dcd.email_digest == ^digest)
-      |> Repo.exists?(user_id: user_id)
+      with_tenant_value!(user_id, fn ->
+        from(dcd in DeviceContactDigest, where: dcd.email_digest == ^digest)
+        |> Repo.exists?(user_id: user_id)
+      end)
     end
   end
 
   @doc """
-  Atomically replaces the user's blind contact digests with a fresh deduplicated set of 32-byte
-  HMAC-SHA256 digests (`<= 10_000`) and rescues any non-suspicious quarantined messages from
-  senders now recognized as personal contacts.
+  Atomically replaces a device's blind contact digests (`device_key`) with a fresh deduplicated set
+  of 32-byte HMAC-SHA256 digests (`<= 10_000`) and rescues any non-suspicious quarantined messages
+  from senders now recognized across the user's synced device Contacts.
   """
-  @spec replace_device_contact_digests(Ecto.UUID.t(), [binary()]) ::
+  @spec replace_device_contact_digests(Ecto.UUID.t(), [binary()], keyword()) ::
           {:ok, %{stored_count: non_neg_integer(), rescued_count: non_neg_integer()}}
-  def replace_device_contact_digests(user_id, raw_digests)
+  def replace_device_contact_digests(user_id, raw_digests, opts \\ [])
       when is_binary(user_id) and is_list(raw_digests) do
+    device_key =
+      case Keyword.get(opts, :device_key, "default") do
+        k when is_binary(k) and k != "" -> String.slice(k, 0, 128)
+        _ -> "default"
+      end
+
     valid_digests =
       raw_digests
       |> Enum.filter(&(is_binary(&1) and byte_size(&1) == 32))
@@ -725,30 +1013,48 @@ defmodule Cennad.Mail do
 
     now = DateTime.utc_now()
 
-    {:ok, stored} =
+    {:ok, {stored, all_digests}} =
       Repo.with_tenant(user_id, fn ->
-        from(dcd in DeviceContactDigest)
+        from(dcd in DeviceContactDigest, where: dcd.device_key == ^device_key)
         |> Repo.delete_all(user_id: user_id)
 
-        valid_digests
-        |> Enum.chunk_every(500)
-        |> Enum.reduce(0, fn chunk, acc ->
-          rows =
-            Enum.map(chunk, fn bin ->
-              %{
-                id: Ecto.UUID.generate(),
-                user_id: user_id,
-                email_digest: bin,
-                inserted_at: now
-              }
-            end)
+        count =
+          valid_digests
+          |> Enum.chunk_every(500)
+          |> Enum.reduce(0, fn chunk, acc ->
+            rows =
+              Enum.map(chunk, fn bin ->
+                %{
+                  id: Ecto.UUID.generate(),
+                  user_id: user_id,
+                  device_key: device_key,
+                  email_digest: bin,
+                  inserted_at: now
+                }
+              end)
 
-          {count, _} = Repo.insert_all(DeviceContactDigest, rows, user_id: user_id)
-          acc + count
-        end)
+            {inserted, _} = Repo.insert_all(DeviceContactDigest, rows, user_id: user_id)
+            acc + inserted
+          end)
+
+        union_set =
+          from(dcd in DeviceContactDigest, select: dcd.email_digest, distinct: true)
+          |> Repo.all(user_id: user_id)
+          |> MapSet.new()
+
+        {count, union_set}
       end)
 
-    rescued = rescue_quarantined_device_contacts(user_id, MapSet.new(valid_digests))
+    rescued = rescue_quarantined_device_contacts(user_id, all_digests)
+
+    if rescued > 0 do
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Cennad.Runtime.user_topic(user_id),
+        {:sync_required, %{user_id: user_id, reason: "contacts_rescued"}}
+      )
+    end
+
     {:ok, %{stored_count: stored, rescued_count: rescued}}
   end
 
@@ -756,66 +1062,77 @@ defmodule Cennad.Mail do
     do: 0
 
   defp rescue_quarantined_device_contacts(user_id, digest_set) do
-    cats = list_categories(user_id)
-    quarantine_cat = Enum.find(cats, &(&1.slug == "quarantine"))
-    personal_cat = Enum.find(cats, &(&1.slug == "personal"))
+    {personal_cat, candidates} =
+      with_tenant_value!(user_id, fn ->
+        cats =
+          Category
+          |> order_by([c], asc: c.sort_order, asc: c.name)
+          |> Repo.all(user_id: user_id)
 
-    if quarantine_cat && personal_cat do
-      from(m in Message, where: m.category_id == ^quarantine_cat.id and is_nil(m.deleted_at))
-      |> Repo.all(user_id: user_id)
-      |> Enum.reduce(0, fn msg, count ->
-        env = msg.encrypted_envelope || %{}
-        prov = msg.provenance || %{}
-        from_addr = to_string(env["from_address"] || "")
-        trust_level = to_string(prov["trust_level"] || "")
+        quarantine_cat = Enum.find(cats, &(&1.slug == "quarantine"))
+        personal_cat = Enum.find(cats, &(&1.slug == "personal"))
 
-        if from_addr != "" and trust_level != "suspicious" and
-             not Cennad.Triage.automated_sender_address?(from_addr) and
-             MapSet.member?(digest_set, Vault.device_contact_digest(user_id, from_addr)) do
-          moved_loc =
-            if msg.mailbox != "INBOX" and msg.uid > 0 do
-              case Cennad.Runtime.move_messages(
-                     user_id,
-                     msg.account_id,
-                     msg.mailbox,
-                     [msg.uid],
-                     "INBOX"
-                   ) do
-                {:ok, %{uid_validity: dv, uid_map: uid_map}} ->
-                  {Map.get(uid_map, msg.uid), dv}
+        msgs =
+          if quarantine_cat && personal_cat do
+            from(m in Message, where: m.category_id == ^quarantine_cat.id and is_nil(m.deleted_at))
+            |> Repo.all(user_id: user_id)
+            |> Enum.filter(fn msg ->
+              env = msg.encrypted_envelope || %{}
+              prov = msg.provenance || %{}
+              from_addr = to_string(env["from_address"] || "")
+              trust_level = to_string(prov["trust_level"] || "")
 
-                _ ->
-                  {nil, nil}
-              end
-            else
-              {nil, nil}
+              from_addr != "" and trust_level != "suspicious" and
+                not Cennad.Triage.automated_sender_address?(from_addr) and
+                MapSet.member?(digest_set, Vault.device_contact_digest(user_id, from_addr))
+            end)
+          else
+            []
+          end
+
+        {personal_cat, msgs}
+      end)
+
+    if personal_cat && candidates != [] do
+      Enum.reduce(candidates, 0, fn msg, count ->
+        # Execute any IMAP move OUTSIDE the DB transaction, then persist row atomically inside with_tenant
+        moved_loc =
+          if msg.mailbox != "INBOX" and msg.uid > 0 do
+            case Cennad.Runtime.move_messages(
+                   user_id,
+                   msg.account_id,
+                   msg.mailbox,
+                   [msg.uid],
+                   "INBOX"
+                 ) do
+              {:ok, %{uid_validity: dv, uid_map: uid_map}} ->
+                {Map.get(uid_map, msg.uid), dv}
+
+              _ ->
+                {nil, nil}
             end
+          else
+            {nil, nil}
+          end
 
-          seq = Accounts.next_sync_seq!(user_id)
+        {new_uid, new_uv} =
+          case moved_loc do
+            {u, dv} when is_integer(u) and u > 0 -> {u, dv || msg.uid_validity}
+            _ -> {msg.uid, msg.uid_validity}
+          end
 
-          {new_uid, new_uv} =
-            case moved_loc do
-              {u, dv} when is_integer(u) and u > 0 -> {u, dv || msg.uid_validity}
-              _ -> {msg.uid, msg.uid_validity}
-            end
-
-          msg
-          |> Message.changeset(%{
-            mailbox: "INBOX",
-            uid: new_uid,
-            uid_validity: new_uv,
-            category_id: personal_cat.id,
-            spam_score: 0.0,
-            triage_status: "classified",
-            ai_model: "device_contacts",
-            ai_reasoning_encrypted: "Sender matched your Contacts",
-            sync_seq: seq
-          })
-          |> Repo.update(user_id: user_id)
-
-          count + 1
-        else
-          count
+        case update_message_by_id(user_id, msg.id, %{
+               mailbox: "INBOX",
+               uid: new_uid,
+               uid_validity: new_uv,
+               category_id: personal_cat.id,
+               spam_score: 0.0,
+               triage_status: "classified",
+               ai_model: "device_contacts",
+               ai_reasoning_encrypted: "Sender matched your Contacts"
+             }) do
+          {:ok, _} -> count + 1
+          _ -> count
         end
       end)
     else
@@ -830,50 +1147,74 @@ defmodule Cennad.Mail do
   """
   @spec backfill_security_messages(Ecto.UUID.t()) :: non_neg_integer()
   def backfill_security_messages(user_id) when is_binary(user_id) do
-    case get_category_by_slug(user_id, "security") do
-      nil ->
-        0
+    updated_count =
+      with_tenant_value!(user_id, fn ->
+        security_cat =
+          Category
+          |> where([c], c.slug == "security")
+          |> Repo.one(user_id: user_id)
 
-      security_cat ->
-        quarantine_cat = get_category_by_slug(user_id, "quarantine")
+        if is_nil(security_cat) do
+          0
+        else
+          quarantine_cat =
+            Category
+            |> where([c], c.slug == "quarantine")
+            |> Repo.one(user_id: user_id)
 
-        from(m in Message, where: is_nil(m.deleted_at) and m.category_id != ^security_cat.id)
-        |> Repo.all(user_id: user_id)
-        |> Enum.reduce(0, fn msg, acc ->
-          if quarantine_cat && msg.category_id == quarantine_cat.id do
-            acc
-          else
-            env = msg.encrypted_envelope || %{}
-            prov = msg.provenance || %{}
-            disguised = prov["disguised_links"] || []
+          from(m in Message, where: is_nil(m.deleted_at) and m.category_id != ^security_cat.id)
+          |> Repo.all(user_id: user_id)
+          |> Enum.reduce(0, fn msg, acc ->
+            if quarantine_cat && msg.category_id == quarantine_cat.id do
+              acc
+            else
+              env = msg.encrypted_envelope || %{}
+              prov = msg.provenance || %{}
+              disguised = prov["disguised_links"] || []
 
-            case Cennad.Triage.detect_security_notification(
-                   env,
-                   env["preview"] || "",
-                   prov,
-                   disguised
-                 ) do
-              {:matched, priority, reason} ->
-                seq = Accounts.next_sync_seq!(user_id)
+              case Cennad.Triage.detect_security_notification(
+                     env,
+                     env["preview"] || "",
+                     prov,
+                     disguised
+                   ) do
+                {:matched, priority, reason} ->
+                  seq = Accounts.next_sync_seq!(user_id)
 
-                msg
-                |> Message.changeset(%{
-                  category_id: security_cat.id,
-                  priority: priority,
-                  ai_model: "security_detector",
-                  ai_reasoning_encrypted: reason,
-                  sync_seq: seq
-                })
-                |> Repo.update(user_id: user_id)
+                  msg
+                  |> Message.changeset(%{
+                    category_id: security_cat.id,
+                    priority: priority,
+                    ai_model: "security_detector",
+                    ai_reasoning_encrypted: reason,
+                    sync_seq: seq
+                  })
+                  |> Repo.update!(user_id: user_id)
 
-                acc + 1
+                  acc + 1
 
-              :none ->
-                acc
+                :none ->
+                  acc
+              end
             end
-          end
-        end)
+          end)
+        end
+      end)
+
+    if updated_count > 0 do
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Cennad.Runtime.user_topic(user_id),
+        {:sync_required, %{user_id: user_id, reason: "security_backfill"}}
+      )
     end
+
+    updated_count
+  end
+
+  defp with_tenant_value!(user_id, fun) do
+    {:ok, value} = Repo.with_tenant(user_id, fun)
+    value
   end
 
   defp fetch_attr!(map, key) do

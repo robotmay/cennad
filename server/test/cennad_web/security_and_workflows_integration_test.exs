@@ -170,7 +170,10 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
       end
 
       # 7. Active WebSocket disconnects on session revocation and logout!
-      {:ok, ws} = Phoenix.ChannelTest.connect(UserSocket, %{"token" => token})
+      {:ok, ws} =
+        Phoenix.ChannelTest.connect(UserSocket, %{},
+          connect_info: %{x_headers: [{"x-cennad-token", token}]}
+        )
       {:ok, _, _chan} = subscribe_and_join(ws, MailChannel, "user:#{user_id}")
       socket_topic = UserSocket.id(ws)
       Phoenix.PubSub.subscribe(Cennad.PubSub, socket_topic)
@@ -447,7 +450,11 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
               |> get("/api/v1/preferences")
               |> json_response(200))["preferences"]["llm"]["mode"] == "disabled"
 
-      {:ok, ws} = Phoenix.ChannelTest.connect(UserSocket, %{"token" => token})
+      {:ok, ws} =
+        Phoenix.ChannelTest.connect(UserSocket, %{},
+          connect_info: %{x_headers: [{"x-cennad-token", token}]}
+        )
+
       {:ok, _, _chan} = subscribe_and_join(ws, MailChannel, "user:#{user_id}")
 
       {:ok, _} =
@@ -1123,7 +1130,11 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
 
         acc_id = acc_resp["account"]["id"]
 
-        {:ok, ws} = Phoenix.ChannelTest.connect(UserSocket, %{"token" => token})
+        {:ok, ws} =
+          Phoenix.ChannelTest.connect(UserSocket, %{},
+            connect_info: %{x_headers: [{"x-cennad-token", token}]}
+          )
+
         {:ok, _, _chan} = subscribe_and_join(ws, MailChannel, "user:#{user_id}")
 
         drain_account_status_pushes()

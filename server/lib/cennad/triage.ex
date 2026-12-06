@@ -274,11 +274,14 @@ defmodule Cennad.Triage do
         true -> message.priority
       end
 
-    summary = build_feedback_summary(message, effective_priority, body_excerpt, clean_note)
+    summary = build_feedback_summary(message, effective_priority, clean_note)
 
     if not Map.get(config, :disabled, false) do
+      embed_input =
+        if body_excerpt != "", do: "#{summary} excerpt=#{body_excerpt}", else: summary
+
       run_mutation_async_or_sync(user_id, fn ->
-        case provider.embed_text(summary, config) do
+        case provider.embed_text(embed_input, config) do
           {:ok, vector} ->
             _ =
               Mail.record_triage_example(user_id, %{
@@ -317,14 +320,8 @@ defmodule Cennad.Triage do
       end
 
     {:ok, updated_msg} =
-      Mail.upsert_message_metadata(user_id, %{
-        account_id: message.account_id,
-        mailbox: message.mailbox,
-        uid: message.uid,
-        uid_validity: message.uid_validity,
+      Mail.update_message_by_id(user_id, message.id, %{
         category_id: target_cat.id,
-        flags: message.flags,
-        encrypted_envelope: message.encrypted_envelope,
         priority: effective_priority,
         spam_score: if(verdict == "junk", do: 1.0, else: 0.0),
         triage_status: "manual",
@@ -350,7 +347,6 @@ defmodule Cennad.Triage do
         target_cat,
         effective_priority,
         message,
-        body_excerpt,
         clean_note
       )
     end
@@ -375,8 +371,11 @@ defmodule Cennad.Triage do
       previous = Mail.latest_playbook(user_id)
 
       examples =
-        from(te in TriageExample, order_by: [desc: te.inserted_at], limit: 60)
-        |> Repo.all(user_id: user_id)
+        Repo.with_tenant(user_id, fn ->
+          from(te in TriageExample, order_by: [desc: te.inserted_at], limit: 60)
+          |> Repo.all(user_id: user_id)
+        end)
+        |> elem(1)
 
       cats = Mail.list_categories(user_id)
       cats_by_id = Map.new(cats, &{&1.id, &1})
@@ -384,8 +383,11 @@ defmodule Cennad.Triage do
       # Indirect prompt-injection defense: exclude quarantined/suspicious spam and any subject
       # containing classifier-instruction patterns from observed_summaries!
       observed_summaries =
-        from(m in Cennad.Mail.Message, order_by: [desc: m.internal_date], limit: 40)
-        |> Repo.all(user_id: user_id)
+        Repo.with_tenant(user_id, fn ->
+          from(m in Cennad.Mail.Message, order_by: [desc: m.internal_date], limit: 40)
+          |> Repo.all(user_id: user_id)
+        end)
+        |> elem(1)
         |> Enum.flat_map(fn m ->
           env = m.encrypted_envelope || %{}
           prov = m.provenance || %{}
@@ -415,10 +417,16 @@ defmodule Cennad.Triage do
         {:error, :insufficient_history}
       else
         junk_summaries =
-          examples |> Enum.filter(&(&1.verdict == "junk")) |> Enum.map(& &1.encrypted_summary)
+          examples
+          |> Enum.filter(&(&1.verdict == "junk"))
+          |> Enum.map(&sanitize_prompt_data(&1.encrypted_summary, 280))
+          |> Enum.reject(&(&1 == "" or prompt_instruction_pattern?(&1)))
 
         keep_summaries =
-          examples |> Enum.filter(&(&1.verdict == "keep")) |> Enum.map(& &1.encrypted_summary)
+          examples
+          |> Enum.filter(&(&1.verdict == "keep"))
+          |> Enum.map(&sanitize_prompt_data(&1.encrypted_summary, 280))
+          |> Enum.reject(&(&1 == "" or prompt_instruction_pattern?(&1)))
 
         preserved_manual =
           if previous && previous.distilled_by_model in ["manual_rule", "user_edited"] do
@@ -438,15 +446,20 @@ defmodule Cennad.Triage do
                provider.distill_playbook(bundle, config) do
           next_ver = if previous, do: previous.version + 1, else: 1
 
-          %TriagePlaybook{}
-          |> TriagePlaybook.changeset(%{
-            user_id: user_id,
-            version: next_ver,
-            encrypted_markdown: markdown,
-            overrides_since_distill: 0,
-            distilled_by_model: model
-          })
-          |> Repo.insert(user_id: user_id)
+          Repo.with_tenant(user_id, fn ->
+            case %TriagePlaybook{}
+                 |> TriagePlaybook.changeset(%{
+                   user_id: user_id,
+                   version: next_ver,
+                   encrypted_markdown: markdown,
+                   overrides_since_distill: 0,
+                   distilled_by_model: model
+                 })
+                 |> Repo.insert(user_id: user_id) do
+              {:ok, pb} -> pb
+              {:error, cs} -> Repo.rollback(cs)
+            end
+          end)
         end
       end
     end
@@ -461,15 +474,20 @@ defmodule Cennad.Triage do
     previous = Mail.latest_playbook(user_id)
     next_ver = if previous, do: previous.version + 1, else: 1
 
-    %TriagePlaybook{}
-    |> TriagePlaybook.changeset(%{
-      user_id: user_id,
-      version: next_ver,
-      encrypted_markdown: markdown,
-      overrides_since_distill: 0,
-      distilled_by_model: "user_edited"
-    })
-    |> Repo.insert(user_id: user_id)
+    Repo.with_tenant(user_id, fn ->
+      case %TriagePlaybook{}
+           |> TriagePlaybook.changeset(%{
+             user_id: user_id,
+             version: next_ver,
+             encrypted_markdown: markdown,
+             overrides_since_distill: 0,
+             distilled_by_model: "user_edited"
+           })
+           |> Repo.insert(user_id: user_id) do
+        {:ok, pb} -> pb
+        {:error, cs} -> Repo.rollback(cs)
+      end
+    end)
   end
 
   @doc """
@@ -753,7 +771,10 @@ defmodule Cennad.Triage do
       from_addr != "" and
         (Mail.trusted_contact?(user_id, from_addr) or Mail.device_contact?(user_id, from_addr))
 
-    manipulation_signals = Keyword.get(opts, :manipulation_signals, [])
+    manipulation_signals =
+      Keyword.get(opts, :manipulation_signals) ||
+        Map.get(provenance, :prompt_manipulation_signals) ||
+        Map.get(provenance, "prompt_manipulation_signals") || []
     internal_date = Keyword.get(opts, :internal_date)
 
     clamp_classified_verdict(
@@ -977,8 +998,17 @@ defmodule Cennad.Triage do
       unsubscribe: msg.unsubscribe_info || %{}
     }
 
-    privacy_scan = %{disguised_links: []}
-    resolve_local_heuristic_category(user_id, categories, env, provenance, privacy_scan, [])
+    privacy_scan = %{disguised_links: prov_map["disguised_links"] || []}
+    manipulation_signals = List.wrap(prov_map["prompt_manipulation_signals"] || [])
+
+    resolve_local_heuristic_category(
+      user_id,
+      categories,
+      env,
+      provenance,
+      privacy_scan,
+      manipulation_signals
+    )
   end
 
   defp resolve_local_heuristic_category(
@@ -1159,9 +1189,11 @@ defmodule Cennad.Triage do
             :ok
           end)
         else
-          pb
-          |> TriagePlaybook.changeset(%{overrides_since_distill: new_count})
-          |> Repo.update(user_id: user_id)
+          Repo.with_tenant(user_id, fn ->
+            pb
+            |> TriagePlaybook.changeset(%{overrides_since_distill: new_count})
+            |> Repo.update(user_id: user_id)
+          end)
         end
 
       nil ->
@@ -1189,18 +1221,30 @@ defmodule Cennad.Triage do
 
   defp format_from_display(%{from_address: addr}), do: addr || ""
 
-  defp build_feedback_summary(message, priority, body_excerpt, clean_note) do
+  defp build_feedback_summary(message, priority, clean_note) do
     env = message.encrypted_envelope || %{}
     prov = message.provenance || %{}
+    raw_subject = sanitize_prompt_data(env["subject"] || "", 180)
 
-    snippet =
-      if body_excerpt != "", do: body_excerpt, else: String.slice(env["preview"] || "", 0, 240)
+    safe_subject =
+      if raw_subject != "" and
+           (prompt_instruction_pattern?(raw_subject) or schema_or_delimiter_spoof?(raw_subject)),
+         do: "[subject omitted]",
+         else: raw_subject
+
+    raw_note = sanitize_prompt_data(clean_note, 220)
+
+    safe_note =
+      if raw_note != "" and
+           (prompt_instruction_pattern?(raw_note) or schema_or_delimiter_spoof?(raw_note)),
+         do: "",
+         else: raw_note
 
     base =
-      "priority=#{priority} domain=#{prov["from_domain"] || env["from_domain"]} sender=#{env["from_address"]} esp=#{prov["sending_esp"] || "none"} signals=#{Enum.join(prov["cold_outreach_signals"] || [], ",")} subject=#{env["subject"]} body_excerpt=#{snippet}"
+      "priority=#{priority} domain=#{prov["from_domain"] || env["from_domain"]} sender=#{env["from_address"]} esp=#{prov["sending_esp"] || "none"} signals=#{Enum.join(prov["cold_outreach_signals"] || [], ",")} subject=#{safe_subject}"
 
-    if clean_note != "" do
-      base <> " | user_note=" <> clean_note
+    if safe_note != "" do
+      base <> " | user_note=" <> safe_note
     else
       base
     end
@@ -1211,25 +1255,25 @@ defmodule Cennad.Triage do
          target_cat,
          priority,
          message,
-         body_excerpt,
          clean_note
        ) do
     env = message.encrypted_envelope || %{}
-    sender = env["from_address"] || env["from_domain"] || "sender"
-    domain = env["from_domain"] || message.provenance["from_domain"] || sender
-    subject = (env["subject"] || "(No Subject)") |> String.replace(~r/\s+/, " ") |> String.trim()
+    sender = sanitize_prompt_data(env["from_address"] || env["from_domain"] || "sender", 160)
+    domain = sanitize_prompt_data(env["from_domain"] || message.provenance["from_domain"] || sender, 120)
+    raw_subject = sanitize_prompt_data(env["subject"] || "(No Subject)", 160)
 
-    snippet =
-      if(body_excerpt != "", do: body_excerpt, else: env["preview"] || "")
-      |> String.replace(~r/\s+/, " ")
-      |> String.trim()
-      |> String.slice(0, 220)
+    subject =
+      cond do
+        raw_subject == "" -> "(No Subject)"
+        prompt_instruction_pattern?(raw_subject) or schema_or_delimiter_spoof?(raw_subject) -> "[subject omitted]"
+        true -> raw_subject
+      end
 
-    snippet_clause = if snippet != "", do: " · Content: \"#{snippet}\"", else: ""
-    note_clause = if clean_note != "", do: " — Note: #{clean_note}", else: ""
+    safe_note = sanitize_prompt_data(clean_note, 220)
+    note_clause = if safe_note != "" and not prompt_instruction_pattern?(safe_note), do: " — Note: #{safe_note}", else: ""
 
     bullet =
-      "- **#{target_cat.name}** (`#{priority}` priority) — Example from `#{sender}` · Subject: \"#{subject}\"#{snippet_clause} *(apply to emails matching this subject/topic, not all mail from `@#{domain}`)*#{note_clause}"
+      "- **#{target_cat.name}** (`#{priority}` priority) — Example from `#{sender}` · Subject: \"#{subject}\" *(apply to emails matching this subject/topic, not all mail from `@#{domain}`)*#{note_clause}"
 
     previous = Mail.latest_playbook(user_id)
     next_ver = if previous, do: previous.version + 1, else: 1
@@ -1247,19 +1291,33 @@ defmodule Cennad.Triage do
           "## Inbox Sorting Guide\n" <> bullet
       end
 
-    _ =
-      %TriagePlaybook{}
-      |> TriagePlaybook.changeset(%{
-        user_id: user_id,
-        version: next_ver,
-        encrypted_markdown: updated_md,
-        overrides_since_distill: (previous && previous.overrides_since_distill) || 0,
-        distilled_by_model: "manual_rule"
-      })
-      |> Repo.insert(user_id: user_id)
+    {:ok, _} =
+      Repo.with_tenant(user_id, fn ->
+        %TriagePlaybook{}
+        |> TriagePlaybook.changeset(%{
+          user_id: user_id,
+          version: next_ver,
+          encrypted_markdown: updated_md,
+          overrides_since_distill: (previous && previous.overrides_since_distill) || 0,
+          distilled_by_model: "manual_rule"
+        })
+        |> Repo.insert(user_id: user_id)
+      end)
 
     :ok
   end
+
+  defp sanitize_prompt_data(text, max_len) when is_binary(text) do
+    text
+    |> MIME.strip_invisible_unicode()
+    |> String.replace(~r/<\/?(?:system|untrusted_email_[a-z0-9_]*|historical_examples_[a-z0-9_]*)>/i, "")
+    |> String.replace(~r/[`*_#\[\]]+/, " ")
+    |> String.replace(~r/\s+/, " ")
+    |> String.trim()
+    |> String.slice(0, max_len)
+  end
+
+  defp sanitize_prompt_data(_, _max_len), do: ""
 
   defp sanitize_body_excerpt(excerpt) when is_binary(excerpt) do
     excerpt

@@ -22,7 +22,7 @@ public final class KeychainCredentialStore: CredentialStore, Sendable {
             kSecAttrService as String: service,
             kSecAttrAccount as String: serverURL,
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
         #if os(macOS)
         var dpQuery = query

@@ -324,6 +324,13 @@ public final class MailStore: Sendable {
             }
         }
 
+        migrator.registerMigration("v13_account_archive_trash_mailboxes") { db in
+            try db.alter(table: "mail_accounts") { t in
+                t.add(column: "archive_mailbox", .text)
+                t.add(column: "trash_mailbox", .text)
+            }
+        }
+
         return migrator
     }
 
@@ -576,6 +583,11 @@ public final class MailStore: Sendable {
 
             guard remote.version > 0 else { return }
 
+            let localVersion = Int64(
+                try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'preferences_version'") ?? "0"
+            ) ?? 0
+            guard remote.version >= localVersion else { return }
+
             // Collect any offline pending sender/general/watermark overrides so we don't clobber queued edits
             let pendingRows = try PendingMutation
                 .filter(Column("kind") == "preferences")
@@ -596,7 +608,13 @@ public final class MailStore: Sendable {
                       let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
                 if let sf = dict["sender_formats"] as? [String: String] {
                     for (k, v) in sf {
-                        mergedSenders[Self.normalizeSenderKey(k)] = (v.lowercased() == "plain")
+                        let norm = Self.normalizeSenderKey(k)
+                        guard !norm.isEmpty else { continue }
+                        if v.lowercased() == "default" {
+                            mergedSenders.removeValue(forKey: norm)
+                        } else {
+                            mergedSenders[norm] = (v.lowercased() == "plain")
+                        }
                     }
                 }
                 if let gen = dict["general"] as? [String: Any] {
@@ -688,11 +706,89 @@ public final class MailStore: Sendable {
     // MARK: - Categories & Accounts
 
     public func saveAccounts(_ accounts: [MailAccountRecord]) throws {
+        var diskFilesToRemove: [String] = []
         try dbWriter.write { db in
+            let existingIds = try String.fetchAll(db, sql: "SELECT id FROM mail_accounts")
+            let incomingIds = Set(accounts.map(\.id))
+            let removedIds = Set(existingIds).subtracting(incomingIds)
+            for accountId in removedIds {
+                let files = try String.fetchAll(
+                    db,
+                    sql: """
+                        SELECT fileNameOnDisk FROM cached_attachments
+                        WHERE messageId IN (SELECT id FROM messages WHERE accountId = ?)
+                        """,
+                    arguments: [accountId]
+                )
+                diskFilesToRemove.append(contentsOf: files)
+                try db.execute(
+                    sql: "DELETE FROM cached_attachments WHERE messageId IN (SELECT id FROM messages WHERE accountId = ?)",
+                    arguments: [accountId]
+                )
+                try db.execute(
+                    sql: "DELETE FROM message_bodies WHERE messageId IN (SELECT id FROM messages WHERE accountId = ?)",
+                    arguments: [accountId]
+                )
+                try db.execute(
+                    sql: "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE accountId = ?)",
+                    arguments: [accountId]
+                )
+                try db.execute(sql: "DELETE FROM messages WHERE accountId = ?", arguments: [accountId])
+            }
             try MailAccountRecord.deleteAll(db)
             for acc in accounts {
                 try acc.save(db)
             }
+        }
+        for fileName in diskFilesToRemove {
+            try? FileManager.default.removeItem(at: attachmentCacheDirectory.appendingPathComponent(fileName))
+        }
+    }
+
+    public func savePlaybook(_ playbook: TriagePlaybookDTO?) throws {
+        try dbWriter.write { db in
+            if let playbook,
+               let data = try? JSONEncoder().encode(playbook),
+               let json = String(data: data, encoding: .utf8) {
+                try db.execute(
+                    sql: "INSERT INTO kv_meta (key, value) VALUES ('playbook_json', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    arguments: [json]
+                )
+            } else {
+                try db.execute(sql: "DELETE FROM kv_meta WHERE key = 'playbook_json'")
+            }
+        }
+    }
+
+    public func loadPlaybook() throws -> TriagePlaybookDTO? {
+        try dbWriter.read { db in
+            guard let json = try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'playbook_json'"),
+                  let data = json.data(using: .utf8) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(TriagePlaybookDTO.self, from: data)
+        }
+    }
+
+    public func saveBlockingRules(_ rules: [BlockingRuleDTO]) throws {
+        try dbWriter.write { db in
+            let data = try JSONEncoder().encode(rules)
+            let json = String(data: data, encoding: .utf8) ?? "[]"
+            try db.execute(
+                sql: "INSERT INTO kv_meta (key, value) VALUES ('blocking_rules_json', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                arguments: [json]
+            )
+        }
+    }
+
+    public func loadBlockingRules() throws -> [BlockingRuleDTO] {
+        try dbWriter.read { db in
+            guard let json = try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'blocking_rules_json'"),
+                  let data = json.data(using: .utf8),
+                  let rules = try? JSONDecoder().decode([BlockingRuleDTO].self, from: data) else {
+                return []
+            }
+            return rules
         }
     }
 
@@ -1151,31 +1247,51 @@ public final class MailStore: Sendable {
                     """,
                 arguments: [cleanAddr, cleanDomain, cleanDomain, cleanAddr, safeLimit]
             )
-            return rows.map { row in
-                let addr: String = row["fromAddress"] ?? ""
-                let subj: String = row["subject"] ?? ""
+            return rows.compactMap { row in
+                let rawAddr: String = row["fromAddress"] ?? ""
+                let rawSubj: String = row["subject"] ?? ""
                 let slug: String = row["categorySlug"] ?? ""
                 let prio: String = row["priority"] ?? "normal"
-                let reason: String? = row["aiReasoning"]
+                let rawReason: String? = row["aiReasoning"]
+                if OnDeviceTriageClassifier.containsPromptInjectionSignal(rawSubj) {
+                    return nil
+                }
+                if let r = rawReason, OnDeviceTriageClassifier.containsPromptInjectionSignal(r) {
+                    return nil
+                }
+                let addr = OnDeviceTriageClassifier.sanitizeUntrustedText(rawAddr, maxChars: 160)
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                let subj = OnDeviceTriageClassifier.sanitizeUntrustedText(rawSubj, maxChars: 100)
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
                 let noteSuffix: String
-                if let r = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty {
-                    noteSuffix = " | Note: \(String(r.prefix(160)))"
+                if let r = rawReason {
+                    let sanitizedNote = OnDeviceTriageClassifier.sanitizeUntrustedText(r, maxChars: 160)
+                        .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    noteSuffix = sanitizedNote.isEmpty ? "" : " | Note: \(sanitizedNote)"
                 } else {
                     noteSuffix = ""
                 }
-                return "- From \(addr) | Subject: \"\(String(subj.prefix(100)))\" -> category=\(slug), priority=\(prio)\(noteSuffix)"
+                return "- From \(addr) | Subject: \"\(subj)\" -> category=\(slug), priority=\(prio)\(noteSuffix)"
             }
         }
     }
 
     /// Atomically persists both a live WebSocket message envelope and its hydrated body
     /// in a single SQLite write transaction so UI observers never see a half-hydrated row.
-    public func upsertLiveMessage(_ dto: MessageWireDTO, hydrated: HydratedBodyDTO?) throws {
+    /// Returns `true` when `dto.syncSeq` indicates a sequence gap that requires a delta catch-up.
+    @discardableResult
+    public func upsertLiveMessage(_ dto: MessageWireDTO, hydrated: HydratedBodyDTO?) throws -> Bool {
         let encoder = JSONEncoder()
         let now = Date()
         var diskFilesToRemove: [String] = []
+        var hasSyncSeqGap = false
 
         try dbWriter.write { db in
+            let prev = Int64(try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'last_sync_seq'") ?? "0") ?? 0
+            let isContiguous = prev > 0 && dto.syncSeq == prev + 1
+            hasSyncSeqGap = (dto.syncSeq > prev + 1) || (prev == 0 && dto.syncSeq > 0)
+
             if dto.deletedAt != nil {
                 try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [dto.id])
                 try db.execute(sql: "DELETE FROM message_bodies WHERE messageId = ?", arguments: [dto.id])
@@ -1183,6 +1299,12 @@ public final class MailStore: Sendable {
                 diskFilesToRemove.append(contentsOf: files)
                 try db.execute(sql: "DELETE FROM cached_attachments WHERE messageId = ?", arguments: [dto.id])
                 _ = try StoredMessage.deleteOne(db, key: dto.id)
+                if isContiguous {
+                    try db.execute(
+                        sql: "INSERT INTO kv_meta (key, value) VALUES ('last_sync_seq', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        arguments: [String(dto.syncSeq)]
+                    )
+                }
                 return
             }
             let existing = try StoredMessage.fetchOne(db, key: dto.id)
@@ -1213,8 +1335,7 @@ public final class MailStore: Sendable {
             try Self.reindexFTS(db: db, message: merged, overrideTextPlain: hydrated?.textPlain)
             try Self.upsertKnownContact(db: db, address: dto.envelope.fromAddress, name: dto.envelope.fromName)
 
-            let prev = Int64(try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'last_sync_seq'") ?? "0") ?? 0
-            if dto.syncSeq > prev {
+            if isContiguous {
                 try db.execute(
                     sql: "INSERT INTO kv_meta (key, value) VALUES ('last_sync_seq', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     arguments: [String(dto.syncSeq)]
@@ -1224,6 +1345,7 @@ public final class MailStore: Sendable {
         for fileName in diskFilesToRemove {
             try? FileManager.default.removeItem(at: attachmentCacheDirectory.appendingPathComponent(fileName))
         }
+        return hasSyncSeqGap
     }
 
     private static let rowProjectionColumns = """
@@ -2141,10 +2263,19 @@ public final class MailStore: Sendable {
         queueOffline: Bool
     ) throws {
         guard !messageIds.isEmpty else { return }
+        var diskFilesToRemove: [String] = []
         try dbWriter.write { db in
             for id in messageIds {
                 if destination == "delete_permanent" {
                     try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [id])
+                    try db.execute(sql: "DELETE FROM message_bodies WHERE messageId = ?", arguments: [id])
+                    let files = try String.fetchAll(
+                        db,
+                        sql: "SELECT fileNameOnDisk FROM cached_attachments WHERE messageId = ?",
+                        arguments: [id]
+                    )
+                    diskFilesToRemove.append(contentsOf: files)
+                    try db.execute(sql: "DELETE FROM cached_attachments WHERE messageId = ?", arguments: [id])
                     _ = try StoredMessage.deleteOne(db, key: id)
                 } else if var msg = try StoredMessage.fetchOne(db, key: id) {
                     switch destination {
@@ -2191,6 +2322,9 @@ public final class MailStore: Sendable {
                 )
                 try mut.insert(db)
             }
+        }
+        for fileName in diskFilesToRemove {
+            try? FileManager.default.removeItem(at: attachmentCacheDirectory.appendingPathComponent(fileName))
         }
     }
 
@@ -2349,6 +2483,34 @@ public final class MailStore: Sendable {
                         ON CONFLICT(id) DO UPDATE SET draftJSON = excluded.draftJSON, updatedAt = excluded.updatedAt
                         """,
                     arguments: [draftId, json, updatedAt]
+                )
+            }
+        }
+    }
+
+    public func applyLiveDraftEvent(_ event: DraftUpdatedEventDTO) throws {
+        let encoder = JSONEncoder()
+        let rawId = (event.draftId ?? event.draft?.id ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !rawId.isEmpty else { return }
+
+        try dbWriter.write { db in
+            let hasPendingLocalEdit = try PendingMutation
+                .filter((Column("kind") == "draft_upsert" || Column("kind") == "draft_delete") && Column("messageId") == rawId)
+                .fetchCount(db) > 0
+            if hasPendingLocalEdit { return }
+
+            if event.action == "delete" || event.action == "deleted" {
+                try db.execute(sql: "DELETE FROM compose_drafts_local WHERE id = ?", arguments: [rawId])
+            } else if let draft = event.draft?.toComposeDraft(),
+                      let data = try? encoder.encode(draft),
+                      let json = String(data: data, encoding: .utf8) {
+                try db.execute(
+                    sql: """
+                        INSERT INTO compose_drafts_local (id, draftJSON, updatedAt)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET draftJSON = excluded.draftJSON, updatedAt = excluded.updatedAt
+                        """,
+                    arguments: [draft.id.uuidString.lowercased(), json, draft.updatedAt ?? Date()]
                 )
             }
         }

@@ -168,6 +168,7 @@ struct CennadApp: App {
     @UIApplicationDelegateAdaptor(CennadIOSAppDelegate.self) private var appDelegate
     #endif
     @State private var engine: SyncEngine
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         let storeURL = Self.sharedDatabaseURL()
@@ -186,6 +187,16 @@ struct CennadApp: App {
     var body: some Scene {
         WindowGroup {
             RootSplitView(engine: engine)
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active {
+                        engine.handleAppDidBecomeActive()
+                    }
+                }
+                #if os(macOS)
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                    engine.handleSystemDidWake()
+                }
+                #endif
                 #if os(iOS)
                 .onReceive(NotificationCenter.default.publisher(for: .cennadAPNsTokenReceived)) { note in
                     if let hex = note.object as? String {
@@ -202,7 +213,7 @@ struct CennadApp: App {
                 if engine.isAuthenticated {
                     Divider()
                     Button("Sign out of Cennad") {
-                        try? engine.logout()
+                        Task { try? await engine.logoutAndRevoke() }
                     }
                 }
             }

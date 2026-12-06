@@ -15,6 +15,7 @@ defmodule Cennad.Application do
       {Phoenix.PubSub, name: Cennad.PubSub},
       {Registry, keys: :unique, name: Cennad.Runtime.Registry},
       {DynamicSupervisor, name: Cennad.Runtime.UserDynamicSupervisor, strategy: :one_for_one},
+      CennadWeb.Plugs.AuthRateLimiter.Store,
       CennadWeb.Endpoint
     ]
 

@@ -42,6 +42,8 @@ defmodule Cennad.IMAP.Client do
           timeout: timeout()
         }
 
+  @max_buffer_bytes 35 * 1024 * 1024
+
   @spec connect(keyword()) :: {:ok, t()} | {:error, term()}
   def connect(opts) when is_list(opts) do
     host = Keyword.fetch!(opts, :host)
@@ -49,7 +51,25 @@ defmodule Cennad.IMAP.Client do
     transport = Keyword.get(opts, :transport, Transport.SSL)
     timeout = Keyword.get(opts, :timeout, 15_000)
 
-    with {:ok, socket} <- transport.connect(host, port, opts) do
+    enforce_ssrf? =
+      Keyword.get(
+        opts,
+        :enforce_ssrf,
+        transport == Transport.SSL and
+          not Application.get_env(:cennad, :allow_local_mail_endpoints, false)
+      )
+
+    pinned_result =
+      if enforce_ssrf? do
+        ImageProxy.resolve_validated_mail_endpoint(host, port, [993, 143], enforce_ssrf: true)
+      else
+        {:ok, %{host: host, pinned_ip: Keyword.get(opts, :pinned_ip)}}
+      end
+
+    with {:ok, %{pinned_ip: pinned_ip}} <- pinned_result,
+         connect_opts =
+           if(pinned_ip, do: Keyword.put(opts, :pinned_ip, pinned_ip), else: opts),
+         {:ok, socket} <- transport.connect(host, port, connect_opts) do
       client = %__MODULE__{transport: transport, socket: socket, timeout: timeout}
 
       case await_greeting(client) do
@@ -436,19 +456,23 @@ defmodule Cennad.IMAP.Client do
   @spec handle_idle_chunk(t(), binary()) ::
           {:ok, t(), [Wire.untagged_payload()]} | {:error, term()}
   def handle_idle_chunk(%__MODULE__{} = client, chunk) when is_binary(chunk) do
-    {frames, rest} = Wire.extract_frames(client.buffer <> chunk)
-    client = %{client | buffer: rest}
+    if byte_size(client.buffer) + byte_size(chunk) > @max_buffer_bytes do
+      {:error, :imap_buffer_overflow}
+    else
+      {frames, rest} = Wire.extract_frames(client.buffer <> chunk)
+      client = %{client | buffer: rest}
 
-    events =
-      for {:untagged, payload} <- frames do
-        payload
+      events =
+        for {:untagged, payload} <- frames do
+          payload
+        end
+
+      client = Enum.reduce(events, client, &apply_untagged_state/2)
+
+      case client.transport.setopts(client.socket, active: :once) do
+        :ok -> {:ok, client, events}
+        {:error, reason} -> {:error, reason}
       end
-
-    client = Enum.reduce(events, client, &apply_untagged_state/2)
-
-    case client.transport.setopts(client.socket, active: :once) do
-      :ok -> {:ok, client, events}
-      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -566,13 +590,24 @@ defmodule Cennad.IMAP.Client do
       {:ok, frame, rest_buf} ->
         {:ok, frame, %{client | buffer: rest_buf}}
 
-      :incomplete ->
-        case client.transport.recv(client.socket, 0, client.timeout) do
-          {:ok, bytes} ->
-            next_frame(%{client | buffer: client.buffer <> bytes})
+      {:error, _} = err ->
+        err
 
-          {:error, reason} ->
-            {:error, reason}
+      :incomplete ->
+        if byte_size(client.buffer) >= @max_buffer_bytes do
+          {:error, :imap_buffer_overflow}
+        else
+          case client.transport.recv(client.socket, 0, client.timeout) do
+            {:ok, bytes} ->
+              if byte_size(client.buffer) + byte_size(bytes) > @max_buffer_bytes do
+                {:error, :imap_buffer_overflow}
+              else
+                next_frame(%{client | buffer: client.buffer <> bytes})
+              end
+
+            {:error, reason} ->
+              {:error, reason}
+          end
         end
     end
   end

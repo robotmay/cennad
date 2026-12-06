@@ -11,10 +11,11 @@ defmodule CennadWeb.Plugs.RequireAuth do
 
   def call(conn, _opts) do
     with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
-         {:ok, user} <- Accounts.verify_api_token(String.trim(token)) do
+         {:ok, user, token_id} <- Accounts.verify_api_token_session(String.trim(token)) do
       conn
       |> assign(:current_user, user)
       |> assign(:user_id, user.id)
+      |> assign(:token_id, token_id)
     else
       _ ->
         conn

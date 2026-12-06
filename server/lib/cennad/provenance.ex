@@ -232,31 +232,31 @@ defmodule Cennad.Provenance do
         [topmost | _] ->
           topmost
 
+        val when is_binary(val) ->
+          val
+
         [] ->
           case Map.get(header_map, "arc-authentication-results", []) do
             [topmost_arc | _] -> topmost_arc
+            val when is_binary(val) -> val
             [] -> ""
           end
       end
 
-    spf = extract_verdict(primary_auth_header, "spf")
-    dkim = extract_verdict(primary_auth_header, "dkim")
-    dmarc = extract_verdict(primary_auth_header, "dmarc")
+    clauses =
+      primary_auth_header
+      |> String.split(";")
+      |> Enum.drop(1)
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
 
-    auth_dkim_domains =
-      Regex.scan(~r/header\.d=([a-z0-9._-]+)/i, primary_auth_header)
-      |> Enum.map(fn [_, d] -> String.downcase(String.trim_leading(d, "@")) end)
+    spf = aggregate_mech_verdict(clauses, "spf", from_org)
+    dmarc = aggregate_mech_verdict(clauses, "dmarc", from_org)
 
-    sig_dkim_domains =
-      Map.get(header_map, "dkim-signature", [])
-      |> Enum.flat_map(fn sig ->
-        case Regex.run(~r/\bd=([a-z0-9._-]+)\s*;/i, sig) do
-          [_, d] -> [String.downcase(d)]
-          nil -> []
-        end
-      end)
+    {dkim, pass_dkim_domains} = parse_dkim_clauses(clauses, from_org)
 
-    dkim_domains = Enum.uniq(auth_dkim_domains ++ sig_dkim_domains)
+    # Never source dkim_domains from unverified raw `DKIM-Signature` headers.
+    dkim_domains = Enum.uniq(pass_dkim_domains)
 
     dkim_aligned? =
       dkim == "pass" and from_org != "" and
@@ -271,10 +271,84 @@ defmodule Cennad.Provenance do
     }
   end
 
-  defp extract_verdict(combined, mech) do
+  defp parse_dkim_clauses(clauses, from_org) do
+    dkim_entries =
+      Enum.flat_map(clauses, fn clause ->
+        case extract_verdict(clause, "dkim") do
+          "none" ->
+            []
+
+          verdict ->
+            domains = extract_dkim_domains_from_clause(clause)
+            [%{verdict: verdict, domains: domains}]
+        end
+      end)
+
+    pass_domains =
+      dkim_entries
+      |> Enum.filter(&(&1.verdict == "pass"))
+      |> Enum.flat_map(& &1.domains)
+
+    any_aligned_pass? =
+      from_org != "" and
+        Enum.any?(pass_domains, &(organizational_domain(&1) == from_org))
+
+    overall_dkim =
+      cond do
+        any_aligned_pass? ->
+          "pass"
+
+        Enum.any?(dkim_entries, &(&1.verdict == "fail")) ->
+          "fail"
+
+        Enum.any?(dkim_entries, &(&1.verdict == "pass")) ->
+          "pass"
+
+        first = List.first(dkim_entries) ->
+          first.verdict
+
+        true ->
+          "none"
+      end
+
+    {overall_dkim, pass_domains}
+  end
+
+  defp extract_dkim_domains_from_clause(clause) do
+    d_domains =
+      Regex.scan(~r/\bheader\.d=@?([a-z0-9._-]+)/i, clause)
+      |> Enum.map(fn [_, d] -> String.downcase(String.trim_leading(d, "@")) end)
+
+    if d_domains != [] do
+      d_domains
+    else
+      Regex.scan(~r/\bheader\.i=[^\s@;]*@([a-z0-9._-]+)/i, clause)
+      |> Enum.map(fn [_, d] -> String.downcase(d) end)
+    end
+  end
+
+  defp aggregate_mech_verdict(clauses, mech, _from_org) do
+    verdicts =
+      Enum.flat_map(clauses, fn clause ->
+        case extract_verdict(clause, mech) do
+          "none" -> []
+          v -> [v]
+        end
+      end)
+
+    cond do
+      "fail" in verdicts -> "fail"
+      "softfail" in verdicts -> "softfail"
+      "pass" in verdicts -> "pass"
+      first = List.first(verdicts) -> first
+      true -> "none"
+    end
+  end
+
+  defp extract_verdict(clause, mech) do
     case Regex.run(
            ~r/\b#{mech}=(pass|fail|softfail|neutral|temperror|permerror|none)\b/i,
-           combined
+           clause
          ) do
       [_, v] -> String.downcase(v)
       nil -> "none"

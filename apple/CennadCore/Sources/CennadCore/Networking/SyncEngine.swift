@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 
 @MainActor
@@ -146,6 +147,18 @@ public final class SyncEngine {
     private var lastServerSearchQuery: String = ""
     @ObservationIgnored
     private var serverSearchMatchedRows: [MessageListRow] = []
+    @ObservationIgnored
+    private var pendingFollowUpSync: Bool = false
+    @ObservationIgnored
+    private var gapCatchUpTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var draftTasksById: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored
+    private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored
+    private var pathMonitorWasUnsatisfied: Bool = false
+    @ObservationIgnored
+    private var lastForegroundSyncAt: Date = .distantPast
 
     public typealias OnDeviceClassifierHandler = @Sendable (StoredMessage, [CategoryRecord], String?) async throws -> OnDeviceTriageResult
     @ObservationIgnored
@@ -275,7 +288,7 @@ public final class SyncEngine {
         store: MailStore,
         credentials: any CredentialStore = KeychainCredentialStore(),
         serverURLString: String = "https://cennad.wales",
-        urlSession: URLSession = .shared
+        urlSession: URLSession = CennadAPIClient.ephemeralSession
     ) {
         self.store = store
         self.credentials = credentials
@@ -284,11 +297,14 @@ public final class SyncEngine {
         self.authToken = credentials.loadToken(forServer: serverURLString)
         if self.authToken != nil {
             self.currentUser = try? store.loadCachedUser()
+            self.playbook = try? store.loadPlaybook()
+            self.blockingRules = (try? store.loadBlockingRules()) ?? []
             self.hasOlderMessagesOnServer = store.localSetting(forKey: "has_older_on_server") == "1"
         }
         self.contactsAuthorizationState = contactsBridge.authorizationState
         try? store.resetSendingOutboxMessagesToQueued()
         reloadFromLocalStore()
+        startNetworkMonitoring()
 
         self.contactsBridge.onContactsUpdated = { [weak self] in
             self?.handleLocalContactsUpdated()
@@ -318,6 +334,11 @@ public final class SyncEngine {
             try store.saveCurrentUser(boot.user)
             currentUser = boot.user
             playbook = boot.playbook
+            try? store.savePlaybook(boot.playbook)
+            if let rules = boot.blockingRules {
+                blockingRules = rules
+                try? store.saveBlockingRules(rules)
+            }
             try store.saveAccounts(boot.accounts)
             try store.saveCategories(boot.categories)
             if let serverDrafts = boot.drafts {
@@ -325,6 +346,9 @@ public final class SyncEngine {
             }
             if let serverContacts = boot.contacts {
                 try? store.saveKnownContacts(serverContacts)
+            }
+            if let hmacKey = boot.contactHmacKey, !hmacKey.isEmpty {
+                contactHmacKeyBase64 = hmacKey
             }
             if let prefs = boot.preferences {
                 await reconcilePreferencesOnSync(prefs, client: client, token: token)
@@ -344,6 +368,10 @@ public final class SyncEngine {
         } catch {
             isRestoringSession = false
             lastErrorMessage = error.localizedDescription
+            if currentUser != nil {
+                startLiveSocket()
+                triggerOutboxDrain()
+            }
         }
     }
 
@@ -383,6 +411,23 @@ public final class SyncEngine {
         startLiveSocket()
     }
 
+    public func logoutAndRevoke() async throws {
+        if let oldToken = authToken, let client = try? makeClient() {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    try? await client.logoutRemote(token: oldToken)
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(2))
+                }
+                _ = await group.next()
+                group.cancelAll()
+            }
+            authToken = nil
+        }
+        try logout()
+    }
+
     public func logout() throws {
         wsTask?.cancel()
         wsTask = nil
@@ -402,9 +447,28 @@ public final class SyncEngine {
         attemptedSentRehydrateIds.removeAll()
         watermarkSyncTask?.cancel()
         watermarkSyncTask = nil
+        bucketWatermarkTask?.cancel()
+        bucketWatermarkTask = nil
+        gapCatchUpTask?.cancel()
+        gapCatchUpTask = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        pathMonitorWasUnsatisfied = false
+        for (_, task) in draftTasksById {
+            task.cancel()
+        }
+        draftTasksById.removeAll()
+        pendingFollowUpSync = false
         pendingWatermarkUpdates = [:]
         if let oldToken = authToken, let client = try? makeClient() {
             Task { try? await client.logoutRemote(token: oldToken) }
+        }
+        URLCache.shared.removeAllCachedResponses()
+        if let serverURL = URL(string: serverURLString),
+           let cookies = HTTPCookieStorage.shared.cookies(for: serverURL) {
+            for cookie in cookies {
+                HTTPCookieStorage.shared.deleteCookie(cookie)
+            }
         }
         credentials.deleteToken(forServer: serverURLString)
         try store.wipeAllUserData()
@@ -448,7 +512,13 @@ public final class SyncEngine {
 
     public func performFullSync(silent: Bool = false) async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
-        if isFullSyncInFlight { return }
+        if isFullSyncInFlight {
+            pendingFollowUpSync = true
+            return
+        }
+        if wsTask == nil && isAuthenticated {
+            startLiveSocket()
+        }
         let client = try makeClient()
         isFullSyncInFlight = true
         if !silent {
@@ -461,17 +531,31 @@ public final class SyncEngine {
                 isSyncing = false
                 syncStatusMessage = nil
             }
+            if pendingFollowUpSync {
+                pendingFollowUpSync = false
+                if isAuthenticated {
+                    Task { @MainActor [weak self] in
+                        try? await self?.performFullSync(silent: true)
+                    }
+                }
+            }
         }
 
         // 1. Replay offline mutations FIFO before pulling new state
         await replayOfflineOutbox(client: client, token: token)
+        guard isAuthenticated else { return }
         triggerOutboxDrain()
 
-        // 2. Bootstrap user, accounts, categories, and Playbook
+        // 2. Bootstrap user, accounts, categories, rules, and Playbook
         let boot = try await client.bootstrap(token: token)
         try store.saveCurrentUser(boot.user)
         currentUser = boot.user
         playbook = boot.playbook
+        try? store.savePlaybook(boot.playbook)
+        if let rules = boot.blockingRules {
+            blockingRules = rules
+            try? store.saveBlockingRules(rules)
+        }
         try store.saveAccounts(boot.accounts)
         try store.saveCategories(boot.categories)
         if let serverDrafts = boot.drafts {
@@ -707,7 +791,7 @@ public final class SyncEngine {
             reloadFromLocalStore()
             do {
                 let updated = try await client.updateFlags(token: token, messageId: messageId, mode: mode, flags: flags)
-                try? store.upsertMessagesFromWire([updated], newSyncSeq: updated.syncSeq)
+                try? store.upsertMessagesFromWire([updated], newSyncSeq: nil)
                 reloadFromLocalStore()
                 return
             } catch {
@@ -772,8 +856,9 @@ public final class SyncEngine {
                 )
                 if let pb = res.playbook {
                     self.playbook = pb
+                    try? store.savePlaybook(pb)
                 }
-                try? store.upsertMessagesFromWire([res.message], newSyncSeq: res.message.syncSeq)
+                try? store.upsertMessagesFromWire([res.message], newSyncSeq: nil)
                 reloadFromLocalStore()
                 return
             } catch {
@@ -962,7 +1047,7 @@ public final class SyncEngine {
                 if batch.count >= 10 {
                     if let updated = try? await client.submitDeviceTriageVerdicts(token: token, verdicts: batch) {
                         let remaining = await Task.detached(priority: .utility) {
-                            try? storeRef.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                            try? storeRef.upsertMessagesFromWire(updated, newSyncSeq: nil)
                             return (try? storeRef.countMessagesAwaitingOnDeviceTriage()) ?? 0
                         }.value
                         onDeviceTriagePendingCount = remaining
@@ -977,7 +1062,7 @@ public final class SyncEngine {
             if !batch.isEmpty {
                 if let updated = try? await client.submitDeviceTriageVerdicts(token: token, verdicts: batch) {
                     let remaining = await Task.detached(priority: .utility) {
-                        try? storeRef.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                        try? storeRef.upsertMessagesFromWire(updated, newSyncSeq: nil)
                         return (try? storeRef.countMessagesAwaitingOnDeviceTriage()) ?? 0
                     }.value
                     onDeviceTriagePendingCount = remaining
@@ -1491,13 +1576,40 @@ public final class SyncEngine {
                 do {
                     _ = try await client.sendMessage(token: token, payload: next.payload)
                     try? self.store.deleteOutboxMessage(id: next.id)
-                } catch {
+                } catch CennadAPIError.unauthorized {
                     try? self.store.updateOutboxMessageStatus(
                         id: next.id,
-                        status: "failed",
-                        lastError: error.localizedDescription,
+                        status: "queued",
+                        lastError: "Session expired.",
                         incrementAttempt: false
                     )
+                    try? self.logout()
+                    break
+                } catch {
+                    let isTransient: Bool = {
+                        if error is URLError { return true }
+                        if case .serverError(let code, _) = error as? CennadAPIError {
+                            return code >= 500 || code == 429
+                        }
+                        return false
+                    }()
+                    if isTransient {
+                        try? self.store.updateOutboxMessageStatus(
+                            id: next.id,
+                            status: "queued",
+                            lastError: error.localizedDescription,
+                            incrementAttempt: false
+                        )
+                        self.outboxMessages = (try? self.store.listOutboxMessages()) ?? []
+                        break
+                    } else {
+                        try? self.store.updateOutboxMessageStatus(
+                            id: next.id,
+                            status: "failed",
+                            lastError: error.localizedDescription,
+                            incrementAttempt: false
+                        )
+                    }
                 }
                 self.outboxMessages = (try? self.store.listOutboxMessages()) ?? []
             }
@@ -1537,6 +1649,7 @@ public final class SyncEngine {
         }
         if let rules = try? await client.listBlockingRules(token: token) {
             self.blockingRules = rules
+            try? store.saveBlockingRules(rules)
         }
     }
 
@@ -1545,6 +1658,7 @@ public final class SyncEngine {
         let client = try makeClient()
         let rule = try await client.createBlockingRule(token: token, ruleType: ruleType, pattern: pattern, action: action)
         blockingRules.insert(rule, at: 0)
+        try? store.saveBlockingRules(blockingRules)
     }
 
     public func removeBlockingRule(id: String) async throws {
@@ -1552,21 +1666,110 @@ public final class SyncEngine {
         let client = try makeClient()
         try await client.deleteBlockingRule(token: token, ruleId: id)
         blockingRules.removeAll { $0.id == id }
+        try? store.saveBlockingRules(blockingRules)
     }
 
     public func savePlaybook(markdown: String) async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         let client = try makeClient()
-        self.playbook = try await client.updatePlaybook(token: token, markdown: markdown)
+        let updated = try await client.updatePlaybook(token: token, markdown: markdown)
+        self.playbook = updated
+        try? store.savePlaybook(updated)
     }
 
     public func redistillPlaybook() async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         let client = try makeClient()
-        self.playbook = try await client.distillPlaybook(token: token)
+        let updated = try await client.distillPlaybook(token: token)
+        self.playbook = updated
+        try? store.savePlaybook(updated)
     }
 
-    // MARK: - Live WebSocket & Local Queries
+    // MARK: - Live WebSocket, App Lifecycle & Local Queries
+
+    public func restartLiveSocket() {
+        wsTask?.cancel()
+        wsTask = nil
+        startLiveSocket()
+    }
+
+    public func handleAppDidBecomeActive() {
+        guard isAuthenticated else { return }
+        if wsTask == nil {
+            startLiveSocket()
+        }
+        triggerOutboxDrain()
+        let now = Date()
+        if now.timeIntervalSince(lastForegroundSyncAt) >= 15 {
+            lastForegroundSyncAt = now
+            Task { @MainActor [weak self] in
+                try? await self?.performFullSync(silent: true)
+            }
+        }
+    }
+
+    public func handleSystemDidWake() {
+        guard isAuthenticated else { return }
+        restartLiveSocket()
+        triggerOutboxDrain()
+        lastForegroundSyncAt = Date()
+        Task { @MainActor [weak self] in
+            try? await self?.performFullSync(silent: true)
+        }
+    }
+
+    private func startNetworkMonitoring() {
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let status = path.status
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathStatus(status)
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "wales.cennad.network-monitor", qos: .utility))
+        pathMonitor = monitor
+    }
+
+    private func handleNetworkPathStatus(_ status: NWPath.Status) {
+        if status == .satisfied {
+            guard pathMonitorWasUnsatisfied else { return }
+            pathMonitorWasUnsatisfied = false
+            guard isAuthenticated else { return }
+            restartLiveSocket()
+            triggerOutboxDrain()
+            Task { @MainActor [weak self] in
+                try? await self?.performFullSync(silent: true)
+            }
+        } else {
+            pathMonitorWasUnsatisfied = true
+        }
+    }
+
+    private func scheduleGapCatchUpSync() {
+        gapCatchUpTask?.cancel()
+        gapCatchUpTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled, self.isAuthenticated else { return }
+            self.gapCatchUpTask = nil
+            try? await self.performFullSync(silent: true)
+        }
+    }
+
+    private func handleSocketAuthFailure() async {
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        do {
+            _ = try await client.bootstrap(token: token)
+            startLiveSocket()
+        } catch CennadAPIError.unauthorized {
+            try? logout()
+        } catch {
+            try? await Task.sleep(for: .seconds(5))
+            if isAuthenticated {
+                startLiveSocket()
+            }
+        }
+    }
 
     public func startLiveSocket() {
         wsTask?.cancel()
@@ -1574,61 +1777,100 @@ public final class SyncEngine {
               let userId = currentUser?.id,
               let client = try? makeClient() else { return }
 
-        let storeRef = self.store
         wsTask = client.connectLiveChannel(
             token: token,
             userId: userId,
             onReconnect: { [weak self] in
                 Task { @MainActor [weak self] in
-                    try? await self?.performFullSync(silent: true)
+                    guard let self else { return }
+                    self.triggerOutboxDrain()
+                    do {
+                        try await self.performFullSync(silent: true)
+                    } catch CennadAPIError.unauthorized {
+                        try? self.logout()
+                    } catch {}
+                }
+            },
+            onAuthFailure: { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.handleSocketAuthFailure()
                 }
             }
         ) { [weak self] event in
-            switch event {
-            case .mailSynced(let frame):
-                try? storeRef.upsertLiveMessage(frame.message, hydrated: frame.hydrated)
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if frame.message.deletedAt != nil {
-                        self.selectedMessageIds.remove(frame.message.id)
-                        if self._singleSelectedId == frame.message.id {
-                            self._singleSelectedId = nil
-                        }
-                    }
-                    if frame.hydrated != nil || frame.message.id == self.selectedMessageId {
-                        self.hydrationRevision &+= 1
-                    }
-                    self.scheduleCoalescedLocalReload()
-                    if frame.hydrated == nil && frame.message.categorySlug != "quarantine" && frame.message.deletedAt == nil {
-                        let isSelected = (frame.message.id == self.selectedMessageId)
-                        let isRecent: Bool = {
-                            guard let raw = frame.message.internalDate,
-                                  let date = ISO8601DateFormatter().date(from: raw) else {
-                                return true
-                            }
-                            return Date().timeIntervalSince(date) <= 14 * 86_400
-                        }()
-                        if isSelected || isRecent {
-                            await self.ensureMessageHydrated(frame.message.id)
-                        }
-                    }
-                    if frame.message.triageStatus == "awaiting_device_ai" {
-                        await self.runOnDeviceTriageIfNeeded()
-                    }
-                }
+            Task { @MainActor [weak self] in
+                await self?.handleLiveChannelEvent(event)
+            }
+        }
+    }
 
-            case .preferencesUpdated(let prefs):
-                try? storeRef.applySyncedPreferences(prefs)
-                Task { @MainActor [weak self] in
-                    self?.reloadFromLocalStore()
-                }
-
-            case .accountStatusChanged(let evt):
-                try? storeRef.applyAccountStatusEvent(evt)
-                Task { @MainActor [weak self] in
-                    self?.scheduleCoalescedLocalReload()
+    public func handleLiveChannelEvent(_ event: LiveChannelEvent) async {
+        switch event {
+        case .mailSynced(let frame):
+            let hasSyncSeqGap = (try? store.upsertLiveMessage(frame.message, hydrated: frame.hydrated)) ?? false
+            if frame.message.deletedAt != nil {
+                selectedMessageIds.remove(frame.message.id)
+                if _singleSelectedId == frame.message.id {
+                    _singleSelectedId = nil
                 }
             }
+            if frame.hydrated != nil || frame.message.id == selectedMessageId {
+                hydrationRevision &+= 1
+            }
+            scheduleCoalescedLocalReload()
+            if frame.hydrated == nil && frame.message.categorySlug != "quarantine" && frame.message.deletedAt == nil {
+                let isSelected = (frame.message.id == selectedMessageId)
+                let isRecent: Bool = {
+                    guard let raw = frame.message.internalDate,
+                          let date = ISO8601DateFormatter().date(from: raw) else {
+                        return true
+                    }
+                    return Date().timeIntervalSince(date) <= 14 * 86_400
+                }()
+                if isSelected || isRecent {
+                    await ensureMessageHydrated(frame.message.id)
+                }
+            }
+            if hasSyncSeqGap {
+                scheduleGapCatchUpSync()
+            }
+            if frame.message.triageStatus == "awaiting_device_ai" {
+                await runOnDeviceTriageIfNeeded()
+            }
+
+        case .preferencesUpdated(let prefs):
+            try? store.applySyncedPreferences(prefs)
+            reloadFromLocalStore()
+
+        case .accountStatusChanged(let evt):
+            try? store.applyAccountStatusEvent(evt)
+            scheduleCoalescedLocalReload()
+
+        case .draftsUpdated(let evt):
+            try? store.applyLiveDraftEvent(evt)
+            drafts = (try? store.listLocalDrafts()) ?? []
+
+        case .categoriesUpdated(let cats):
+            try? store.saveCategories(cats)
+            reloadFromLocalStore()
+
+        case .accountsUpdated(let evt):
+            try? store.saveAccounts(evt.accounts)
+            if let deletedId = evt.deletedAccountId,
+               selectedMessage?.accountId == deletedId {
+                selectedMessageId = nil
+            }
+            reloadFromLocalStore()
+
+        case .playbookUpdated(let pb):
+            playbook = pb
+            try? store.savePlaybook(pb)
+
+        case .rulesUpdated(let rules):
+            blockingRules = rules
+            try? store.saveBlockingRules(rules)
+
+        case .syncRequired:
+            scheduleGapCatchUpSync()
         }
     }
 
@@ -1721,8 +1963,7 @@ public final class SyncEngine {
             reloadFromLocalStore()
             do {
                 let updated = try await client.moveMessages(token: token, messageIds: ids, destination: destination)
-                let maxSeq = updated.map(\.syncSeq).max()
-                try? store.upsertMessagesFromWire(updated, newSyncSeq: maxSeq)
+                try? store.upsertMessagesFromWire(updated, newSyncSeq: nil)
                 reloadFromLocalStore()
             } catch {
                 try? store.applyLocalMailboxMove(messageIds: ids, destination: destination, queueOffline: true)
@@ -1753,8 +1994,7 @@ public final class SyncEngine {
             reloadFromLocalStore()
             do {
                 let updated = try await client.bulkUpdateFlags(token: token, messageIds: messageIds, mode: mode, flags: flags)
-                let maxSeq = updated.map(\.syncSeq).max()
-                try? store.upsertMessagesFromWire(updated, newSyncSeq: maxSeq)
+                try? store.upsertMessagesFromWire(updated, newSyncSeq: nil)
                 reloadFromLocalStore()
             } catch {
                 try? store.applyLocalBulkFlagUpdate(messageIds: messageIds, mode: mode, flags: flags, queueOffline: true)
@@ -1857,14 +2097,13 @@ public final class SyncEngine {
         }
 
         var wireMessages: [MessageWireDTO] = []
-        var maxSeq: Int64?
         for (id, res) in results {
             if let res {
                 if let pb = res.playbook {
                     self.playbook = pb
+                    try? store.savePlaybook(pb)
                 }
                 wireMessages.append(res.message)
-                maxSeq = max(maxSeq ?? res.message.syncSeq, res.message.syncSeq)
             } else {
                 try? store.applyLocalFeedback(
                     messageId: id,
@@ -1879,7 +2118,7 @@ public final class SyncEngine {
         }
 
         if !wireMessages.isEmpty {
-            try? store.upsertMessagesFromWire(wireMessages, newSyncSeq: maxSeq)
+            try? store.upsertMessagesFromWire(wireMessages, newSyncSeq: nil)
         }
         reloadFromLocalStore()
     }
@@ -1888,13 +2127,16 @@ public final class SyncEngine {
         guard let token = currentToken, let client = try? makeClient() else {
             try? store.saveLocalDraft(draft, queueOffline: true)
             drafts = (try? store.listLocalDrafts()) ?? []
-        outboxMessages = (try? store.listOutboxMessages()) ?? []
+            outboxMessages = (try? store.listOutboxMessages()) ?? []
             return
         }
         try? store.saveLocalDraft(draft, queueOffline: false)
         drafts = (try? store.listLocalDrafts()) ?? []
         outboxMessages = (try? store.listOutboxMessages()) ?? []
-        Task {
+        let prevTask = draftTasksById[draft.id]
+        draftTasksById[draft.id] = Task { @MainActor [weak self] in
+            _ = await prevTask?.value
+            guard let self, !Task.isCancelled else { return }
             do {
                 _ = try await client.upsertDraft(token: token, draft: draft)
             } catch {
@@ -1907,13 +2149,16 @@ public final class SyncEngine {
         guard let token = currentToken, let client = try? makeClient() else {
             try? store.deleteLocalDraft(id: id, queueOffline: true)
             drafts = (try? store.listLocalDrafts()) ?? []
-        outboxMessages = (try? store.listOutboxMessages()) ?? []
+            outboxMessages = (try? store.listOutboxMessages()) ?? []
             return
         }
         try? store.deleteLocalDraft(id: id, queueOffline: false)
         drafts = (try? store.listLocalDrafts()) ?? []
         outboxMessages = (try? store.listOutboxMessages()) ?? []
-        Task {
+        let prevTask = draftTasksById[id]
+        draftTasksById[id] = Task { @MainActor [weak self] in
+            _ = await prevTask?.value
+            guard let self, !Task.isCancelled else { return }
             do {
                 try await client.deleteDraft(token: token, draftId: id)
             } catch {
@@ -2481,7 +2726,7 @@ public final class SyncEngine {
                        let mode = dict["mode"] as? String,
                        let flags = dict["flags"] as? [String] {
                         let updated = try await client.updateFlags(token: token, messageId: item.messageId, mode: mode, flags: flags)
-                        try store.upsertMessagesFromWire([updated], newSyncSeq: updated.syncSeq)
+                        try store.upsertMessagesFromWire([updated], newSyncSeq: nil)
                     }
                 case "bulk_flags":
                     if let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2489,14 +2734,14 @@ public final class SyncEngine {
                        let mode = dict["mode"] as? String,
                        let flags = dict["flags"] as? [String] {
                         let updated = try await client.bulkUpdateFlags(token: token, messageIds: ids, mode: mode, flags: flags)
-                        try store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                        try store.upsertMessagesFromWire(updated, newSyncSeq: nil)
                     }
                 case "move":
                     if let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let ids = dict["message_ids"] as? [String],
                        let dest = dict["destination"] as? String {
                         let updated = try await client.moveMessages(token: token, messageIds: ids, destination: dest)
-                        try store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                        try store.upsertMessagesFromWire(updated, newSyncSeq: nil)
                     }
                 case "feedback":
                     if let dict = try JSONSerialization.jsonObject(with: data) as? [String: String],
@@ -2514,8 +2759,9 @@ public final class SyncEngine {
                         )
                         if let pb = res.playbook {
                             self.playbook = pb
+                            try? store.savePlaybook(pb)
                         }
-                        try store.upsertMessagesFromWire([res.message], newSyncSeq: res.message.syncSeq)
+                        try store.upsertMessagesFromWire([res.message], newSyncSeq: nil)
                     }
                 case "preferences":
                     let synced = try await client.patchPreferencesRaw(token: token, bodyData: data)
@@ -2534,6 +2780,22 @@ public final class SyncEngine {
                     break
                 }
                 try store.removePendingMutation(id: id)
+            } catch CennadAPIError.unauthorized {
+                try? logout()
+                return
+            } catch let apiError as CennadAPIError {
+                switch apiError {
+                case .notFound, .forbidden, .invalidServerURL:
+                    // Permanent 4xx poison pill: drop it so later queued edits can still drain
+                    try? store.removePendingMutation(id: id)
+                    continue
+                case .serverError(let code, _) where (400..<500).contains(code) && code != 429:
+                    try? store.removePendingMutation(id: id)
+                    continue
+                default:
+                    // Transient 5xx / 429: keep queue intact and retry later
+                    return
+                }
             } catch {
                 // Keep remaining queue intact if still offline
                 break

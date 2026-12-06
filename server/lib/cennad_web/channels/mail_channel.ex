@@ -67,5 +67,53 @@ defmodule CennadWeb.MailChannel do
     {:noreply, socket}
   end
 
+  def handle_info({:drafts_updated, payload}, socket) do
+    if payload[:user_id] == socket.assigns.user_id do
+      push(socket, "drafts_updated", payload)
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:categories_updated, payload}, socket) do
+    if payload[:user_id] == socket.assigns.user_id do
+      push(socket, "categories_updated", payload)
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:accounts_updated, payload}, socket) do
+    if payload[:user_id] == socket.assigns.user_id do
+      push(socket, "accounts_updated", payload)
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:playbook_updated, payload}, socket) do
+    if payload[:user_id] == socket.assigns.user_id do
+      push(socket, "playbook_updated", payload)
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:rules_updated, payload}, socket) do
+    if payload[:user_id] == socket.assigns.user_id do
+      push(socket, "rules_updated", payload)
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:sync_required, payload}, socket) do
+    if payload[:user_id] == socket.assigns.user_id do
+      push(socket, "sync_required", payload)
+    end
+
+    {:noreply, socket}
+  end
+
   def handle_info(_other, socket), do: {:noreply, socket}
 end

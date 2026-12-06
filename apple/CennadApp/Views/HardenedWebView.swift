@@ -314,26 +314,82 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
         webView.backgroundColor = .clear
         #endif
 
-        let blockRulesJSON = """
-        [
-          {
-            "trigger": { "url-filter": "^https?://" },
-            "action": { "type": "block" }
-          }
-        ]
-        """
-        WKContentRuleListStore.default()?.compileContentRuleList(
-            forIdentifier: "CennadStrictNetworkBlock",
-            encodedContentRuleList: blockRulesJSON
-        ) { ruleList, _ in
-            if let ruleList {
-                Task { @MainActor in
+        if let cached = CennadRuleListCache.shared.ruleList {
+            config.userContentController.add(cached)
+        } else {
+            CennadRuleListCache.shared.ensureCompiled { ruleList in
+                if let ruleList {
                     webView.configuration.userContentController.add(ruleList)
                 }
             }
         }
 
         return webView
+    }
+
+    func loadLockedDownHTML(_ html: String, into webView: WKWebView) {
+        lastLoadedHTML = html
+        lastReportedHeight = 0
+        if let cached = CennadRuleListCache.shared.ruleList {
+            webView.configuration.userContentController.add(cached)
+            webView.loadHTMLString(html, baseURL: nil)
+        } else {
+            CennadRuleListCache.shared.ensureCompiled { [weak self, weak webView] ruleList in
+                guard let self, let webView else { return }
+                if let ruleList {
+                    webView.configuration.userContentController.add(ruleList)
+                }
+                guard self.lastLoadedHTML == html else { return }
+                webView.loadHTMLString(html, baseURL: nil)
+            }
+        }
+    }
+}
+
+@MainActor
+private final class CennadRuleListCache {
+    static let shared = CennadRuleListCache()
+    private(set) var ruleList: WKContentRuleList?
+    private var isCompiling = false
+    private var pendingCallbacks: [(WKContentRuleList?) -> Void] = []
+
+    private let blockRulesJSON = """
+    [
+      {
+        "trigger": { "url-filter": "^https?://" },
+        "action": { "type": "block" }
+      }
+    ]
+    """
+
+    func ensureCompiled(_ completion: @escaping (WKContentRuleList?) -> Void) {
+        if let ruleList {
+            completion(ruleList)
+            return
+        }
+        pendingCallbacks.append(completion)
+        guard !isCompiling else { return }
+        isCompiling = true
+        guard let store = WKContentRuleListStore.default() else {
+            isCompiling = false
+            let cbs = pendingCallbacks
+            pendingCallbacks = []
+            for cb in cbs { cb(nil) }
+            return
+        }
+        store.compileContentRuleList(
+            forIdentifier: "CennadStrictNetworkBlock",
+            encodedContentRuleList: blockRulesJSON
+        ) { compiled, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.ruleList = compiled
+                self.isCompiling = false
+                let cbs = self.pendingCallbacks
+                self.pendingCallbacks = []
+                for cb in cbs { cb(compiled) }
+            }
+        }
     }
 }
 
@@ -390,9 +446,7 @@ struct PlatformHardenedWebView: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.onHeightChange = onContentHeightChange
         guard context.coordinator.lastLoadedHTML != htmlDocument else { return }
-        context.coordinator.lastLoadedHTML = htmlDocument
-        context.coordinator.lastReportedHeight = 0
-        webView.loadHTMLString(htmlDocument, baseURL: nil)
+        context.coordinator.loadLockedDownHTML(htmlDocument, into: webView)
     }
 }
 #elseif os(iOS)
@@ -440,9 +494,7 @@ struct PlatformHardenedWebView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.onHeightChange = onContentHeightChange
         guard context.coordinator.lastLoadedHTML != htmlDocument else { return }
-        context.coordinator.lastLoadedHTML = htmlDocument
-        context.coordinator.lastReportedHeight = 0
-        webView.loadHTMLString(htmlDocument, baseURL: nil)
+        context.coordinator.loadLockedDownHTML(htmlDocument, into: webView)
     }
 }
 #endif

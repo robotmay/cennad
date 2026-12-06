@@ -22,7 +22,7 @@ public struct InlineImageAttachment: Sendable, Equatable {
 
 public enum HardenedHTMLBuilder {
     public static let strictCSP =
-        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none';"
+        "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none';"
 
     /// Extracts all `data-cennad-proxy-token` values present in sanitized HTML so the client
     /// can fetch them through `/api/v1/proxy/image` on demand.

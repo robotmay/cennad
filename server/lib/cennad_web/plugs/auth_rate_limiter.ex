@@ -1,7 +1,11 @@
 defmodule CennadWeb.Plugs.AuthRateLimiter do
   @moduledoc """
-  Fixed-window ETS rate limiter protecting `/api/v1/auth/*` endpoints from
-  credential stuffing, password brute-forcing, and automated registration abuse.
+  Fixed-window ETS rate limiter protecting `/api/v1/auth/*` and sensitive mutation endpoints
+  from credential stuffing, password brute-forcing, and automated abuse.
+
+  The underlying ETS table is owned by `CennadWeb.Plugs.AuthRateLimiter.Store`, a dedicated
+  supervised `GenServer` in `Cennad.Application` so short-lived Bandit HTTP handler exits
+  can never drop active rate-limit buckets.
   """
   import Plug.Conn
 
@@ -10,6 +14,35 @@ defmodule CennadWeb.Plugs.AuthRateLimiter do
   @default_sensitive_max 45
   @max_ets_entries 50_000
   @window_seconds 60
+
+  defmodule Store do
+    @moduledoc false
+    use GenServer
+
+    @prune_interval_ms 60_000
+
+    def start_link(opts \\ []) do
+      GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+    end
+
+    @impl GenServer
+    def init(_opts) do
+      CennadWeb.Plugs.AuthRateLimiter.create_table_if_missing!()
+      schedule_prune()
+      {:ok, %{}}
+    end
+
+    @impl GenServer
+    def handle_info(:prune, state) do
+      CennadWeb.Plugs.AuthRateLimiter.prune_expired!()
+      schedule_prune()
+      {:noreply, state}
+    end
+
+    defp schedule_prune do
+      Process.send_after(self(), :prune, @prune_interval_ms)
+    end
+  end
 
   def init(opts), do: opts
 
@@ -42,9 +75,30 @@ defmodule CennadWeb.Plugs.AuthRateLimiter do
     # Opportunistically prune expired minute buckets and bound table cardinality
     maybe_prune_old_buckets(now_bucket)
 
-    count = :ets.update_counter(@table, bucket_key, {2, 1}, {bucket_key, 0})
+    ip_or_user_count = :ets.update_counter(@table, bucket_key, {2, 1}, {bucket_key, 0})
 
-    if count > limit do
+    email_count =
+      case conn.params do
+        %{"email" => raw_email}
+        when scope == :auth and is_binary(raw_email) ->
+          if String.ends_with?(conn.request_path, "/auth/login") do
+            norm_email = raw_email |> String.trim() |> String.downcase()
+
+            if norm_email != "" do
+              email_bucket_key = {{:auth_email, norm_email}, now_bucket}
+              :ets.update_counter(@table, email_bucket_key, {2, 1}, {email_bucket_key, 0})
+            else
+              0
+            end
+          else
+            0
+          end
+
+        _ ->
+          0
+      end
+
+    if max(ip_or_user_count, email_count) > limit do
       conn
       |> put_resp_header("retry-after", Integer.to_string(@window_seconds))
       |> put_resp_content_type("application/json")
@@ -72,7 +126,18 @@ defmodule CennadWeb.Plugs.AuthRateLimiter do
     :ok
   end
 
-  defp ensure_table! do
+  @doc false
+  def prune_expired! do
+    if :ets.whereis(@table) != :undefined do
+      now_bucket = div(System.system_time(:second), @window_seconds)
+      maybe_prune_old_buckets(now_bucket)
+    end
+
+    :ok
+  end
+
+  @doc false
+  def create_table_if_missing! do
     case :ets.whereis(@table) do
       :undefined ->
         try do
@@ -90,6 +155,14 @@ defmodule CennadWeb.Plugs.AuthRateLimiter do
       _ ->
         :ok
     end
+  end
+
+  defp ensure_table! do
+    if :ets.whereis(@table) == :undefined do
+      create_table_if_missing!()
+    end
+
+    :ok
   end
 
   defp maybe_prune_old_buckets(now_bucket) do

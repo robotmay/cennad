@@ -12,7 +12,7 @@ defmodule CennadWeb.Endpoint do
   ]
 
   socket "/socket", CennadWeb.UserSocket,
-    websocket: true,
+    websocket: [connect_info: [:x_headers]],
     longpoll: false
 
   socket "/live", Phoenix.LiveView.Socket,

@@ -5,6 +5,9 @@ defmodule Cennad.IMAP.Wire do
   so binary MIME payloads containing `\\r\\n` never corrupt framing.
   """
 
+  @max_literal_bytes 35 * 1024 * 1024
+  @max_sequence_expansion 10_000
+
   @type frame ::
           {:continuation, String.t()}
           | {:tagged, String.t(), :ok | :no | :bad, String.t()}
@@ -77,12 +80,17 @@ defmodule Cennad.IMAP.Wire do
   @doc """
   Extracts strictly the next single complete IMAP response frame from `buffer`,
   leaving all subsequent responses intact in `rest_buffer`.
+  @doc """
+  Extracts one complete IMAP frame (`extract_next_frame/1`), returning
+  `{:error, :imap_frame_too_large}` if a literal length header exceeds the safety cap.
   """
-  @spec extract_next_frame(binary()) :: {:ok, frame(), binary()} | :incomplete
+  @spec extract_next_frame(binary()) ::
+          {:ok, frame(), binary()} | :incomplete | {:error, :imap_frame_too_large}
   def extract_next_frame(buffer) when is_binary(buffer) do
     case take_complete_record(buffer, []) do
       {:ok, segments, rest} -> {:ok, parse_record(segments), rest}
       :incomplete -> :incomplete
+      {:error, :imap_frame_too_large} -> {:error, :imap_frame_too_large}
     end
   end
 
@@ -94,6 +102,9 @@ defmodule Cennad.IMAP.Wire do
 
       :incomplete ->
         {Enum.reverse(acc), buffer}
+
+      {:error, :imap_frame_too_large} ->
+        {Enum.reverse(acc), <<>>}
     end
   end
 
@@ -103,6 +114,9 @@ defmodule Cennad.IMAP.Wire do
     case :binary.split(buffer, "\r\n") do
       [line, after_crlf] ->
         case trailing_literal_size(line) do
+          {:literal, _prefix_without_brace, byte_count} when byte_count > @max_literal_bytes ->
+            {:error, :imap_frame_too_large}
+
           {:literal, prefix_without_brace, byte_count} ->
             if byte_size(after_crlf) >= byte_count do
               <<literal_bytes::binary-size(byte_count), remainder::binary>> = after_crlf
@@ -121,7 +135,11 @@ defmodule Cennad.IMAP.Wire do
         end
 
       [_incomplete_line] ->
-        :incomplete
+        if byte_size(buffer) > @max_literal_bytes do
+          {:error, :imap_frame_too_large}
+        else
+          :incomplete
+        end
     end
   end
 
@@ -277,29 +295,45 @@ defmodule Cennad.IMAP.Wire do
   end
 
   @doc """
-  Expands an IMAP UID sequence set string (e.g. `"10,12:14,18"`) into a flat list of integer UIDs.
+  Expands an IMAP UID sequence set string (e.g. `"10,12:14,18"`) into a flat list of integer UIDs,
+  strictly bounded at #{@max_sequence_expansion} UIDs so a malicious range cannot exhaust BEAM memory.
   """
   @spec expand_uid_sequence_set(String.t()) :: [pos_integer()]
   def expand_uid_sequence_set(seq_str) when is_binary(seq_str) do
     seq_str
     |> String.split(",", trim: true)
-    |> Enum.flat_map(fn part ->
-      case String.split(part, ":", parts: 2) do
-        [a_str, b_str] ->
-          with {a, ""} <- Integer.parse(a_str),
-               {b, ""} <- Integer.parse(b_str) do
-            if a <= b, do: Enum.to_list(a..b), else: Enum.to_list(b..a)
-          else
-            _ -> []
-          end
+    |> Enum.reduce_while({[], @max_sequence_expansion}, fn
+      _part, {acc, 0} ->
+        {:halt, {acc, 0}}
 
-        [a_str] ->
-          case Integer.parse(a_str) do
-            {a, ""} -> [a]
-            _ -> []
-          end
-      end
+      part, {acc, remaining} ->
+        expanded = expand_single_seq_part(part, remaining)
+        count = length(expanded)
+        {:cont, {Enum.reverse(expanded, acc), max(0, remaining - count)}}
     end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  defp expand_single_seq_part(part, remaining) do
+    case String.split(part, ":", parts: 2) do
+      [a_str, b_str] ->
+        with {a, ""} <- Integer.parse(a_str),
+             {b, ""} <- Integer.parse(b_str),
+             true <- a > 0 and b > 0 do
+          lo = min(a, b)
+          hi = min(max(a, b), lo + remaining - 1)
+          if hi >= lo, do: Enum.to_list(lo..hi), else: []
+        else
+          _ -> []
+        end
+
+      [a_str] ->
+        case Integer.parse(a_str) do
+          {a, ""} when a > 0 and remaining > 0 -> [a]
+          _ -> []
+        end
+    end
   end
 
   # Parses FETCH attribute key-value pairs across text and literal segments.

@@ -162,10 +162,18 @@ defmodule CennadWeb.FullPipelineAndDataSafetyIntegrationTest do
     refute Map.has_key?(acc_resp["account"], "encrypted_credentials")
     refute Map.has_key?(acc_resp["account"], "password")
 
-    {:ok, alice_ws} = Phoenix.ChannelTest.connect(UserSocket, %{"token" => alice_token})
+    {:ok, alice_ws} =
+      Phoenix.ChannelTest.connect(UserSocket, %{},
+        connect_info: %{x_headers: [{"x-cennad-token", alice_token}]}
+      )
+
     {:ok, _, _alice_chan} = subscribe_and_join(alice_ws, MailChannel, "user:#{alice_id}")
 
-    {:ok, bob_ws} = Phoenix.ChannelTest.connect(UserSocket, %{"token" => bob_token})
+    {:ok, bob_ws} =
+      Phoenix.ChannelTest.connect(UserSocket, %{},
+        connect_info: %{x_headers: [{"x-cennad-token", bob_token}]}
+      )
+
     {:ok, _, _bob_chan} = subscribe_and_join(bob_ws, MailChannel, "user:#{bob_id}")
 
     # Start Alice's isolated OTP runtime wired to Ingest with our test AI plug

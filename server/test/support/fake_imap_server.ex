@@ -18,6 +18,9 @@ defmodule Cennad.FakeImapServer do
   def set_password(server, new_password),
     do: GenServer.call(server, {:set_password, new_password})
 
+  def set_uid_validity(server, uid_validity) when is_integer(uid_validity),
+    do: GenServer.call(server, {:set_uid_validity, uid_validity})
+
   def drop_idle_clients(server), do: GenServer.call(server, :drop_idle_clients)
 
   def push_new_message(server, mailbox, uid, raw_rfc5322, flags \\ []) do
@@ -87,6 +90,10 @@ defmodule Cennad.FakeImapServer do
 
   def handle_call({:set_password, new_pass}, _from, state) do
     {:reply, :ok, %{state | expected_pass: new_pass}}
+  end
+
+  def handle_call({:set_uid_validity, uid_validity}, _from, state) do
+    {:reply, :ok, %{state | uid_validity: uid_validity}}
   end
 
   def handle_call(:drop_idle_clients, _from, state) do

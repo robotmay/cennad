@@ -114,6 +114,8 @@ defmodule Cennad.AI.OpenAICompatible do
     end
   end
 
+  @max_llm_response_bytes 2 * 1024 * 1024
+
   defp post_json(path, payload, config) do
     base_url =
       (non_empty(Map.get(config, :base_url)) || @default_base_url)
@@ -153,52 +155,107 @@ defmodule Cennad.AI.OpenAICompatible do
         {:error, :unsafe_llm_endpoint}
 
       true ->
-        {target_url, connect_opts, host_headers} =
-          case resolver_opts do
-            {:ok, %{uri: uri, host: host, pinned_ip: pinned_ip}} ->
-              ip_host = format_pinned_ip(pinned_ip)
-              {URI.to_string(%{uri | host: ip_host}), [hostname: host], [{"host", host}]}
-
-            :skip ->
-              {base_url <> path, [], []}
-          end
-
         headers =
-          host_headers ++
+          [{"content-type", "application/json"}] ++
             if is_binary(api_key) and api_key != "" do
               [{"authorization", "Bearer #{api_key}"}]
             else
               []
             end
 
-        req_opts =
-          [
-            url: target_url,
-            json: payload,
-            headers: headers,
-            redirect: false,
-            receive_timeout: 25_000,
-            retry: if(has_test_plug?, do: false, else: :transient),
-            max_retries: if(has_test_plug?, do: 0, else: 3)
-          ]
-          |> then(fn opts ->
-            if connect_opts != [],
-              do: Keyword.put(opts, :connect_options, connect_opts),
-              else: opts
-          end)
-          |> Kernel.++(extra_req_opts)
+        case resolver_opts do
+          {:ok, target} ->
+            with {:ok, json_body} <- Jason.encode(payload) do
+              post_pinned_with_retry(target, headers, json_body, 3)
+            else
+              _ -> {:error, :invalid_ai_payload}
+            end
 
-        case Req.post(req_opts) do
-          {:ok, %Req.Response{status: status, body: body}}
-          when status in 200..299 and is_map(body) ->
-            {:ok, body}
+          :skip ->
+            collector = fn {:data, chunk}, {req, resp} ->
+              prev = Req.Response.get_private(resp, :acc_bytes, <<>>)
 
-          {:ok, %Req.Response{status: status, body: body}} ->
-            {:error, {:ai_http_error, status, body}}
+              if byte_size(prev) + byte_size(chunk) > @max_llm_response_bytes do
+                {:halt, {req, Req.Response.put_private(resp, :too_large, true)}}
+              else
+                {:cont, {req, Req.Response.put_private(resp, :acc_bytes, prev <> chunk)}}
+              end
+            end
 
-          {:error, reason} ->
-            {:error, {:ai_transport_error, reason}}
+            req_opts =
+              [
+                url: base_url <> path,
+                json: payload,
+                headers: headers,
+                redirect: false,
+                compressed: false,
+                decode_body: false,
+                receive_timeout: 25_000,
+                retry: if(has_test_plug?, do: false, else: :transient),
+                max_retries: if(has_test_plug?, do: 0, else: 3),
+                into: collector
+              ] ++ extra_req_opts
+
+            case Req.post(req_opts) do
+              {:ok, %Req.Response{} = resp} ->
+                if Req.Response.get_private(resp, :too_large, false) do
+                  {:error, {:ai_transport_error, :response_too_large}}
+                else
+                  raw = Req.Response.get_private(resp, :acc_bytes, <<>>)
+                  decoded = if(raw != "", do: Jason.decode(raw), else: {:ok, resp.body})
+
+                  case {resp.status, decoded} do
+                    {status, {:ok, body}} when status in 200..299 and is_map(body) ->
+                      {:ok, body}
+
+                    {status, {:ok, body}} ->
+                      {:error, {:ai_http_error, status, body}}
+
+                    {status, _} ->
+                      {:error, {:ai_http_error, status, resp.body}}
+                  end
+                end
+
+              {:error, reason} ->
+                {:error, {:ai_transport_error, reason}}
+            end
         end
+    end
+  end
+
+  defp post_pinned_with_retry(target, headers, json_body, attempts_left) do
+    case Cennad.HTTP.PinnedClient.request(:post, target,
+           headers: headers,
+           body: json_body,
+           max_bytes: @max_llm_response_bytes,
+           receive_timeout: 25_000
+         ) do
+      {:ok, %{status: status, body: raw}} when status in 200..299 ->
+        case Jason.decode(raw) do
+          {:ok, body} when is_map(body) -> {:ok, body}
+          _ -> {:error, {:invalid_chat_response, :invalid_json}}
+        end
+
+      {:ok, %{status: status, body: raw}} ->
+        if status in [408, 429, 500, 502, 503, 504] and attempts_left > 1 do
+          Process.sleep(300)
+          post_pinned_with_retry(target, headers, json_body, attempts_left - 1)
+        else
+          parsed =
+            case Jason.decode(raw) do
+              {:ok, m} -> m
+              _ -> raw
+            end
+
+          {:error, {:ai_http_error, status, parsed}}
+        end
+
+      {:error, reason} when reason in [:timeout, :closed] and attempts_left > 1 ->
+        Process.sleep(300)
+        post_pinned_with_retry(target, headers, json_body, attempts_left - 1)
+
+      {:error, reason} ->
+        {:error, {:ai_transport_error, reason}}
     end
   end
 
@@ -216,9 +273,6 @@ defmodule Cennad.AI.OpenAICompatible do
       payload
     end
   end
-
-  defp format_pinned_ip({_, _, _, _} = v4), do: :inet.ntoa(v4) |> to_string()
-  defp format_pinned_ip(v6), do: "[#{:inet.ntoa(v6)}]"
 
   defp non_empty(val) when is_binary(val) do
     trimmed = String.trim(val)

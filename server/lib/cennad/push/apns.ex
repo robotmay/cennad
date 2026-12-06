@@ -67,38 +67,44 @@ defmodule Cennad.Push.APNs do
   end
 
   defp dispatch_single(token_record, msg, notify_policy, unread_count, jwt, cfg) do
-    device_hex = token_record.apns_token
-    url = "#{cfg.endpoint}/3/device/#{device_hex}"
+    device_hex = (token_record.apns_token || "") |> String.trim() |> String.downcase()
 
-    {push_type, priority, payload} =
-      build_payload(msg, notify_policy, unread_count, cfg.server_url)
+    if not Accounts.valid_apns_token?(device_hex) do
+      Accounts.clear_apns_token_by_token_id(token_record.id)
+      false
+    else
+      url = "#{cfg.endpoint}/3/device/#{device_hex}"
 
-    headers = [
-      {"authorization", "bearer #{jwt}"},
-      {"apns-topic", cfg.topic},
-      {"apns-push-type", push_type},
-      {"apns-priority", priority}
-    ]
+      {push_type, priority, payload} =
+        build_payload(msg, notify_policy, unread_count, cfg.server_url)
 
-    req_opts =
-      [
-        url: url,
-        json: payload,
-        headers: headers,
-        receive_timeout: 10_000,
-        retry: false
-      ] ++ cfg.req_options
+      headers = [
+        {"authorization", "bearer #{jwt}"},
+        {"apns-topic", cfg.topic},
+        {"apns-push-type", push_type},
+        {"apns-priority", priority}
+      ]
 
-    case Req.post(req_opts) do
-      {:ok, %Req.Response{status: 200}} ->
-        true
+      req_opts =
+        [
+          url: url,
+          json: payload,
+          headers: headers,
+          receive_timeout: 10_000,
+          retry: false
+        ] ++ cfg.req_options
 
-      {:ok, %Req.Response{status: 410}} ->
-        Accounts.clear_apns_token_by_token_id(token_record.id)
-        false
+      case Req.post(req_opts) do
+        {:ok, %Req.Response{status: 200}} ->
+          true
 
-      _ ->
-        false
+        {:ok, %Req.Response{status: 410}} ->
+          Accounts.clear_apns_token_by_token_id(token_record.id)
+          false
+
+        _ ->
+          false
+      end
     end
   end
 
@@ -139,12 +145,17 @@ defmodule Cennad.Push.APNs do
   end
 
   defp count_unread_inbox(user_id) do
-    from(m in Message,
-      where:
-        is_nil(m.deleted_at) and m.mailbox == "INBOX" and
-          fragment("NOT ('\\\\Seen' = ANY(?))", m.flags)
-    )
-    |> Repo.aggregate(:count, :id, user_id: user_id)
+    {:ok, count} =
+      Repo.with_tenant(user_id, fn ->
+        from(m in Message,
+          where:
+            is_nil(m.deleted_at) and m.mailbox == "INBOX" and
+              fragment("NOT ('\\\\Seen' = ANY(?))", m.flags)
+        )
+        |> Repo.aggregate(:count, :id, user_id: user_id)
+      end)
+
+    count || 0
   end
 
   defp resolve_config(opts) do

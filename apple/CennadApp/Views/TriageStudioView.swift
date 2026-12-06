@@ -425,6 +425,7 @@ private struct CategoryEditorDetailPane: View {
 private struct PlaybookEditorDetailPane: View {
     @Bindable var engine: SyncEngine
     @State private var draft: String = ""
+    @State private var lastSyncedText: String = ""
     @State private var busy: Bool = false
     @State private var statusBanner: String?
 
@@ -468,6 +469,7 @@ private struct PlaybookEditorDetailPane: View {
                         do {
                             try await engine.redistillPlaybook()
                             draft = engine.playbook?.markdown ?? ""
+                            lastSyncedText = draft
                             statusBanner = "Sorting guide updated."
                         } catch {
                             statusBanner = error.localizedDescription
@@ -491,6 +493,7 @@ private struct PlaybookEditorDetailPane: View {
                         defer { busy = false }
                         do {
                             try await engine.savePlaybook(markdown: draft)
+                            lastSyncedText = draft
                             statusBanner = "Sorting guide saved."
                         } catch {
                             statusBanner = error.localizedDescription
@@ -504,7 +507,16 @@ private struct PlaybookEditorDetailPane: View {
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
-            draft = engine.playbook?.markdown ?? ""
+            let text = engine.playbook?.markdown ?? ""
+            draft = text
+            lastSyncedText = text
+        }
+        .onChange(of: engine.playbook?.version) { _, _ in
+            if draft == lastSyncedText {
+                let text = engine.playbook?.markdown ?? ""
+                draft = text
+                lastSyncedText = text
+            }
         }
     }
 }

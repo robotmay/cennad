@@ -5,9 +5,9 @@ defmodule CennadWeb.ApiController do
   `conn.assigns.user_id`.
   """
   use CennadWeb, :controller
-  import Ecto.Query, only: [from: 2]
+  require Logger
 
-  alias Cennad.{Accounts, Ingest, Mail, Privacy, Repo, Runtime, SMTP, Triage}
+  alias Cennad.{Accounts, Ingest, Mail, Privacy, Runtime, SMTP, Triage}
   alias Cennad.Mail.Message
   alias Cennad.Privacy.ImageProxy
 
@@ -151,8 +151,14 @@ defmodule CennadWeb.ApiController do
     case bearer_token(conn) do
       token when is_binary(token) ->
         case Accounts.update_apns_token(token, apns_token, params["device_name"]) do
-          :ok -> json(conn, %{status: "registered"})
-          {:error, _} -> conn |> put_status(:not_found) |> json(%{error: "session_not_found"})
+          :ok ->
+            json(conn, %{status: "registered"})
+
+          {:error, :invalid_apns_token} ->
+            conn |> put_status(:unprocessable_entity) |> json(%{error: "invalid_apns_token"})
+
+          {:error, _} ->
+            conn |> put_status(:not_found) |> json(%{error: "session_not_found"})
         end
 
       _ ->
@@ -177,6 +183,7 @@ defmodule CennadWeb.ApiController do
     preferences = Accounts.get_preferences(user_id)
     drafts = Mail.list_compose_drafts(user_id) |> Enum.map(&serialize_draft/1)
     contacts = Mail.list_trusted_contact_addresses(user_id)
+    blocking_rules = Privacy.list_blocking_rules(user_id) |> Enum.map(&serialize_rule/1)
 
     json(conn, %{
       user: %{id: user.id, email: user.email, sync_seq: user.next_sync_seq},
@@ -186,6 +193,7 @@ defmodule CennadWeb.ApiController do
       preferences: preferences,
       drafts: drafts,
       contacts: contacts,
+      blocking_rules: blocking_rules,
       contact_hmac_key: Base.encode64(Cennad.Vault.device_contact_hmac_key(user_id))
     })
   end
@@ -202,7 +210,7 @@ defmodule CennadWeb.ApiController do
     fresh_user = Accounts.get_user(user_id)
 
     if since_seq == 0 and (initial_limit != nil or window_days != nil) do
-      eff_limit = min(initial_limit || 500, 500)
+      eff_limit = min(initial_limit || 500, 2_000)
 
       {window_msgs, has_older} =
         Mail.list_initial_window(user_id, limit: eff_limit, window_days: window_days)
@@ -390,6 +398,8 @@ defmodule CennadWeb.ApiController do
                 )
             end
 
+            broadcast_accounts_updated(user_id)
+
             conn
             |> put_status(:created)
             |> json(%{account: serialize_account(account)})
@@ -516,6 +526,7 @@ defmodule CennadWeb.ApiController do
                   )
               end
 
+              broadcast_accounts_updated(user_id)
               json(conn, %{account: serialize_account(updated)})
 
             {:error, cs} ->
@@ -536,6 +547,7 @@ defmodule CennadWeb.ApiController do
     with {:ok, _} <- Ecto.UUID.cast(account_id),
          :ok <- Runtime.stop_account(user_id, account_id),
          :ok <- Mail.delete_mail_account(user_id, account_id) do
+      broadcast_accounts_updated(user_id, account_id)
       send_resp(conn, 204, "")
     else
       _ ->
@@ -563,6 +575,7 @@ defmodule CennadWeb.ApiController do
 
     with {:ok, _} <- Ecto.UUID.cast(account_id),
          {:ok, account} <- Mail.set_account_backfill_state(user_id, account_id, "dismissed", 0) do
+      broadcast_accounts_updated(user_id)
       json(conn, %{account: serialize_account(account)})
     else
       _ ->
@@ -591,6 +604,7 @@ defmodule CennadWeb.ApiController do
 
     case Mail.create_category(user_id, attrs) do
       {:ok, cat} ->
+        broadcast_categories_updated(user_id)
         conn |> put_status(:created) |> json(%{category: serialize_category(cat)})
 
       {:error, cs} ->
@@ -611,6 +625,7 @@ defmodule CennadWeb.ApiController do
 
     with {:ok, _} <- Ecto.UUID.cast(cat_id),
          {:ok, cat} <- Mail.update_category(user_id, cat_id, attrs) do
+      broadcast_categories_updated(user_id)
       json(conn, %{category: serialize_category(cat)})
     else
       {:error, %Ecto.Changeset{} = cs} ->
@@ -626,6 +641,8 @@ defmodule CennadWeb.ApiController do
 
     with {:ok, _} <- Ecto.UUID.cast(cat_id),
          :ok <- Mail.delete_category(user_id, cat_id) do
+      broadcast_categories_updated(user_id)
+      broadcast_sync_required(user_id, "category_deleted")
       send_resp(conn, 204, "")
     else
       {:error, :system_category} ->
@@ -664,7 +681,7 @@ defmodule CennadWeb.ApiController do
              msg_id when is_binary(msg_id) <- item["message_id"],
              {:ok, _} <- Ecto.UUID.cast(msg_id),
              %Message{} = msg when msg.triage_status != "manual" <-
-               Repo.get(Message, msg_id, user_id: user_id) do
+               Mail.get_message(user_id, msg_id) do
           slug =
             item["category_slug"]
             |> to_string()
@@ -712,7 +729,8 @@ defmodule CennadWeb.ApiController do
             sending_esp: prov_map["sending_esp"],
             is_bulk_or_automated: prov_map["is_bulk_or_automated"] == true,
             return_path_aligned: Map.get(prov_map, "return_path_aligned", true),
-            unsubscribe: msg.unsubscribe_info || %{}
+            unsubscribe: msg.unsubscribe_info || %{},
+            prompt_manipulation_signals: List.wrap(prov_map["prompt_manipulation_signals"] || [])
           }
 
           clamped =
@@ -721,7 +739,7 @@ defmodule CennadWeb.ApiController do
               categories_list,
               clamp_env,
               clamp_prov,
-              %{disguised_links: []},
+              %{disguised_links: prov_map["disguised_links"] || []},
               %{
                 category_slug: slug,
                 priority: raw_prio,
@@ -729,27 +747,20 @@ defmodule CennadWeb.ApiController do
                 model_used: model_used,
                 reasoning: reasoning
               },
-              internal_date: msg.internal_date
+              internal_date: msg.internal_date,
+              manipulation_signals: clamp_prov.prompt_manipulation_signals
             )
 
           target_cat = Map.get(categories_by_id, clamped.category_id) || fallback_cat
 
           {:ok, updated} =
-            Mail.upsert_message_metadata(user_id, %{
-              account_id: msg.account_id,
-              mailbox: msg.mailbox,
-              uid: msg.uid,
-              uid_validity: msg.uid_validity,
+            Mail.update_message_by_id(user_id, msg.id, %{
               category_id: target_cat && target_cat.id,
-              flags: msg.flags,
-              encrypted_envelope: msg.encrypted_envelope,
               priority: clamped.priority,
               spam_score: clamped.spam_score,
               triage_status: "triaged",
               ai_model: clamped.ai_model,
-              ai_reasoning_encrypted: clamped.reasoning,
-              provenance: msg.provenance,
-              tracker_count: msg.tracker_count
+              ai_reasoning_encrypted: clamped.reasoning
             })
 
           acct = Map.get(accounts_by_id, msg.account_id)
@@ -817,40 +828,7 @@ defmodule CennadWeb.ApiController do
     all_non_manual? = params["scope"] == "all_non_manual"
     seven_days_ago = DateTime.add(DateTime.utc_now(), -7 * 86_400, :second)
 
-    base_query =
-      from(m in Message,
-        where:
-          m.mailbox == "INBOX" and is_nil(m.deleted_at) and
-            m.triage_status != "manual",
-        order_by: [desc: m.internal_date, desc: m.uid],
-        limit: 2_000
-      )
-
-    query =
-      if all_non_manual? do
-        base_query
-      else
-        from(m in base_query,
-          where:
-            m.triage_status in [
-              "skipped_age_cap",
-              "pending",
-              "search_discovered",
-              "awaiting_device_ai"
-            ] or
-              m.ai_model in [
-                "backfill_cap",
-                "local_heuristics",
-                "pending_on_device",
-                "unconfigured"
-              ] or
-              (m.ai_model == "apple_foundation_models" and m.priority == "urgent") or
-              (m.priority == "urgent" and m.internal_date < ^seven_days_ago) or
-              is_nil(m.ai_model)
-        )
-      end
-
-    messages = Repo.all(query, user_id: user_id)
+    messages = Mail.list_requeue_candidates(user_id, all_non_manual?)
 
     queued_count =
       Enum.reduce(messages, 0, fn msg, acc ->
@@ -865,27 +843,22 @@ defmodule CennadWeb.ApiController do
             do: "normal",
             else: msg.priority || "normal"
 
-        case Mail.upsert_message_metadata(user_id, %{
-               account_id: msg.account_id,
-               mailbox: msg.mailbox,
-               uid: msg.uid,
-               uid_validity: msg.uid_validity,
+        case Mail.update_message_by_id(user_id, msg.id, %{
                category_id: cat && cat.id,
-               flags: msg.flags,
-               encrypted_envelope: msg.encrypted_envelope,
                priority: effective_prio,
-               spam_score: msg.spam_score,
                triage_status: "awaiting_device_ai",
                ai_model: "pending_on_device",
                ai_reasoning_encrypted:
-                 "Queued for on-device Apple Intelligence re-sorting (local rules applied)",
-               provenance: msg.provenance,
-               tracker_count: msg.tracker_count
+                 "Queued for on-device Apple Intelligence re-sorting (local rules applied)"
              }) do
           {:ok, _} -> acc + 1
           _ -> acc
         end
       end)
+
+    if queued_count > 0 do
+      broadcast_sync_required(user_id, "device_triage_requeued")
+    end
 
     json(conn, %{queued: queued_count})
   end
@@ -897,7 +870,7 @@ defmodule CennadWeb.ApiController do
       conn |> put_status(:bad_request) |> json(%{error: "invalid_part_id"})
     else
       with {:ok, _} <- Ecto.UUID.cast(msg_id),
-           %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
+           %Message{} = msg <- Mail.get_message(user_id, msg_id),
            {:ok, raw_part} when is_binary(raw_part) <-
              fetch_part_with_self_heal(user_id, msg, part_id) do
         if byte_size(raw_part) > 26_214_400 do
@@ -925,9 +898,11 @@ defmodule CennadWeb.ApiController do
       conn |> put_status(:unprocessable_entity) |> json(%{error: "invalid_imap_flag"})
     else
       with {:ok, _} <- Ecto.UUID.cast(msg_id),
-           %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
-           {:ok, :ok} <-
-             Runtime.store_flags(user_id, msg.account_id, msg.mailbox, [msg.uid], mode, flags) do
+           %Message{} = msg <- Mail.get_message(user_id, msg_id) do
+        if msg.uid > 0 do
+          _ = Runtime.store_flags(user_id, msg.account_id, msg.mailbox, [msg.uid], mode, flags)
+        end
+
         new_flags =
           case mode do
             :add -> Enum.uniq(msg.flags ++ flags)
@@ -935,23 +910,7 @@ defmodule CennadWeb.ApiController do
             :set -> flags
           end
 
-        {:ok, updated} =
-          Mail.upsert_message_metadata(user_id, %{
-            account_id: msg.account_id,
-            mailbox: msg.mailbox,
-            uid: msg.uid,
-            uid_validity: msg.uid_validity,
-            category_id: msg.category_id,
-            flags: new_flags,
-            encrypted_envelope: msg.encrypted_envelope,
-            priority: msg.priority,
-            spam_score: msg.spam_score,
-            triage_status: msg.triage_status,
-            ai_model: msg.ai_model,
-            ai_reasoning_encrypted: msg.ai_reasoning_encrypted,
-            provenance: msg.provenance,
-            tracker_count: msg.tracker_count
-          })
+        {:ok, updated} = Mail.update_message_by_id(user_id, msg.id, %{flags: new_flags})
 
         categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
         serialized = Ingest.serialize_message_metadata(updated, categories_map)
@@ -972,10 +931,11 @@ defmodule CennadWeb.ApiController do
       params["category_slug"] || if(verdict == "junk", do: "quarantine", else: "personal")
 
     with {:ok, _} <- Ecto.UUID.cast(msg_id),
-         %Message{} = msg <- Repo.get(Message, msg_id, user_id: user_id),
+         %Message{} = msg <- Mail.get_message(user_id, msg_id),
          %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, msg.account_id),
          junk_box = account.junk_mailbox || "Junk",
          target_mailbox = feedback_target_mailbox(verdict, msg.mailbox, junk_box),
+         prev_playbook = Mail.latest_playbook(user_id),
          {:ok, updated} <-
            Triage.record_feedback(user_id, msg, verdict, target_slug,
              ai_config: %{},
@@ -999,6 +959,10 @@ defmodule CennadWeb.ApiController do
       serialized = Ingest.serialize_message_metadata(updated, categories_map)
       broadcast_mail_synced(user_id, [serialized])
 
+      if playbook && (is_nil(prev_playbook) or playbook.version != prev_playbook.version) do
+        broadcast_playbook_updated(user_id, playbook)
+      end
+
       json(conn, %{
         message: serialized,
         playbook: serialize_playbook(playbook)
@@ -1017,28 +981,14 @@ defmodule CennadWeb.ApiController do
 
     with {:ok, _} <- Ecto.UUID.cast(msg_id),
          %Message{unsubscribe_info: %{"url" => url, "one_click" => true}} <-
-           Repo.get(Message, msg_id, user_id: user_id),
-         {:ok, %{uri: uri, host: host, pinned_ip: pinned_ip}} <-
-           ImageProxy.resolve_validated_public_target(url, validate_opts),
-         target_url =
-           if(Keyword.get(extra_req_opts, :plug) != nil,
-             do: url,
-             else: URI.to_string(%{uri | host: format_pinned_ip(pinned_ip)})
-           ),
-         req_opts =
-           [
-             body: "List-Unsubscribe=One-Click",
-             connect_options: [hostname: host],
-             headers: [
-               {"host", host},
-               {"content-type", "application/x-www-form-urlencoded"}
-             ],
-             receive_timeout: 10_000,
-             redirect: false
-           ] ++ extra_req_opts,
-         {:ok, %Req.Response{status: status}} when status in 200..299 <-
-           Req.post(target_url, req_opts) do
-      json(conn, %{status: "unsubscribed"})
+           Mail.get_message(user_id, msg_id),
+         {:ok, target} <- ImageProxy.resolve_validated_public_target(url, validate_opts),
+         {:ok, status} <- perform_one_click_unsubscribe(url, target, extra_req_opts) do
+      if status in 200..299 do
+        json(conn, %{status: "unsubscribed"})
+      else
+        conn |> put_status(:bad_gateway) |> json(%{error: "unsubscribe_failed"})
+      end
     else
       %Message{} ->
         conn |> put_status(:unprocessable_entity) |> json(%{error: "one_click_not_supported"})
@@ -1048,6 +998,35 @@ defmodule CennadWeb.ApiController do
 
       _ ->
         conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  defp perform_one_click_unsubscribe(url, target, extra_req_opts) do
+    if Keyword.get(extra_req_opts, :plug) != nil do
+      req_opts =
+        [
+          url: url,
+          body: "List-Unsubscribe=One-Click",
+          headers: [{"content-type", "application/x-www-form-urlencoded"}],
+          receive_timeout: 10_000,
+          redirect: false,
+          compressed: false
+        ] ++ extra_req_opts
+
+      case Req.post(req_opts) do
+        {:ok, %Req.Response{status: status}} -> {:ok, status}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      case Cennad.HTTP.PinnedClient.request(:post, target,
+             body: "List-Unsubscribe=One-Click",
+             headers: [{"content-type", "application/x-www-form-urlencoded"}],
+             max_bytes: 65_536,
+             receive_timeout: 10_000
+           ) do
+        {:ok, %{status: status}} -> {:ok, status}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 
@@ -1064,8 +1043,27 @@ defmodule CennadWeb.ApiController do
         |> put_status(:unprocessable_entity)
         |> json(%{error: "Selected sender address is not configured for this account."})
 
+      {:error, :recipients_required} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "recipients_required"})
+
+      {:error, :invalid_recipient_address} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "invalid_recipient_address"})
+
+      {:error, :invalid_attachment_base64} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "invalid_attachment_base64"})
+
       {:error, reason} ->
-        conn |> put_status(:unprocessable_entity) |> json(%{error: inspect(reason)})
+        Logger.warning("SMTP send failed account_id=#{account_id} reason=#{inspect(reason)}")
+
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "Could not deliver message via your SMTP server."})
     end
   end
 
@@ -1084,14 +1082,17 @@ defmodule CennadWeb.ApiController do
   end
 
   def create_rule(conn, params) do
+    user_id = conn.assigns.user_id
+
     attrs = %{
       rule_type: params["rule_type"],
       pattern: params["pattern"],
       action: params["action"] || "quarantine"
     }
 
-    case Mail.create_blocking_rule(conn.assigns.user_id, attrs) do
+    case Mail.create_blocking_rule(user_id, attrs) do
       {:ok, rule} ->
+        broadcast_rules_updated(user_id)
         conn |> put_status(:created) |> json(%{rule: serialize_rule(rule)})
 
       {:error, cs} ->
@@ -1100,8 +1101,11 @@ defmodule CennadWeb.ApiController do
   end
 
   def delete_rule(conn, %{"id" => rule_id}) do
+    user_id = conn.assigns.user_id
+
     with {:ok, _} <- Ecto.UUID.cast(rule_id),
-         :ok <- Privacy.delete_blocking_rule(conn.assigns.user_id, rule_id) do
+         :ok <- Privacy.delete_blocking_rule(user_id, rule_id) do
+      broadcast_rules_updated(user_id)
       send_resp(conn, 204, "")
     else
       _ -> conn |> put_status(:not_found) |> json(%{error: "not_found"})
@@ -1112,6 +1116,7 @@ defmodule CennadWeb.ApiController do
     case ImageProxy.fetch_image(conn.assigns.user_id, token) do
       {:ok, %{content_type: ct, body: bytes}} ->
         conn
+        |> put_resp_header("x-content-type-options", "nosniff")
         |> put_resp_header("cache-control", "private, max-age=3600")
         |> put_resp_header("content-security-policy", "default-src 'none'")
         |> put_resp_content_type(ct)
@@ -1123,8 +1128,11 @@ defmodule CennadWeb.ApiController do
       {:error, :private_ip_blocked} ->
         conn |> put_status(:forbidden) |> json(%{error: "private_ip_blocked"})
 
-      {:error, reason} ->
-        conn |> put_status(:bad_gateway) |> json(%{error: to_string(reason)})
+      {:error, reason} when reason in [:image_too_large, :unsupported_media_type, :https_required] ->
+        conn |> put_status(:bad_gateway) |> json(%{error: Atom.to_string(reason)})
+
+      {:error, _reason} ->
+        conn |> put_status(:bad_gateway) |> json(%{error: "upstream_error"})
     end
   end
 
@@ -1136,8 +1144,11 @@ defmodule CennadWeb.ApiController do
   end
 
   def update_playbook(conn, %{"markdown" => markdown}) when is_binary(markdown) do
-    case Triage.save_manual_playbook(conn.assigns.user_id, markdown) do
+    user_id = conn.assigns.user_id
+
+    case Triage.save_manual_playbook(user_id, markdown) do
       {:ok, pb} ->
+        broadcast_playbook_updated(user_id, pb)
         json(conn, %{playbook: serialize_playbook(pb)})
 
       {:error, cs} ->
@@ -1146,9 +1157,18 @@ defmodule CennadWeb.ApiController do
   end
 
   def distill_playbook(conn, _params) do
-    case Triage.distill_user_playbook(conn.assigns.user_id) do
-      {:ok, pb} -> json(conn, %{playbook: serialize_playbook(pb)})
-      {:error, reason} -> conn |> put_status(:bad_gateway) |> json(%{error: inspect(reason)})
+    user_id = conn.assigns.user_id
+
+    case Triage.distill_user_playbook(user_id) do
+      {:ok, pb} ->
+        broadcast_playbook_updated(user_id, pb)
+        json(conn, %{playbook: serialize_playbook(pb)})
+
+      {:error, reason} when reason in [:llm_disabled, :insufficient_history, :missing_ai_api_key] ->
+        conn |> put_status(:bad_gateway) |> json(%{error: Atom.to_string(reason)})
+
+      {:error, _reason} ->
+        conn |> put_status(:bad_gateway) |> json(%{error: "distill_failed"})
     end
   end
 
@@ -1169,8 +1189,8 @@ defmodule CennadWeb.ApiController do
       {:error, msg} when is_binary(msg) ->
         conn |> put_status(:unprocessable_entity) |> json(%{error: msg})
 
-      {:error, reason} ->
-        conn |> put_status(:unprocessable_entity) |> json(%{error: inspect(reason)})
+      {:error, _reason} ->
+        conn |> put_status(:unprocessable_entity) |> json(%{error: "invalid_preferences"})
     end
   end
 
@@ -1220,8 +1240,7 @@ defmodule CennadWeb.ApiController do
       if valid_ids == [] do
         []
       else
-        from_query = from(m in Message, where: m.id in ^valid_ids)
-        Repo.all(from_query, user_id: user_id)
+        Mail.list_messages_by_ids(user_id, valid_ids)
       end
 
     accounts_map = Mail.list_mail_accounts(user_id) |> Map.new(&{&1.id, &1})
@@ -1282,7 +1301,7 @@ defmodule CennadWeb.ApiController do
         if valid_ids == [] do
           []
         else
-          Repo.all(from(m in Message, where: m.id in ^valid_ids), user_id: user_id)
+          Mail.list_messages_by_ids(user_id, valid_ids)
         end
 
       # Group upstream IMAP UID STORE by {account_id, mailbox} for 1 round-trip per mailbox!
@@ -1304,22 +1323,7 @@ defmodule CennadWeb.ApiController do
               :set -> flags
             end
 
-          case Mail.upsert_message_metadata(user_id, %{
-                 account_id: msg.account_id,
-                 mailbox: msg.mailbox,
-                 uid: msg.uid,
-                 uid_validity: msg.uid_validity,
-                 category_id: msg.category_id,
-                 flags: new_flags,
-                 encrypted_envelope: msg.encrypted_envelope,
-                 priority: msg.priority,
-                 spam_score: msg.spam_score,
-                 triage_status: msg.triage_status,
-                 ai_model: msg.ai_model,
-                 ai_reasoning_encrypted: msg.ai_reasoning_encrypted,
-                 provenance: msg.provenance,
-                 tracker_count: msg.tracker_count
-               }) do
+          case Mail.update_message_by_id(user_id, msg.id, %{flags: new_flags}) do
             {:ok, u} -> [u]
             _ -> []
           end
@@ -1351,15 +1355,20 @@ defmodule CennadWeb.ApiController do
 
     with {:ok, uuid} <- Ecto.UUID.cast(draft_id),
          {:ok, draft} <- Mail.upsert_compose_draft(user_id, uuid, params["account_id"], payload) do
-      json(conn, %{draft: serialize_draft(draft)})
+      serialized = serialize_draft(draft)
+      broadcast_drafts_updated(user_id, "upsert", serialized, uuid)
+      json(conn, %{draft: serialized})
     else
       _ -> conn |> put_status(:unprocessable_entity) |> json(%{error: "invalid_draft"})
     end
   end
 
   def delete_draft(conn, %{"id" => draft_id}) do
+    user_id = conn.assigns.user_id
+
     with {:ok, uuid} <- Ecto.UUID.cast(draft_id) do
-      Mail.delete_compose_draft(conn.assigns.user_id, uuid)
+      Mail.delete_compose_draft(user_id, uuid)
+      broadcast_drafts_updated(user_id, "delete", nil, uuid)
       send_resp(conn, 204, "")
     else
       _ -> conn |> put_status(:not_found) |> json(%{error: "not_found"})
@@ -1384,7 +1393,15 @@ defmodule CennadWeb.ApiController do
         end
       end)
 
-    {:ok, result} = Mail.replace_device_contact_digests(conn.assigns.user_id, decoded)
+    device_key =
+      case conn.assigns[:token_id] do
+        tid when is_binary(tid) and tid != "" -> "token:#{tid}"
+        _ -> "default"
+      end
+
+    {:ok, result} =
+      Mail.replace_device_contact_digests(conn.assigns.user_id, decoded, device_key: device_key)
+
     json(conn, result)
   end
 
@@ -1404,6 +1421,71 @@ defmodule CennadWeb.ApiController do
          }}
       )
     end)
+  end
+
+  defp broadcast_drafts_updated(user_id, action, draft_payload, draft_id) do
+    Phoenix.PubSub.broadcast(
+      Cennad.PubSub,
+      Runtime.user_topic(user_id),
+      {:drafts_updated,
+       %{
+         user_id: user_id,
+         action: action,
+         draft: draft_payload,
+         draft_id: draft_id
+       }}
+    )
+  end
+
+  defp broadcast_categories_updated(user_id) do
+    categories = Mail.list_categories(user_id) |> Enum.map(&serialize_category/1)
+
+    Phoenix.PubSub.broadcast(
+      Cennad.PubSub,
+      Runtime.user_topic(user_id),
+      {:categories_updated, %{user_id: user_id, categories: categories}}
+    )
+  end
+
+  defp broadcast_accounts_updated(user_id, deleted_account_id \\ nil) do
+    accounts = Mail.list_mail_accounts(user_id) |> Enum.map(&serialize_account/1)
+
+    Phoenix.PubSub.broadcast(
+      Cennad.PubSub,
+      Runtime.user_topic(user_id),
+      {:accounts_updated,
+       %{
+         user_id: user_id,
+         accounts: accounts,
+         deleted_account_id: deleted_account_id
+       }}
+    )
+  end
+
+  defp broadcast_playbook_updated(user_id, playbook) do
+    Phoenix.PubSub.broadcast(
+      Cennad.PubSub,
+      Runtime.user_topic(user_id),
+      {:playbook_updated, %{user_id: user_id, playbook: serialize_playbook(playbook)}}
+    )
+  end
+
+  defp broadcast_rules_updated(user_id) do
+    rules = Privacy.list_blocking_rules(user_id) |> Enum.map(&serialize_rule/1)
+
+    Phoenix.PubSub.broadcast(
+      Cennad.PubSub,
+      Runtime.user_topic(user_id),
+      {:rules_updated, %{user_id: user_id, rules: rules}}
+    )
+  end
+
+  defp broadcast_sync_required(user_id, reason) do
+    Phoenix.PubSub.broadcast(
+      Cennad.PubSub,
+      Runtime.user_topic(user_id),
+      {:sync_required, %{user_id: user_id, reason: reason}}
+    )
   end
 
   defp apply_single_move(_user_id, _msg, nil, _dest), do: {[], nil}
@@ -1595,9 +1677,6 @@ defmodule CennadWeb.ApiController do
 
   defp map_mail_endpoint_error({:error, _}, proto, _port),
     do: {:error, "Invalid or unresolvable #{proto} server hostname."}
-
-  defp format_pinned_ip({_, _, _, _} = v4), do: :inet.ntoa(v4) |> to_string()
-  defp format_pinned_ip(v6), do: "[#{:inet.ntoa(v6)}]"
 
   defp maybe_put_param(map, _key, nil), do: map
   defp maybe_put_param(map, key, val), do: Map.put(map, key, val)

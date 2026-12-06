@@ -522,17 +522,46 @@ defmodule Cennad.Privacy.TrackerInspector do
     end
   end
 
+  @allowed_common_attrs MapSet.new([
+                          "id",
+                          "class",
+                          "title",
+                          "dir",
+                          "lang",
+                          "align",
+                          "valign",
+                          "width",
+                          "height",
+                          "border",
+                          "cellpadding",
+                          "cellspacing",
+                          "colspan",
+                          "rowspan",
+                          "bgcolor",
+                          "color",
+                          "face",
+                          "size",
+                          "alt",
+                          "href",
+                          "target",
+                          "rel",
+                          "style",
+                          "role",
+                          "aria-label",
+                          "aria-hidden",
+                          "start",
+                          "type",
+                          "summary",
+                          "scope",
+                          "headers",
+                          "abbr"
+                        ])
+
   defp sanitize_common_attrs(attrs, acc) do
     Enum.flat_map_reduce(attrs, acc, fn {name, val}, cur_acc ->
-      lower_name = String.downcase(name)
+      lower_name = String.downcase(String.trim(name))
 
       cond do
-        String.starts_with?(lower_name, "on") ->
-          {[], cur_acc}
-
-        lower_name in ["srcdoc", "formaction", "xlink:href"] ->
-          {[], cur_acc}
-
         lower_name == "style" ->
           {clean_css, next_acc} = sanitize_css(val, cur_acc)
 
@@ -540,12 +569,15 @@ defmodule Cennad.Privacy.TrackerInspector do
             do: {[], next_acc},
             else: {[{"style", clean_css}], next_acc}
 
-        lower_name in ["href", "src", "background"] and dangerous_scheme?(val) ->
-          {[], cur_acc}
-
         lower_name == "background" ->
           next_acc = record_css_or_bg_url(val, cur_acc)
           {[], next_acc}
+
+        not MapSet.member?(@allowed_common_attrs, lower_name) ->
+          {[], cur_acc}
+
+        lower_name in ["href", "src"] and dangerous_scheme?(val) ->
+          {[], cur_acc}
 
         true ->
           {[{lower_name, val}], cur_acc}
@@ -554,15 +586,23 @@ defmodule Cennad.Privacy.TrackerInspector do
   end
 
   defp sanitize_css(css, acc) when is_binary(css) do
-    # Strip CSS comments and backslash escapes first so `\75rl(...)` or `u/**/rl(...)` cannot evade inspection
+    # Strip CSS comments and backslash escapes iteratively so `\75rl(...)` or nested `@im/**/port`
+    # cannot evade inspection or reassemble after single-pass replacement.
     normalized_css =
       css
-      |> String.replace(~r/\/\*[\s\S]*?\*\//, "")
+      |> strip_css_comments_fixpoint(5)
       |> String.replace("\\", "")
 
-    # Detect any remote url(...) or @import beacons before stripping them
+    # Detect any remote url(...), image-set(...), or @import beacons before stripping them
     urls =
       Regex.scan(~r/url\(\s*['"]?(https?:\/\/[^'")\s]+)['"]?\s*\)/i, normalized_css)
+      |> Enum.map(fn [_, u] -> u end)
+
+    image_set_urls =
+      Regex.scan(
+        ~r/(?:-webkit-)?image-set\([^)]*['"](https?:\/\/[^'")\s]+)['"]/i,
+        normalized_css
+      )
       |> Enum.map(fn [_, u] -> u end)
 
     imports =
@@ -570,19 +610,34 @@ defmodule Cennad.Privacy.TrackerInspector do
       |> Enum.map(fn [_, u] -> u end)
 
     acc =
-      Enum.reduce(urls ++ imports, acc, fn remote_url, cur ->
+      Enum.reduce(urls ++ image_set_urls ++ imports, acc, fn remote_url, cur ->
         record_css_or_bg_url(remote_url, cur)
       end)
 
     clean =
       normalized_css
-      |> String.replace(~r/@import[^;]+;?/i, "")
+      |> strip_css_imports_fixpoint(5)
+      |> String.replace(~r/(?:-webkit-)?image-set\s*\([^)]*\)/i, "none")
       |> String.replace(~r/url\(\s*['"]?(?!data:image\/(?:png|jpeg|gif|webp))[^)]*\)/i, "none")
       |> String.replace(~r/expression\s*\([^)]*\)/i, "none")
       |> String.replace(~r/position\s*\:\s*fixed/i, "position: static")
       |> String.replace(["<", ">"], "")
 
     {clean, acc}
+  end
+
+  defp strip_css_comments_fixpoint(css, 0), do: css
+
+  defp strip_css_comments_fixpoint(css, steps_left) do
+    next = String.replace(css, ~r/\/\*[\s\S]*?\*\//, "")
+    if next == css, do: css, else: strip_css_comments_fixpoint(next, steps_left - 1)
+  end
+
+  defp strip_css_imports_fixpoint(css, 0), do: css
+
+  defp strip_css_imports_fixpoint(css, steps_left) do
+    next = String.replace(css, ~r/@import[^;]*;?/i, "")
+    if next == css, do: css, else: strip_css_imports_fixpoint(next, steps_left - 1)
   end
 
   defp record_css_or_bg_url(raw_url, acc) do

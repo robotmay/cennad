@@ -486,22 +486,28 @@ defmodule Cennad.Ingest do
         inline_cids: mime.inline_cids
       )
 
-    prov_with_links =
-      if privacy.disguised_links != [] do
-        warnings =
-          prov.warnings ++
-            Enum.map(privacy.disguised_links, fn dl ->
-              "Link text claims #{dl.visible_domain} but points to #{dl.actual_domain}"
-            end)
+    manipulation_signals = Triage.detect_prompt_manipulation_signals(mime, prov)
 
-        Map.merge(prov, %{
-          warnings: warnings,
-          trust_level: "suspicious",
-          disguised_links: privacy.disguised_links
-        })
-      else
-        Map.put(prov, :disguised_links, [])
-      end
+    prov_with_links =
+      prov
+      |> Map.put(:prompt_manipulation_signals, manipulation_signals)
+      |> then(fn p ->
+        if privacy.disguised_links != [] do
+          warnings =
+            p.warnings ++
+              Enum.map(privacy.disguised_links, fn dl ->
+                "Link text claims #{dl.visible_domain} but points to #{dl.actual_domain}"
+              end)
+
+          Map.merge(p, %{
+            warnings: warnings,
+            trust_level: "suspicious",
+            disguised_links: privacy.disguised_links
+          })
+        else
+          Map.put(p, :disguised_links, [])
+        end
+      end)
 
     age_seconds = DateTime.diff(DateTime.utc_now(), true_date, :second)
 
@@ -952,6 +958,14 @@ defmodule Cennad.Ingest do
                         remaining
                       )
 
+                    if saved_count > 0 do
+                      Phoenix.PubSub.broadcast(
+                        Cennad.PubSub,
+                        Runtime.user_topic(user_id),
+                        {:sync_required, %{user_id: user_id, reason: "backfill_batch"}}
+                      )
+                    end
+
                     {next_client, new_count}
 
                   {:error, _} ->
@@ -1052,6 +1066,14 @@ defmodule Cennad.Ingest do
         acc + sync_single_account_folder(user_id, account, mailbox_name, limit)
       end)
 
+    if total > 0 do
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Runtime.user_topic(user_id),
+        {:sync_required, %{user_id: user_id, reason: "folder_synced"}}
+      )
+    end
+
     {:ok, total}
   end
 
@@ -1073,14 +1095,20 @@ defmodule Cennad.Ingest do
              {:ok, client, info} <- Cennad.IMAP.Client.examine(client, mailbox_name),
              {:ok, client, all_uids} <- Cennad.IMAP.Client.uid_search(client, "ALL") do
           uid_val = info.uid_validity || 1
+          all_uid_set = MapSet.new(all_uids)
 
-          existing_uids =
-            from(m in Message,
-              where: m.account_id == ^account.id and m.mailbox == ^mailbox_name,
-              select: m.uid
-            )
-            |> Repo.all(user_id: user_id)
-            |> MapSet.new()
+          {:ok, existing_msgs} =
+            Repo.with_tenant(user_id, fn ->
+              from(m in Message,
+                where:
+                  m.account_id == ^account.id and m.mailbox == ^mailbox_name and
+                    is_nil(m.deleted_at) and m.uid > 0,
+                order_by: [desc: m.uid]
+              )
+              |> Repo.all(user_id: user_id)
+            end)
+
+          existing_uids = existing_msgs |> Enum.map(& &1.uid) |> MapSet.new()
 
           target_uids =
             all_uids
@@ -1088,31 +1116,73 @@ defmodule Cennad.Ingest do
             |> Enum.take(limit)
             |> Enum.reject(&MapSet.member?(existing_uids, &1))
 
-          Enum.reduce(Enum.chunk_every(target_uids, 25), 0, fn uid_batch, synced_acc ->
-            case Cennad.IMAP.Client.uid_fetch(
-                   client,
-                   uid_batch,
-                   ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[HEADER]"]
-                 ) do
-              {:ok, _client, fetched_list} ->
-                synced_acc +
-                  Enum.count(fetched_list, fn fetched ->
-                    raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
+          new_synced =
+            Enum.reduce(Enum.chunk_every(target_uids, 25), 0, fn uid_batch, synced_acc ->
+              case Cennad.IMAP.Client.uid_fetch(
+                     client,
+                     uid_batch,
+                     ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[HEADER]"]
+                   ) do
+                {:ok, _client, fetched_list} ->
+                  synced_acc +
+                    Enum.count(fetched_list, fn fetched ->
+                      raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
 
-                    ingest_folder_message_without_ai(
-                      user_id,
-                      account,
-                      mailbox_name,
-                      uid_val,
-                      fetched,
-                      raw_hdr <> "\r\n\r\n"
-                    )
+                      ingest_folder_message_without_ai(
+                        user_id,
+                        account,
+                        mailbox_name,
+                        uid_val,
+                        fetched,
+                        raw_hdr <> "\r\n\r\n"
+                      )
+                    end)
+
+                _ ->
+                  synced_acc
+              end
+            end)
+
+          # Reconcile disappeared UIDs and flag updates on newest cached messages in this folder
+          expunged_count =
+            existing_msgs
+            |> Enum.reject(&MapSet.member?(all_uid_set, &1.uid))
+            |> Enum.count(fn msg -> match?({:ok, _}, Mail.soft_delete_message(user_id, msg)) end)
+
+          recent_check_msgs =
+            existing_msgs
+            |> Enum.filter(&MapSet.member?(all_uid_set, &1.uid))
+            |> Enum.take(50)
+
+          flag_updates =
+            if recent_check_msgs != [] do
+              by_uid = Map.new(recent_check_msgs, &{&1.uid, &1})
+
+              case Cennad.IMAP.Client.uid_fetch(
+                     client,
+                     Enum.map(recent_check_msgs, & &1.uid),
+                     ["UID", "FLAGS"]
+                   ) do
+                {:ok, _client, fetched_flags} ->
+                  Enum.count(fetched_flags, fn f ->
+                    with uid when is_integer(uid) <- f[:uid],
+                         msg when not is_nil(msg) <- Map.get(by_uid, uid),
+                         flags when is_list(flags) <- f[:flags],
+                         true <- MapSet.new(flags) != MapSet.new(msg.flags || []) do
+                      match?({:ok, _}, Mail.update_message_by_id(user_id, msg.id, %{flags: flags}))
+                    else
+                      _ -> false
+                    end
                   end)
 
-              _ ->
-                synced_acc
+                _ ->
+                  0
+              end
+            else
+              0
             end
-          end)
+
+          new_synced + expunged_count + flag_updates
         else
           _ -> 0
         end
@@ -1156,34 +1226,33 @@ defmodule Cennad.Ingest do
 
     existing_synthetic =
       if is_binary(msg_id_hdr) and msg_id_hdr != "" do
-        from(m in Message,
-          where:
-            m.account_id == ^account.id and m.mailbox == ^mailbox_name and m.uid < 0 and
-              m.message_id_header == ^msg_id_hdr,
-          limit: 1
-        )
-        |> Repo.one(user_id: user_id)
+        {:ok, found} =
+          Repo.with_tenant(user_id, fn ->
+            from(m in Message,
+              where:
+                m.account_id == ^account.id and m.mailbox == ^mailbox_name and m.uid < 0 and
+                  m.message_id_header == ^msg_id_hdr,
+              limit: 1
+            )
+            |> Repo.one(user_id: user_id)
+          end)
+
+        found
       else
         nil
       end
 
     if existing_synthetic do
-      seq = Cennad.Accounts.next_sync_seq!(user_id)
-
-      existing_synthetic
-      |> Message.changeset(%{
-        uid: uid,
-        uid_validity: uid_val,
-        flags: Map.get(fetched, :flags, ["\\Seen"]),
-        internal_date: true_date,
-        size_bytes: Map.get(fetched, :size_bytes, byte_size(raw)),
-        sync_seq: seq
-      })
-      |> Repo.update(user_id: user_id)
-      |> case do
-        {:ok, _} -> true
-        _ -> false
-      end
+      match?(
+        {:ok, _},
+        Mail.update_message_by_id(user_id, existing_synthetic.id, %{
+          uid: uid,
+          uid_validity: uid_val,
+          flags: Map.get(fetched, :flags, ["\\Seen"]),
+          internal_date: true_date,
+          size_bytes: Map.get(fetched, :size_bytes, byte_size(raw))
+        })
+      )
     else
       attrs = %{
         account_id: account.id,
@@ -1309,14 +1378,16 @@ defmodule Cennad.Ingest do
           else
             uid_val = info.uid_validity || 1
 
-            existing_by_uid =
-              from(m in Message,
-                where:
-                  m.account_id == ^account.id and m.mailbox == ^mailbox_name and
-                    m.uid in ^top_uids and is_nil(m.deleted_at)
-              )
-              |> Repo.all(user_id: user_id)
-              |> Map.new(&{&1.uid, &1})
+            {:ok, existing_by_uid} =
+              Repo.with_tenant(user_id, fn ->
+                from(m in Message,
+                  where:
+                    m.account_id == ^account.id and m.mailbox == ^mailbox_name and
+                      m.uid in ^top_uids and is_nil(m.deleted_at)
+                )
+                |> Repo.all(user_id: user_id)
+                |> Map.new(&{&1.uid, &1})
+              end)
 
             missing_uids = Enum.reject(top_uids, &Map.has_key?(existing_by_uid, &1))
 
@@ -1372,13 +1443,18 @@ defmodule Cennad.Ingest do
                           Map.put(acc, saved.uid, saved)
 
                         {:error, _} ->
-                          case from(m in Message,
-                                 where:
-                                   m.account_id == ^account.id and m.mailbox == ^mailbox_name and
-                                     m.uid == ^fetched.uid and is_nil(m.deleted_at),
-                                 limit: 1
-                               )
-                               |> Repo.one(user_id: user_id) do
+                          {:ok, raced} =
+                            Repo.with_tenant(user_id, fn ->
+                              from(m in Message,
+                                where:
+                                  m.account_id == ^account.id and m.mailbox == ^mailbox_name and
+                                    m.uid == ^fetched.uid and is_nil(m.deleted_at),
+                                limit: 1
+                              )
+                              |> Repo.one(user_id: user_id)
+                            end)
+
+                          case raced do
                             %Message{} = raced -> Map.put(acc, raced.uid, raced)
                             nil -> acc
                           end
@@ -1451,6 +1527,8 @@ defmodule Cennad.Ingest do
     raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
     mime = MIME.parse(raw_hdr <> "\r\n\r\n")
     prov = Provenance.analyze(mime)
+    manipulation_signals = Triage.detect_prompt_manipulation_signals(mime, prov)
+    prov = Map.merge(prov, %{disguised_links: [], prompt_manipulation_signals: manipulation_signals})
 
     true_date =
       MIME.parse_email_datetime(
