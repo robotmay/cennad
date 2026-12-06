@@ -34,6 +34,7 @@ struct MessageListView: View {
     }
 
     var body: some View {
+        let _ = engine.contactsRevision
         List(selection: $engine.selectedMessageIds) {
             if let onEditAccount {
                 AccountErrorBannerStrip(engine: engine, onEditAccount: onEditAccount)
@@ -337,7 +338,7 @@ struct MessageListView: View {
     private func configuredMessageRow(_ row: MessageListRow, isHighlightedPriority: Bool) -> some View {
         MessageRowView(
             row: row,
-            matchedContact: engine.localContact(forEmail: row.fromAddress),
+            matchedContact: engine.contactsBridge.lookup(email: row.fromAddress),
             previewLines: engine.listPreviewLines,
             showDomainHint: engine.showSenderDomainHint
         )
@@ -373,56 +374,27 @@ struct MessageListView: View {
                     let swipeIds = engine.expandThreadMessageIds([row.id])
                     Task { await engine.moveMessages(swipeIds, to: "trash") }
                 } label: {
-                    Label("Trash", systemImage: "trash")
+                    Label("Bin", systemImage: "trash")
                 }
 
-                if engine.selectedMailboxScope != .archive {
-                    Button {
-                        let swipeIds = engine.expandThreadMessageIds([row.id])
-                        Task { await engine.moveMessages(swipeIds, to: "archive") }
-                    } label: {
-                        Label("Archive", systemImage: "archivebox")
-                    }
-                    .tint(.indigo)
-                } else {
-                    Button {
-                        let swipeIds = engine.expandThreadMessageIds([row.id])
-                        Task { await engine.moveMessages(swipeIds, to: "inbox") }
-                    } label: {
-                        Label("Inbox", systemImage: "tray.and.arrow.down")
-                    }
-                    .tint(.teal)
-                }
-
-                if row.categorySlug != "quarantine" {
-                    Button {
-                        let swipeIds = engine.expandThreadMessageIds([row.id])
-                        Task {
-                            await engine.markVerdictBulk(
-                                swipeIds,
-                                verdict: "junk",
-                                categorySlug: "quarantine"
-                            )
+                Button {
+                    if let existing = try? engine.store.getMessage(id: row.id) {
+                        onReclassify(existing)
+                        if !existing.isHydrated {
+                            Task { await engine.ensureMessageHydrated(row.id) }
                         }
-                    } label: {
-                        Label("Junk", systemImage: "shield.slash")
-                    }
-                    .tint(.orange)
-                } else {
-                    Button {
-                        let swipeIds = engine.expandThreadMessageIds([row.id])
+                    } else {
                         Task {
-                            await engine.markVerdictBulk(
-                                swipeIds,
-                                verdict: "keep",
-                                categorySlug: "personal"
-                            )
+                            await engine.ensureMessageHydrated(row.id)
+                            if let full = try? engine.store.getMessage(id: row.id) {
+                                onReclassify(full)
+                            }
                         }
-                    } label: {
-                        Label("Not Junk", systemImage: "checkmark.shield")
                     }
-                    .tint(.green)
+                } label: {
+                    Label("Reclassify", systemImage: "arrow.triangle.branch")
                 }
+                .tint(.indigo)
             }
         }
         .swipeActions(edge: .leading) {
@@ -535,6 +507,27 @@ struct MessageListView: View {
             )
         }
 
+        if row.priority == "urgent" {
+            Button {
+                let ids = targetIds(for: row)
+                let verdict = row.categorySlug == "quarantine" ? "junk" : "keep"
+                Task {
+                    await engine.markVerdictBulk(
+                        ids,
+                        verdict: verdict,
+                        categorySlug: row.categorySlug,
+                        priority: "normal",
+                        recordInGuide: true
+                    )
+                }
+            } label: {
+                Label(
+                    isBulk ? "Mark \(bulkCount) Not a Priority" : "Not a Priority",
+                    systemImage: "bolt.slash"
+                )
+            }
+        }
+
         Divider()
 
         if engine.selectedMailboxScope == .trash {
@@ -580,10 +573,17 @@ struct MessageListView: View {
 
         if !isBulk {
             Button {
-                Task {
-                    await engine.ensureMessageHydrated(row.id)
-                    if let full = try? engine.store.getMessage(id: row.id) {
-                        onReclassify(full)
+                if let existing = try? engine.store.getMessage(id: row.id) {
+                    onReclassify(existing)
+                    if !existing.isHydrated {
+                        Task { await engine.ensureMessageHydrated(row.id) }
+                    }
+                } else {
+                    Task {
+                        await engine.ensureMessageHydrated(row.id)
+                        if let full = try? engine.store.getMessage(id: row.id) {
+                            onReclassify(full)
+                        }
                     }
                 }
             } label: {

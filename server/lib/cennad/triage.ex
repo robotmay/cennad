@@ -731,6 +731,42 @@ defmodule Cennad.Triage do
     end
   end
 
+  @doc """
+  Applies deterministic post-LLM category, spam-score, and priority guardrails to an AI
+  classification result (used by both server cloud AI and on-device Apple Intelligence).
+  """
+  @spec apply_post_llm_clamps(Ecto.UUID.t(), [map()], map(), map(), map(), map(), keyword()) ::
+          map()
+  def apply_post_llm_clamps(
+        user_id,
+        categories,
+        env,
+        provenance,
+        privacy_scan,
+        ai_res,
+        opts \\ []
+      ) do
+    from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""
+
+    known_contact? =
+      from_addr != "" and
+        (Mail.trusted_contact?(user_id, from_addr) or Mail.device_contact?(user_id, from_addr))
+
+    manipulation_signals = Keyword.get(opts, :manipulation_signals, [])
+    internal_date = Keyword.get(opts, :internal_date)
+
+    clamp_classified_verdict(
+      ai_res,
+      categories,
+      env,
+      provenance,
+      privacy_scan,
+      known_contact?,
+      manipulation_signals,
+      internal_date
+    )
+  end
+
   defp apply_post_llm_security_clamps(
          ai_res,
          categories,
@@ -740,11 +776,41 @@ defmodule Cennad.Triage do
          known_contact?,
          manipulation_signals
        ) do
-    suspicious? =
-      provenance.trust_level == "suspicious" or (privacy_scan.disguised_links || []) != []
+    clamp_classified_verdict(
+      ai_res,
+      categories,
+      env,
+      provenance,
+      privacy_scan,
+      known_contact?,
+      manipulation_signals,
+      nil
+    )
+  end
 
-    sales_sequencer? =
-      "sales_sequencer_esp" in (provenance.cold_outreach_signals || [])
+  defp clamp_classified_verdict(
+         ai_res,
+         categories,
+         env,
+         provenance,
+         privacy_scan,
+         known_contact?,
+         manipulation_signals,
+         internal_date
+       ) do
+    trust_level = Map.get(provenance, :trust_level) || Map.get(provenance, "trust_level")
+
+    cold_signals =
+      Map.get(provenance, :cold_outreach_signals) ||
+        Map.get(provenance, "cold_outreach_signals") || []
+
+    disguised = Map.get(privacy_scan, :disguised_links) || []
+
+    from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""
+    from_domain = Map.get(env, :from_domain) || Map.get(env, "from_domain") || from_addr
+
+    suspicious? = trust_level == "suspicious" or disguised != []
+    sales_sequencer? = "sales_sequencer_esp" in cold_signals
 
     explicit_injection_untrusted? =
       not known_contact? and
@@ -759,8 +825,8 @@ defmodule Cennad.Triage do
     manipulative_untrusted? =
       manipulation_signals != [] and not known_contact?
 
-    # 1. Category slug guardrails
-    effective_slug =
+    # 1. Security & provenance category slug guardrails
+    sec_slug =
       cond do
         # Never quarantine a verified/non-suspicious known contact
         known_contact? and not suspicious? and ai_res.category_slug == "quarantine" ->
@@ -782,10 +848,42 @@ defmodule Cennad.Triage do
           ai_res.category_slug
       end
 
+    # 2. Personal strictly-human & subscribed-platform guardrails
+    clamped_out_of_personal? =
+      sec_slug == "personal" and not known_contact? and
+        non_personal_automated_or_platform?(env, provenance)
+
+    rescued_from_quarantine? =
+      sec_slug == "quarantine" and not explicit_injection_untrusted? and
+        not suspicious? and not sales_sequencer? and manipulation_signals == [] and
+        trust_level == "verified" and
+        (platform_broadcast_domain?(from_domain) or platform_broadcast_domain?(from_addr))
+
+    effective_slug =
+      cond do
+        clamped_out_of_personal? ->
+          if explicitly_transactional_message?(env) or system_ops_or_status_notification?(env) do
+            if(find_category(categories, "transactional"), do: "transactional", else: "newsletters")
+          else
+            if(find_category(categories, "newsletters"), do: "newsletters", else: "transactional")
+          end
+
+        rescued_from_quarantine? ->
+          if explicitly_transactional_message?(env) do
+            if(find_category(categories, "transactional"), do: "transactional", else: "newsletters")
+          else
+            if(find_category(categories, "newsletters"), do: "newsletters", else: "transactional")
+          end
+
+        true ->
+          sec_slug
+      end
+
     effective_spam_score =
       cond do
         explicit_injection_untrusted? -> max(ai_res.spam_score, 0.92)
         suspicious? and effective_slug == "quarantine" -> max(ai_res.spam_score, 0.85)
+        rescued_from_quarantine? -> min(ai_res.spam_score, 0.15)
         true -> ai_res.spam_score
       end
 
@@ -796,21 +894,28 @@ defmodule Cennad.Triage do
           else: find_category(categories, "personal")
         ) || hd(categories)
 
-    # 2. Priority guardrails: phishers, spoofed senders, sales sequencers, prompt-injectors,
-    #    and routine courier/delivery/payout/newsletter notifications can NEVER promote themselves
-    #    into the highlighted Urgent / Priority section!
+    old_message? =
+      is_struct(internal_date, DateTime) and
+        DateTime.diff(DateTime.utc_now(), internal_date, :second) > 7 * 86_400
+
+    # 3. Priority guardrails: phishers, spoofed senders, sales sequencers, prompt-injectors,
+    #    and routine courier/delivery/payout/status/newsletter notifications can NEVER promote
+    #    themselves into the highlighted Urgent / Priority section!
     effective_priority =
       cond do
         matched_cat.move_to_junk or matched_cat.slug == "quarantine" ->
           "low"
+
+        ai_res.priority == "urgent" and old_message? ->
+          "normal"
 
         ai_res.priority == "urgent" and not known_contact? and
             (suspicious? or manipulative_untrusted? or sales_sequencer?) ->
           "normal"
 
         ai_res.priority == "urgent" and
-            routine_delivery_or_newsletter_notification?(env, matched_cat.slug) ->
-          "normal"
+            routine_automated_non_urgent?(env, provenance, matched_cat.slug) ->
+          if(matched_cat.slug == "newsletters", do: "low", else: "normal")
 
         true ->
           ai_res.priority
@@ -823,6 +928,14 @@ defmodule Cennad.Triage do
 
         suspicious? and matched_cat.slug == "quarantine" and ai_res.category_slug == "security" ->
           "Quarantined security-themed message that failed sender authentication or link checks"
+
+        clamped_out_of_personal? ->
+          if matched_cat.slug == "transactional",
+            do: "Automated transactional or system notification",
+            else: "Automated platform or newsletter update"
+
+        rescued_from_quarantine? ->
+          "Verified update from a subscribed platform"
 
         true ->
           Prompts.sanitize_reasoning(ai_res.reasoning)
@@ -1176,6 +1289,8 @@ defmodule Cennad.Triage do
     payouts payout orders order shipping tracking notifications notification
     notify alerts alert automated auto mailer-daemon postmaster bounce bounces
     newsletter newsletters digest updates system
+    news promo promotions marketing community team hello info
+    cron daemon robot bot backup backups status monitor monitoring
     security auth verify verification otp 2fa login signin
   )
 
@@ -1184,9 +1299,33 @@ defmodule Cennad.Triage do
     bounce. bounces. em. e. mg. post.
   )
 
+  @platform_broadcast_domains ~w(
+    patreon.com bandcamp.com youtube.com ebay.com ebay.co.uk
+    substack.com medium.com twitch.tv redditmail.com pinterest.com
+    soundcloud.com vimeo.com kickstarter.com eventbrite.com meetup.com
+    goodreads.com spotify.com discord.com steampowered.com itch.io
+  )
+
+  @doc """
+  Returns true when `domain_or_address` belongs to a known consumer, creator, or marketplace
+  broadcast platform (e.g. `info.patreon.com`, `bandcamp.com`, `youtube.com`, `ebay.com`).
+  """
+  @spec platform_broadcast_domain?(String.t() | nil) :: boolean()
+  def platform_broadcast_domain?(domain_or_addr) when is_binary(domain_or_addr) do
+    clean = domain_or_addr |> String.trim() |> String.downcase()
+    domain = clean |> String.split("@") |> List.last() || ""
+
+    domain != "" and
+      Enum.any?(@platform_broadcast_domains, fn root ->
+        domain == root or String.ends_with?(domain, "." <> root)
+      end)
+  end
+
+  def platform_broadcast_domain?(_), do: false
+
   @doc """
   Returns true when `address` looks like an automated / bulk / role notification sender
-  (e.g., `noreply@`, `invoicing@messaging.squareup.com`) rather than a human 1:1 correspondent.
+  (e.g., `noreply@`, `invoicing@messaging.squareup.com`, `ebay@ebay.com`) rather than a human 1:1 correspondent.
   """
   @spec automated_sender_address?(String.t() | nil) :: boolean()
   def automated_sender_address?(address) when is_binary(address) do
@@ -1195,8 +1334,11 @@ defmodule Cennad.Triage do
     case String.split(normalized, "@", parts: 2) do
       [local, domain] when local != "" and domain != "" ->
         base_local = local |> String.split("+", parts: 2) |> hd()
+        root_label = domain |> String.split(".", parts: 2) |> hd()
+        brand_root_sender? = String.length(base_local) >= 3 and base_local == root_label
 
         base_local in @automated_local_parts or
+          brand_root_sender? or
           String.contains?(base_local, ["noreply", "no-reply", "donotreply", "mailer-daemon"]) or
           Enum.any?(@automated_subdomain_prefixes, &String.starts_with?(domain, &1))
 
@@ -1206,6 +1348,67 @@ defmodule Cennad.Triage do
   end
 
   def automated_sender_address?(_), do: false
+
+  defp non_personal_automated_or_platform?(env, provenance) do
+    from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""
+    from_domain = Map.get(env, :from_domain) || Map.get(env, "from_domain") || from_addr
+    in_reply_to = Map.get(env, :in_reply_to) || Map.get(env, "in_reply_to")
+
+    platform_broadcast_domain?(from_domain) or
+      platform_broadcast_domain?(from_addr) or
+      automated_sender_address?(from_addr) or
+      (has_unsubscribe_header?(provenance) and is_nil(in_reply_to))
+  end
+
+  defp system_ops_or_status_notification?(env) do
+    from_addr =
+      (Map.get(env, :from_address) || Map.get(env, "from_address") || "")
+      |> to_string()
+      |> String.downcase()
+
+    local_part = from_addr |> String.split("@") |> List.first() || ""
+    subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
+
+    local_part in ~w(system cron daemon bot backup backups status monitor monitoring) or
+      Regex.match?(
+        ~r/\b(coolify|backup\s+(?:succeeded|completed|failed)|deploy(?:ment)?\s+(?:succeeded|completed|failed)|cron|server\s+status|disk\s+usage|ssl\s+cert(?:ificate)?|heartbeat)\b/i,
+        subject
+      )
+  end
+
+  defp routine_automated_non_urgent?(_env, _provenance, slug)
+       when slug in ["newsletters", "quarantine"],
+       do: true
+
+  defp routine_automated_non_urgent?(env, _provenance, slug) do
+    from_addr =
+      (Map.get(env, :from_address) || Map.get(env, "from_address") || "")
+      |> to_string()
+      |> String.downcase()
+
+    from_domain =
+      (Map.get(env, :from_domain) || Map.get(env, "from_domain") || from_addr)
+      |> to_string()
+      |> String.downcase()
+
+    subject = to_string(Map.get(env, :subject) || Map.get(env, "subject") || "")
+
+    emergency_keywords? =
+      Regex.match?(
+        ~r/\b(failed|error|down|outage|declined|overdue|suspended|fraud|unauthorized|unauthorised|dispute|chargeback|verification\s+code|passcode|2fa|otp|password\s+reset|security\s+alert|breach|locked|critical\s+failure)\b/i,
+        subject
+      )
+
+    routine_success_or_digest? =
+      Regex.match?(
+        ~r/\b(succeeded|completed\s+successfully|passed|healthy|all\s+clear|backup\s+succeeded|deploy(?:ment)?\s+succeeded|saved[- ]search|\d+\s+matches?|only\s+1\s+match|year\s+in\s+review|recap|digest)\b/i,
+        subject
+      )
+
+    routine_delivery_or_newsletter_notification?(env, slug) or
+      (platform_broadcast_domain?(from_domain) and not emergency_keywords?) or
+      (routine_success_or_digest? and not emergency_keywords?)
+  end
 
   defp automated_or_transactional_message?(env, provenance) do
     from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""

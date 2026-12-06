@@ -294,4 +294,104 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
 
     refute Mail.device_contact?(bob.id, "friend@cymru.wales")
   end
+
+  test "feedback, move, and flag mutations broadcast mail_synced on PubSub and apply_device_triage enforces clamps",
+       %{conn: base_conn} do
+    {:ok, alice} =
+      Accounts.register_user(%{
+        email: "live-sync-alice@cennad.wales",
+        password: "alice-password-123"
+      })
+
+    {:ok, token, _} = Accounts.issue_api_token(alice, device_name: "Alice iPhone")
+    conn = put_req_header(base_conn, "authorization", "Bearer #{token}")
+
+    {:ok, acct} =
+      Mail.create_mail_account(alice.id, %{
+        label: "Personal",
+        email_address: "alice@cennad.wales",
+        imap_host: "imap.example.com",
+        imap_port: 993,
+        smtp_host: "smtp.example.com",
+        smtp_port: 465,
+        encrypted_credentials: %{"username" => "alice@cennad.wales", "password" => "secret"}
+      })
+
+    {:ok, msg} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: acct.id,
+        mailbox: "INBOX",
+        uid: -201,
+        uid_validity: 1,
+        flags: [],
+        encrypted_envelope: %{
+          "subject" => "Dracula Karaoke",
+          "from_name" => "Creator",
+          "from_address" => "no-reply@info.patreon.com",
+          "from_domain" => "info.patreon.com",
+          "preview" => "New post"
+        },
+        provenance: %{"trust_level" => "verified", "cold_outreach_signals" => []}
+      })
+
+    Phoenix.PubSub.subscribe(Cennad.PubSub, Cennad.Runtime.user_topic(alice.id))
+
+    # 1. apply_device_triage clamps Patreon out of personal -> newsletters & broadcasts
+    triage_resp =
+      conn
+      |> post("/api/v1/messages/device_triage", %{
+        "verdicts" => [
+          %{
+            "message_id" => msg.id,
+            "category_slug" => "personal",
+            "priority" => "normal",
+            "spam_score" => 0.05,
+            "reasoning" => "Personal update"
+          }
+        ]
+      })
+      |> json_response(200)
+
+    assert [%{"category_slug" => "newsletters"}] = triage_resp["messages"]
+    assert_receive {:mail_synced, %{user_id: user_id, message: %{id: msg_id, category_slug: "newsletters"}}}
+    assert user_id == alice.id
+    assert msg_id == msg.id
+
+    # 2. submit_feedback broadcasts mail_synced with updated category and priority
+    fb_resp =
+      conn
+      |> post("/api/v1/messages/#{msg.id}/feedback", %{
+        "verdict" => "keep",
+        "category_slug" => "transactional",
+        "priority" => "normal"
+      })
+      |> json_response(200)
+
+    assert fb_resp["message"]["category_slug"] == "transactional"
+    assert_receive {:mail_synced, %{user_id: ^user_id, message: %{id: ^msg_id, category_slug: "transactional"}}}
+
+    # 3. bulk_update_flags broadcasts mail_synced
+    _flags_resp =
+      conn
+      |> post("/api/v1/messages/bulk_flags", %{
+        "message_ids" => [msg.id],
+        "mode" => "add",
+        "flags" => ["\\Seen"]
+      })
+      |> json_response(200)
+
+    assert_receive {:mail_synced, %{user_id: ^user_id, message: %{id: ^msg_id, flags: flags}}}
+    assert "\\Seen" in flags
+
+    # 4. move_messages broadcasts mail_synced
+    _move_resp =
+      conn
+      |> post("/api/v1/messages/move", %{
+        "message_ids" => [msg.id],
+        "destination" => "archive"
+      })
+      |> json_response(200)
+
+    assert_receive {:mail_synced, %{user_id: ^user_id, message: %{id: ^msg_id, mailbox: "Archive"}}}
+  end
 end

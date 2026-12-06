@@ -1246,7 +1246,7 @@ public final class MailStore: Sendable {
         limit: Int = 80
     ) throws -> (rows: [MessageListRow], hasMore: Bool) {
         let safeLimit = max(1, limit)
-        let fetchLimit = groupByThread ? (safeLimit * 3 + 1) : (safeLimit + 1)
+        let fetchLimit = groupByThread ? (safeLimit * 2 + 1) : (safeLimit + 1)
 
         return try dbWriter.read { db in
             let sql: String
@@ -2621,7 +2621,8 @@ public final class MailStore: Sendable {
     /// last viewed that category (powering the mobile "Since you were last here" digest strip).
     public func otherCategoryNewCounts(
         excluding currentCategorySlug: String?,
-        categories: [CategoryRecord]
+        categories: [CategoryRecord],
+        latestTimestamps: [String: Double]? = nil
     ) throws -> [OtherCategoryNewSummary] {
         let (seeded, watermarks) = try bucketWatermarksState()
         guard seeded else { return [] }
@@ -2629,7 +2630,11 @@ public final class MailStore: Sendable {
         return try dbWriter.read { db in
             var summaries: [OtherCategoryNewSummary] = []
             for cat in categories where !cat.moveToJunk && cat.slug != "quarantine" && cat.slug != currentCategorySlug {
-                let seenTs = watermarks[Self.categoryBucketKey(cat.slug)] ?? 0
+                let key = Self.categoryBucketKey(cat.slug)
+                let seenTs = watermarks[key] ?? 0
+                if let latest = latestTimestamps, (latest[key] ?? 0) <= seenTs + 0.001 {
+                    continue
+                }
                 let cutoffDate = Date(timeIntervalSince1970: seenTs + 0.001)
                 let cnt = try Int.fetchOne(
                     db,

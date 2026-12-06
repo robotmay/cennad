@@ -671,28 +671,17 @@ defmodule CennadWeb.ApiController do
             |> String.trim()
             |> String.downcase()
 
-          target_cat = Map.get(categories_by_slug, slug) || fallback_cat
-          trust_level = get_in(msg.provenance || %{}, ["trust_level"]) || "neutral"
-
-          raw_prio = to_string(item["priority"] || "normal")
-
-          old_message? =
-            is_struct(msg.internal_date, DateTime) and
-              DateTime.diff(DateTime.utc_now(), msg.internal_date, :second) > 7 * 86_400
-
-          clamped_prio =
-            cond do
-              raw_prio not in ["urgent", "normal", "low"] -> "normal"
-              trust_level == "suspicious" and raw_prio == "urgent" -> "normal"
-              old_message? and raw_prio == "urgent" -> "normal"
-              true -> raw_prio
+          raw_prio =
+            case to_string(item["priority"] || "normal") |> String.trim() |> String.downcase() do
+              p when p in ["urgent", "normal", "low"] -> p
+              _ -> "normal"
             end
 
           spam_score =
             case item["spam_score"] do
               s when is_float(s) -> s |> max(0.0) |> min(1.0)
               s when is_integer(s) -> (s * 1.0) |> max(0.0) |> min(1.0)
-              _ -> if(target_cat && target_cat.slug == "quarantine", do: 0.9, else: 0.05)
+              _ -> if(slug == "quarantine", do: 0.9, else: 0.05)
             end
 
           reasoning =
@@ -707,6 +696,42 @@ defmodule CennadWeb.ApiController do
               _ -> "apple_foundation_models"
             end
 
+          env_map = msg.encrypted_envelope || %{}
+          prov_map = msg.provenance || %{}
+
+          clamp_env = %{
+            from_address: env_map["from_address"] || "",
+            from_domain: env_map["from_domain"] || "",
+            subject: env_map["subject"] || "",
+            in_reply_to: env_map["in_reply_to"]
+          }
+
+          clamp_prov = %{
+            trust_level: prov_map["trust_level"] || "neutral",
+            cold_outreach_signals: prov_map["cold_outreach_signals"] || [],
+            sending_esp: prov_map["sending_esp"],
+            unsubscribe: msg.unsubscribe_info || %{}
+          }
+
+          clamped =
+            Cennad.Triage.apply_post_llm_clamps(
+              user_id,
+              categories_list,
+              clamp_env,
+              clamp_prov,
+              %{disguised_links: []},
+              %{
+                category_slug: slug,
+                priority: raw_prio,
+                spam_score: spam_score,
+                model_used: model_used,
+                reasoning: reasoning
+              },
+              internal_date: msg.internal_date
+            )
+
+          target_cat = Map.get(categories_by_id, clamped.category_id) || fallback_cat
+
           {:ok, updated} =
             Mail.upsert_message_metadata(user_id, %{
               account_id: msg.account_id,
@@ -716,11 +741,11 @@ defmodule CennadWeb.ApiController do
               category_id: target_cat && target_cat.id,
               flags: msg.flags,
               encrypted_envelope: msg.encrypted_envelope,
-              priority: clamped_prio,
-              spam_score: spam_score,
+              priority: clamped.priority,
+              spam_score: clamped.spam_score,
               triage_status: "triaged",
-              ai_model: model_used,
-              ai_reasoning_encrypted: reasoning,
+              ai_model: clamped.ai_model,
+              ai_reasoning_encrypted: clamped.reasoning,
               provenance: msg.provenance,
               tracker_count: msg.tracker_count
             })
@@ -770,18 +795,7 @@ defmodule CennadWeb.ApiController do
             end
 
           serialized = Ingest.serialize_message_metadata(final_msg, categories_by_id)
-
-          Phoenix.PubSub.broadcast(
-            Cennad.PubSub,
-            Runtime.user_topic(user_id),
-            {:mail_synced,
-             %{
-               user_id: user_id,
-               notify_policy: "none",
-               message: serialized,
-               hydrated: nil
-             }}
-          )
+          broadcast_mail_synced(user_id, [serialized])
 
           [serialized]
         else
@@ -938,7 +952,9 @@ defmodule CennadWeb.ApiController do
           })
 
         categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
-        json(conn, %{message: Ingest.serialize_message_metadata(updated, categories_map)})
+        serialized = Ingest.serialize_message_metadata(updated, categories_map)
+        broadcast_mail_synced(user_id, [serialized])
+        json(conn, %{message: serialized})
       else
         _ ->
           conn |> put_status(:not_found) |> json(%{error: "not_found"})
@@ -978,9 +994,11 @@ defmodule CennadWeb.ApiController do
 
       categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
       playbook = Mail.latest_playbook(user_id)
+      serialized = Ingest.serialize_message_metadata(updated, categories_map)
+      broadcast_mail_synced(user_id, [serialized])
 
       json(conn, %{
-        message: Ingest.serialize_message_metadata(updated, categories_map),
+        message: serialized,
         playbook: serialize_playbook(playbook)
       })
     else
@@ -1237,8 +1255,11 @@ defmodule CennadWeb.ApiController do
       end)
     end
 
+    serialized_msgs = Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
+    broadcast_mail_synced(user_id, serialized_msgs)
+
     json(conn, %{
-      messages: Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
+      messages: serialized_msgs
     })
   end
 
@@ -1302,8 +1323,11 @@ defmodule CennadWeb.ApiController do
           end
         end)
 
+      serialized_msgs = Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
+      broadcast_mail_synced(user_id, serialized_msgs)
+
       json(conn, %{
-        messages: Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
+        messages: serialized_msgs
       })
     end
   end
@@ -1363,6 +1387,22 @@ defmodule CennadWeb.ApiController do
   end
 
   # Serializers & helpers
+
+  defp broadcast_mail_synced(user_id, serialized_messages) when is_list(serialized_messages) do
+    Enum.each(serialized_messages, fn serialized ->
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Runtime.user_topic(user_id),
+        {:mail_synced,
+         %{
+           user_id: user_id,
+           notify_policy: "none",
+           message: serialized,
+           hydrated: nil
+         }}
+      )
+    end)
+  end
 
   defp apply_single_move(_user_id, _msg, nil, _dest), do: {[], nil}
 

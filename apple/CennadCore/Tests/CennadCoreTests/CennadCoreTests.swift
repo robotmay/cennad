@@ -2049,4 +2049,103 @@ struct CennadCoreTests {
         #expect(updated.isHydrated == true)
         #expect(updated.readablePlainTextBody.count > 300)
     }
+
+    @Test("OnDeviceTriageClassifier clamps platform broadcasts out of personal/quarantine and routine status out of urgent")
+    func onDeviceTriagePlatformAndPriorityClamps() {
+        let allowed: Set<String> = ["personal", "newsletters", "transactional", "security", "quarantine"]
+
+        for (addr, domain, subj) in [
+            ("no-reply@info.patreon.com", "info.patreon.com", "Dracula Karaoke"),
+            ("noreply@bandcamp.com", "bandcamp.com", "New message from Mawkin"),
+            ("no-reply@youtube.com", "youtube.com", "Alex Morgan, here's your 2026 Year in Review"),
+            ("ebay@ebay.com", "ebay.com", "contax, fivestarcamera: 3 matches")
+        ] {
+            let clamped = OnDeviceTriageClassifier.sanitizeVerdict(
+                categorySlug: "personal",
+                priority: "normal",
+                spamScore: 0.05,
+                reasoning: "Genuine personal update",
+                allowedSlugs: allowed,
+                trustLevel: "verified",
+                subject: subj,
+                fromAddress: addr,
+                fromDomain: domain
+            )
+            #expect(clamped.categorySlug == "newsletters")
+        }
+
+        let coolify = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "personal",
+            priority: "urgent",
+            spamScore: 0.01,
+            reasoning: "Critical database backup",
+            allowedSlugs: allowed,
+            trustLevel: "verified",
+            subject: "Coolify: Backup succeeded locally",
+            fromAddress: "system@studio.example",
+            fromDomain: "afternoonrobot.co.uk"
+        )
+        #expect(coolify.categorySlug == "transactional")
+        #expect(coolify.priority == "normal")
+
+        let ebayQuarantine = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "quarantine",
+            priority: "low",
+            spamScore: 0.88,
+            reasoning: "Generic product search",
+            allowedSlugs: allowed,
+            trustLevel: "verified",
+            subject: "mamiya 645 80mm: 4 matches",
+            fromAddress: "ebay@ebay.com",
+            fromDomain: "ebay.com"
+        )
+        #expect(ebayQuarantine.categorySlug == "newsletters")
+        #expect(ebayQuarantine.spamScore <= 0.15)
+
+        let hitchedLead = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "personal",
+            priority: "urgent",
+            spamScore: 0.01,
+            reasoning: "New wedding inquiry",
+            allowedSlugs: allowed,
+            trustLevel: "verified",
+            subject: "You've received a new lead!",
+            fromAddress: "feedback@hitched.email",
+            fromDomain: "hitched.email"
+        )
+        #expect(hitchedLead.categorySlug == "personal")
+        #expect(hitchedLead.priority == "urgent")
+    }
+
+    @Test("SyncEngine.markVerdictBulk with priority normal demotes urgent messages locally")
+    @MainActor
+    func markVerdictBulkDemotesPriority() async throws {
+        let store = try MailStore()
+        let m1 = sampleWireMessage(
+            id: "prio-m1",
+            uid: 101,
+            subject: "Backup succeeded",
+            categorySlug: "transactional",
+            priority: "urgent",
+            syncSeq: 1
+        )
+        try store.upsertMessagesFromWire([m1], newSyncSeq: 1)
+
+        let engine = SyncEngine(store: store, credentials: InMemoryCredentialStore())
+        engine.reloadFromLocalStore()
+        #expect(engine.unreadPriorityRows.contains(where: { $0.id == "prio-m1" }))
+
+        await engine.markVerdictBulk(
+            ["prio-m1"],
+            verdict: "keep",
+            categorySlug: "transactional",
+            priority: "normal",
+            recordInGuide: true
+        )
+
+        let updated = try #require(try store.getMessage(id: "prio-m1"))
+        #expect(updated.priority == "normal")
+        #expect(updated.triageStatus == "manual")
+        #expect(!engine.unreadPriorityRows.contains(where: { $0.id == "prio-m1" }))
+    }
 }

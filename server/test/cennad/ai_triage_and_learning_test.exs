@@ -340,4 +340,109 @@ defmodule Cennad.AiTriageAndLearningTest do
     assert {:ok, %{category_slug: "transactional", priority: "normal", ai_model: "glm-5.3-flash"}} =
              Triage.evaluate_message(user.id, mime_dhl, prov_dhl, priv_dhl, test_ai_config())
   end
+
+  test "post-LLM clamps keep Personal strictly human, rescue verified platform updates, and clamp routine status/alerts" do
+    {:ok, user} =
+      Accounts.register_user(%{
+        email: "clamps-tester@cennad.wales",
+        password: "super-secure-password-123"
+      })
+
+    categories = Mail.list_categories(user.id)
+
+    # 1. Automated/platform broadcasts (eBay, Patreon, Bandcamp, YouTube) must NEVER land in Personal
+    for {addr, domain, subj} <- [
+          {"ebay@ebay.com", "ebay.com", "contax, fivestarcamera: 3 new matches"},
+          {"no-reply@info.patreon.com", "info.patreon.com", "Dracula Karaoke and Instrumentals"},
+          {"secondwindgroup@creator.patreon.com", "creator.patreon.com", "Valve Won't Admit AI Slop"},
+          {"noreply@bandcamp.com", "bandcamp.com", "New message from Mawkin"},
+          {"no-reply@youtube.com", "youtube.com", "Alex Morgan, here's your 2026 Year in Review"}
+        ] do
+      res =
+        Triage.apply_post_llm_clamps(
+          user.id,
+          categories,
+          %{from_address: addr, from_domain: domain, subject: subj},
+          %{trust_level: "verified", cold_outreach_signals: [], unsubscribe: %{}},
+          %{disguised_links: []},
+          %{
+            category_slug: "personal",
+            priority: "normal",
+            spam_score: 0.05,
+            model_used: "apple_foundation_models",
+            reasoning: "Genuine personal update"
+          }
+        )
+
+      assert res.category_slug == "newsletters", "expected #{addr} to clamp to newsletters, got #{res.category_slug}"
+    end
+
+    # 2. System/backup status emails (e.g. Coolify: Backup succeeded locally) clamp out of Personal & Urgent
+    coolify_res =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{
+          from_address: "system@studio.example",
+          from_domain: "afternoonrobot.co.uk",
+          subject: "Coolify: Backup succeeded locally for postgresql-database"
+        },
+        %{trust_level: "verified", cold_outreach_signals: [], unsubscribe: %{}},
+        %{disguised_links: []},
+        %{
+          category_slug: "personal",
+          priority: "urgent",
+          spam_score: 0.02,
+          model_used: "apple_foundation_models",
+          reasoning: "Critical database backup"
+        }
+      )
+
+    assert coolify_res.category_slug == "transactional"
+    assert coolify_res.priority == "normal"
+
+    # 3. Verified subscribed consumer/creator platform updates (eBay, Patreon) are rescued from Quarantine
+    ebay_q =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{from_address: "ebay@ebay.com", from_domain: "ebay.com", subject: "mamiya 645 80mm: 4 matches"},
+        %{trust_level: "verified", cold_outreach_signals: [], unsubscribe: %{}},
+        %{disguised_links: []},
+        %{
+          category_slug: "quarantine",
+          priority: "low",
+          spam_score: 0.85,
+          model_used: "apple_foundation_models",
+          reasoning: "Generic product search"
+        }
+      )
+
+    assert ebay_q.category_slug == "newsletters"
+    assert ebay_q.spam_score <= 0.15
+
+    # 4. Genuine customer lead emails (e.g. feedback@hitched.email) stay eligible for Personal
+    hitched =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{
+          from_address: "feedback@hitched.email",
+          from_domain: "hitched.email",
+          subject: "You've received a new lead!"
+        },
+        %{trust_level: "verified", cold_outreach_signals: [], unsubscribe: %{}},
+        %{disguised_links: []},
+        %{
+          category_slug: "personal",
+          priority: "urgent",
+          spam_score: 0.01,
+          model_used: "apple_foundation_models",
+          reasoning: "Direct wedding inquiry"
+        }
+      )
+
+    assert hitched.category_slug == "personal"
+    assert hitched.priority == "urgent"
+  end
 end

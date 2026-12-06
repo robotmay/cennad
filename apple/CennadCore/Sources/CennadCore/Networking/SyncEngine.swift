@@ -8,7 +8,11 @@ public final class SyncEngine {
     public var currentUser: CennadUser?
     public var isRestoringSession: Bool = false
     public var serverURLString: String
-    public static let pageSize: Int = 200
+    #if os(iOS)
+    public static let pageSize: Int = 60
+    #else
+    public static let pageSize: Int = 150
+    #endif
     public var listPageSize: Int = SyncEngine.pageSize
     private var isLoadingMorePage: Bool = false
 
@@ -117,6 +121,8 @@ public final class SyncEngine {
     private var pendingWatermarkUpdates: [String: Double] = [:]
     @ObservationIgnored
     private var watermarkSyncTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var bucketWatermarkTask: Task<Void, Never>?
 
     public let store: MailStore
     public let credentials: any CredentialStore
@@ -881,7 +887,7 @@ public final class SyncEngine {
         let cats = self.categories
         let pbMarkdown = self.playbook?.markdown
         let storeRef = self.store
-        let classifier = self.onDeviceClassifierOverride ?? { msg, cats, pb in
+        let classifier = self.onDeviceClassifierOverride ?? { [weak self] msg, cats, pb in
             let corrections = (try? storeRef.recentManualCorrections(
                 forFromAddress: msg.fromAddress,
                 fromDomain: msg.fromDomain,
@@ -891,13 +897,17 @@ public final class SyncEngine {
                 .first(where: { $0.id == msg.accountId })?
                 .formattedTriageContext
             let globalCtx = (try? storeRef.allGeneralPreferences())?["global_triage_context"]
+            let isKnown = await MainActor.run {
+                self?.contactsBridge.lookup(email: msg.fromAddress) != nil
+            }
             return try await OnDeviceTriageClassifier.classify(
                 message: msg,
                 categories: cats,
                 playbookMarkdown: pb,
                 manualCorrections: corrections,
                 accountContext: accountCtx,
-                globalContext: globalCtx
+                globalContext: globalCtx,
+                isKnownContact: isKnown
             )
         }
 
@@ -1551,11 +1561,16 @@ public final class SyncEngine {
                 try? storeRef.upsertLiveMessage(frame.message, hydrated: frame.hydrated)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    if frame.message.deletedAt != nil {
+                        self.selectedMessageIds.remove(frame.message.id)
+                        if self._singleSelectedId == frame.message.id {
+                            self._singleSelectedId = nil
+                        }
+                    }
                     self.hydrationRevision &+= 1
-                    if frame.hydrated == nil && frame.message.categorySlug != "quarantine" {
+                    self.scheduleCoalescedLocalReload()
+                    if frame.hydrated == nil && frame.message.categorySlug != "quarantine" && frame.message.deletedAt == nil {
                         await self.ensureMessageHydrated(frame.message.id)
-                    } else {
-                        self.scheduleCoalescedLocalReload()
                     }
                     if frame.message.triageStatus == "awaiting_device_ai" {
                         await self.runOnDeviceTriageIfNeeded()
@@ -1583,11 +1598,16 @@ public final class SyncEngine {
         showPriorityOnly = priorityOnly
         selectedCategorySlug = categorySlug
         selectedMessageIds = []
+        #if os(iOS)
+        reloadMessageWindowOnly(refreshOtherSummaries: false)
+        scheduleDeferredBucketWatermarkRefresh(markCurrentAsViewed: isMessageListVisible)
+        #else
         let willMarkViewed = isMessageListVisible && currentMailboxBucketKey != nil
         reloadMessageWindowOnly(refreshOtherSummaries: !willMarkViewed)
         if willMarkViewed {
             markCurrentBucketViewed()
         }
+        #endif
     }
 
     public func selectSpecialMailbox(_ scope: MailboxScope) {
@@ -1705,11 +1725,20 @@ public final class SyncEngine {
         }
     }
 
-    public func markVerdictBulk(_ messageIds: [String], verdict: String, categorySlug: String) async {
+    public func markVerdictBulk(
+        _ messageIds: [String],
+        verdict: String,
+        categorySlug: String,
+        priority: String? = nil,
+        recordInGuide: Bool = false
+    ) async {
         let ids = Array(Set(messageIds)).filter { !$0.isEmpty }
         guard !ids.isEmpty else { return }
 
-        let shouldClearSelection = (verdict == "junk") || (selectedCategorySlug != nil && selectedCategorySlug != categorySlug)
+        let shouldClearSelection =
+            (verdict == "junk") ||
+            (selectedCategorySlug != nil && selectedCategorySlug != categorySlug) ||
+            (showPriorityOnly && priority != nil && priority != "urgent")
         if shouldClearSelection {
             selectedMessageIds.subtract(ids)
             if let single = _singleSelectedId, ids.contains(single) {
@@ -1717,12 +1746,29 @@ public final class SyncEngine {
             }
         }
 
+        let excerptsById: [String: String] = {
+            guard recordInGuide || priority != nil else { return [:] }
+            var map: [String: String] = [:]
+            for id in ids {
+                if let msg = try? store.getMessage(id: id) {
+                    let text = msg.readablePlainTextBody
+                    if !text.isEmpty {
+                        map[id] = String(text.prefix(320))
+                    }
+                }
+            }
+            return map
+        }()
+
         guard let token = currentToken, let client = try? makeClient() else {
             for id in ids {
                 try? store.applyLocalFeedback(
                     messageId: id,
                     verdict: verdict,
                     categorySlug: categorySlug,
+                    bodyExcerpt: excerptsById[id],
+                    priority: priority,
+                    recordInGuide: recordInGuide,
                     queueOffline: true
                 )
             }
@@ -1735,6 +1781,9 @@ public final class SyncEngine {
                 messageId: id,
                 verdict: verdict,
                 categorySlug: categorySlug,
+                bodyExcerpt: excerptsById[id],
+                priority: priority,
+                recordInGuide: recordInGuide,
                 queueOffline: false
             )
         }
@@ -1745,12 +1794,16 @@ public final class SyncEngine {
             returning: [(String, CennadAPIClient.FeedbackResponse?)].self
         ) { group in
             for id in ids {
+                let excerpt = excerptsById[id]
                 group.addTask {
                     let res = try? await client.submitFeedback(
                         token: token,
                         messageId: id,
                         verdict: verdict,
-                        categorySlug: categorySlug
+                        categorySlug: categorySlug,
+                        bodyExcerpt: excerpt,
+                        priority: priority,
+                        recordInGuide: recordInGuide
                     )
                     return (id, res)
                 }
@@ -1777,6 +1830,9 @@ public final class SyncEngine {
                     messageId: id,
                     verdict: verdict,
                     categorySlug: categorySlug,
+                    bodyExcerpt: excerptsById[id],
+                    priority: priority,
+                    recordInGuide: recordInGuide,
                     queueOffline: true
                 )
             }
@@ -2062,7 +2118,7 @@ public final class SyncEngine {
 
     public func loadMoreMessagesIfNearEnd(appearingRowId: String) {
         guard hasMoreMessages && !isLoadingMorePage else { return }
-        if messageRows.suffix(40).contains(where: { $0.id == appearingRowId }) {
+        if messageRows.suffix(15).contains(where: { $0.id == appearingRowId }) {
             isLoadingMorePage = true
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -2128,7 +2184,11 @@ public final class SyncEngine {
     public func setMessageListVisible(_ visible: Bool) {
         isMessageListVisible = visible
         if visible {
+            #if os(iOS)
+            scheduleDeferredBucketWatermarkRefresh(markCurrentAsViewed: true)
+            #else
             markCurrentBucketViewed()
+            #endif
         }
     }
 
@@ -2142,9 +2202,65 @@ public final class SyncEngine {
         let ts = latest[bucketKey] ?? 0
         let advanced = (try? store.markBucketViewed(bucketKey, upTo: ts)) ?? false
         bucketsWithNewMessages.remove(bucketKey)
-        refreshOtherCategoriesNewSummaries()
+        refreshOtherCategoriesNewSummaries(latestTimestamps: latest)
         if advanced && ts > 0 {
             queueBucketWatermarksSync([bucketKey: ts])
+        }
+    }
+
+    private func scheduleDeferredBucketWatermarkRefresh(markCurrentAsViewed: Bool) {
+        bucketWatermarkTask?.cancel()
+        if markCurrentAsViewed,
+           let key = currentMailboxBucketKey,
+           bucketsWithNewMessages.contains(key) {
+            bucketsWithNewMessages.remove(key)
+        }
+
+        let targetBucketKey = markCurrentAsViewed ? currentMailboxBucketKey : nil
+        let scope = selectedMailboxScope
+        let currentSlug = selectedCategorySlug
+        let cats = categories
+        let storeRef = self.store
+
+        bucketWatermarkTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self else { return }
+
+            let result = await Task.detached(priority: .utility) { () -> (bucketKey: String?, latestTs: Double, advanced: Bool, summaries: [OtherCategoryNewSummary]?) in
+                let latest = (try? storeRef.bucketLatestTimestamps()) ?? [:]
+                var advanced = false
+                var latestTs: Double = 0
+                if let key = targetBucketKey {
+                    latestTs = latest[key] ?? 0
+                    advanced = (try? storeRef.markBucketViewed(key, upTo: latestTs)) ?? false
+                }
+                #if os(iOS)
+                let summaries: [OtherCategoryNewSummary]?
+                if scope == .inbox, currentSlug != nil {
+                    summaries = (try? storeRef.otherCategoryNewCounts(
+                        excluding: currentSlug,
+                        categories: cats,
+                        latestTimestamps: latest
+                    )) ?? []
+                } else {
+                    summaries = []
+                }
+                #else
+                let summaries: [OtherCategoryNewSummary]? = nil
+                #endif
+                return (targetBucketKey, latestTs, advanced, summaries)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            if let key = result.bucketKey {
+                self.bucketsWithNewMessages.remove(key)
+                if result.advanced && result.latestTs > 0 {
+                    self.queueBucketWatermarksSync([key: result.latestTs])
+                }
+            }
+            if let summaries = result.summaries, summaries != self.otherCategoriesNewSummaries {
+                self.otherCategoriesNewSummaries = summaries
+            }
         }
     }
 
@@ -2194,15 +2310,21 @@ public final class SyncEngine {
         }
     }
 
-    private func refreshOtherCategoriesNewSummaries() {
+    private func refreshOtherCategoriesNewSummaries(latestTimestamps: [String: Double]? = nil) {
         guard selectedMailboxScope == .inbox, selectedCategorySlug != nil else {
-            otherCategoriesNewSummaries = []
+            if !otherCategoriesNewSummaries.isEmpty {
+                otherCategoriesNewSummaries = []
+            }
             return
         }
-        otherCategoriesNewSummaries = (try? store.otherCategoryNewCounts(
+        let updated = (try? store.otherCategoryNewCounts(
             excluding: selectedCategorySlug,
-            categories: categories
+            categories: categories,
+            latestTimestamps: latestTimestamps
         )) ?? []
+        if updated != otherCategoriesNewSummaries {
+            otherCategoriesNewSummaries = updated
+        }
     }
 
     private func refreshNewMessageBuckets() {
@@ -2242,7 +2364,7 @@ public final class SyncEngine {
             }
         }
         bucketsWithNewMessages = updatedSet
-        refreshOtherCategoriesNewSummaries()
+        refreshOtherCategoriesNewSummaries(latestTimestamps: latest)
     }
 
     private func reloadMessageWindowOnly(refreshOtherSummaries: Bool = true) {
