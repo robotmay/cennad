@@ -900,12 +900,24 @@ private struct MessageHeaderView: View {
         return message.fromAddress
     }
 
+    private var isOwnSentMessage: Bool {
+        prov.trustLevel != "suspicious" && (
+            prov.trustLevel == "sent" ||
+            message.aiModel == "outbound" ||
+            message.mailbox.lowercased().contains("sent")
+        )
+    }
+
     private var quietMetadataLine: String {
         var parts: [String] = []
-        switch prov.trustLevel {
-        case "verified": parts.append("Verified")
-        case "suspicious": parts.append("Suspicious origin")
-        default: parts.append("Unaligned sender")
+        if isOwnSentMessage {
+            parts.append("Sent from your account")
+        } else {
+            switch prov.trustLevel {
+            case "verified": parts.append("Verified")
+            case "suspicious": parts.append("Suspicious origin")
+            default: parts.append("Unaligned sender")
+            }
         }
 
         if let esp = prov.sendingEsp, !esp.isEmpty {
@@ -921,6 +933,7 @@ private struct MessageHeaderView: View {
     }
 
     private var trustIconName: String {
+        if isOwnSentMessage { return "paperplane.fill" }
         switch prov.trustLevel {
         case "verified": return "checkmark.shield.fill"
         case "suspicious": return "exclamationmark.shield.fill"
@@ -950,6 +963,7 @@ private struct MessageHeaderView: View {
     }
 
     private var trustColor: Color {
+        if isOwnSentMessage { return .secondary }
         switch prov.trustLevel {
         case "verified": return .green
         case "suspicious": return .red
@@ -1026,14 +1040,33 @@ private struct OriginInspectorCard: View {
             ?? message.categorySlug.capitalized
     }
 
+    private var isOwnSentWithoutInboundAuth: Bool {
+        let isSent = prov.trustLevel != "suspicious" && (
+            prov.trustLevel == "sent" ||
+            message.aiModel == "outbound" ||
+            message.mailbox.lowercased().contains("sent")
+        )
+        let spf = prov.auth?.spf ?? "none"
+        let dkim = prov.auth?.dkim ?? "none"
+        let dmarc = prov.auth?.dmarc ?? "none"
+        return isSent && spf == "none" && dkim == "none" && dmarc == "none"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 6) {
                 GridRow {
                     InspectorLabel("Auth")
-                    Text("SPF \(prov.auth?.spf ?? "none") · DKIM \(prov.auth?.dkim ?? "none") · DMARC \(prov.auth?.dmarc ?? "none")")
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .textSelection(.enabled)
+                    if isOwnSentWithoutInboundAuth {
+                        Text("Outbound copy (signed & verified on delivery by recipient's server)")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    } else {
+                        Text("SPF \(prov.auth?.spf ?? "none") · DKIM \(prov.auth?.dkim ?? "none") · DMARC \(prov.auth?.dmarc ?? "none")")
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
                 }
 
                 if let dkimDomains = prov.auth?.dkimDomains, !dkimDomains.isEmpty {
@@ -1078,16 +1111,18 @@ private struct OriginInspectorCard: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button("Quarantine @\(message.fromDomain)") {
-                    Task {
-                        try? await engine.addBlockingRule(
-                            ruleType: "domain",
-                            pattern: message.fromDomain
-                        )
+                if !isOwnSentWithoutInboundAuth {
+                    Button("Quarantine @\(message.fromDomain)") {
+                        Task {
+                            try? await engine.addBlockingRule(
+                                ruleType: "domain",
+                                pattern: message.fromDomain
+                            )
+                        }
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
                 if let esp = prov.sendingEsp {
                     Button("Block \(esp)") {

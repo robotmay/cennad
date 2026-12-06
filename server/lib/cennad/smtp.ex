@@ -238,6 +238,15 @@ defmodule Cennad.SMTP do
   defp record_outbound_sent_message(user_id, account, raw_rfc5322, opts \\ []) do
     mime = MIME.parse(raw_rfc5322)
     prov = Cennad.Provenance.analyze(mime)
+
+    prov =
+      if prov.trust_level == "caution" and prov.auth.spf == "none" and prov.auth.dkim == "none" and
+           prov.auth.dmarc == "none" do
+        %{prov | trust_level: "sent"}
+      else
+        prov
+      end
+
     effective_uid = Keyword.get(opts, :append_uid) || -System.unique_integer([:positive])
     effective_uv = Keyword.get(opts, :append_uid_validity) || 1
 

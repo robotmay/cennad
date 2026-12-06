@@ -825,8 +825,16 @@ private struct ComposeBodyEditor: UIViewRepresentable {
         tv.text = text
         if placeCursorAtTopOnFirstFocus {
             tv.selectedRange = NSRange(location: 0, length: 0)
+            Self.scrollToTop(tv)
         }
         return tv
+    }
+
+    private static func scrollToTop(_ textView: UITextView) {
+        let topOffset = CGPoint(x: 0, y: -textView.adjustedContentInset.top)
+        if textView.contentOffset != topOffset {
+            textView.setContentOffset(topOffset, animated: false)
+        }
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
@@ -837,7 +845,7 @@ private struct ComposeBodyEditor: UIViewRepresentable {
             if placeCursorAtTopOnFirstFocus && !context.coordinator.userDidEdit {
                 let top = NSRange(location: 0, length: 0)
                 uiView.selectedRange = top
-                uiView.scrollRangeToVisible(top)
+                Self.scrollToTop(uiView)
             }
         }
 
@@ -874,7 +882,7 @@ private struct ComposeBodyEditor: UIViewRepresentable {
                 didPlaceInitialTopCursor = true
                 let top = NSRange(location: 0, length: 0)
                 textView.selectedRange = top
-                textView.scrollRangeToVisible(top)
+                ComposeBodyEditor.scrollToTop(textView)
             }
 
             _ = textView.becomeFirstResponder()
@@ -884,7 +892,7 @@ private struct ComposeBodyEditor: UIViewRepresentable {
                     guard let self, let textView, !self.userDidEdit else { return }
                     let top = NSRange(location: 0, length: 0)
                     textView.selectedRange = top
-                    textView.scrollRangeToVisible(top)
+                    ComposeBodyEditor.scrollToTop(textView)
                 }
             }
         }
@@ -896,7 +904,7 @@ private struct ComposeBodyEditor: UIViewRepresentable {
                 guard let self, let textView, !self.userDidEdit else { return }
                 let top = NSRange(location: 0, length: 0)
                 textView.selectedRange = top
-                textView.scrollRangeToVisible(top)
+                ComposeBodyEditor.scrollToTop(textView)
             }
         }
 
@@ -939,10 +947,20 @@ private struct ComposeBodyEditor: NSViewRepresentable {
             textView.string = text
             if placeCursorAtTopOnFirstFocus {
                 textView.setSelectedRange(NSRange(location: 0, length: 0))
+                Self.scrollToTop(textView)
             }
         }
 
         return scrollView
+    }
+
+    private static func scrollToTop(_ textView: NSTextView) {
+        if let scrollView = textView.enclosingScrollView {
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        } else {
+            textView.scroll(.zero)
+        }
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
@@ -954,7 +972,7 @@ private struct ComposeBodyEditor: NSViewRepresentable {
             if placeCursorAtTopOnFirstFocus && !context.coordinator.userDidEdit {
                 let top = NSRange(location: 0, length: 0)
                 textView.setSelectedRange(top)
-                textView.scrollRangeToVisible(top)
+                Self.scrollToTop(textView)
             }
         }
 
@@ -993,12 +1011,12 @@ private struct ComposeBodyEditor: NSViewRepresentable {
                 didPlaceInitialTopCursor = true
                 let top = NSRange(location: 0, length: 0)
                 textView.setSelectedRange(top)
-                textView.scrollRangeToVisible(top)
+                ComposeBodyEditor.scrollToTop(textView)
                 DispatchQueue.main.async { [weak self, weak textView] in
                     guard let self, let textView, !self.userDidEdit else { return }
                     let top = NSRange(location: 0, length: 0)
                     textView.setSelectedRange(top)
-                    textView.scrollRangeToVisible(top)
+                    ComposeBodyEditor.scrollToTop(textView)
                 }
             }
         }

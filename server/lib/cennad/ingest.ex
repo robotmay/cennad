@@ -1128,6 +1128,16 @@ defmodule Cennad.Ingest do
     uid = fetched.uid
     mime = MIME.parse(raw)
     prov = Provenance.analyze(mime)
+    sent_box = account.sent_mailbox || "Sent"
+    is_sent_folder? = mailbox_name == sent_box or String.downcase(mailbox_name) == "sent"
+
+    prov =
+      if is_sent_folder? and prov.trust_level == "caution" and prov.auth.spf == "none" and
+           prov.auth.dkim == "none" and prov.auth.dmarc == "none" do
+        %{prov | trust_level: "sent"}
+      else
+        prov
+      end
 
     privacy =
       TrackerInspector.inspect_and_sanitize(mime.html_raw,

@@ -370,13 +370,6 @@ struct MessageListView: View {
                 }
                 .tint(.teal)
             } else {
-                Button(role: .destructive) {
-                    let swipeIds = engine.expandThreadMessageIds([row.id])
-                    Task { await engine.moveMessages(swipeIds, to: "trash") }
-                } label: {
-                    Label("Bin", systemImage: "trash")
-                }
-
                 Button {
                     if let existing = try? engine.store.getMessage(id: row.id) {
                         onReclassify(existing)
@@ -395,6 +388,13 @@ struct MessageListView: View {
                     Label("Reclassify", systemImage: "arrow.triangle.branch")
                 }
                 .tint(.indigo)
+
+                Button(role: .destructive) {
+                    let swipeIds = engine.expandThreadMessageIds([row.id])
+                    Task { await engine.moveMessages(swipeIds, to: "trash") }
+                } label: {
+                    Label("Bin", systemImage: "trash")
+                }
             }
         }
         .swipeActions(edge: .leading) {
@@ -1202,7 +1202,9 @@ private struct MessageRowView: View, Equatable {
                             .foregroundStyle(.secondary)
                     }
 
-                    ProvenanceTrustDot(trustLevel: row.trustLevel)
+                    if !row.mailbox.lowercased().contains("sent") && row.trustLevel != "sent" {
+                        ProvenanceTrustDot(trustLevel: row.trustLevel)
+                    }
 
                     Text(row.formattedTimestamp)
                         .font(.system(size: timestampFontSize))
