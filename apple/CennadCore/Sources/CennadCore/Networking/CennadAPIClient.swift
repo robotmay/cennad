@@ -380,6 +380,7 @@ public final class CennadAPIClient: Sendable {
         public let spamScore: Double
         public let reasoning: String
         public let modelUsed: String
+        public let excludedCategorySlugs: [String]?
 
         enum CodingKeys: String, CodingKey {
             case messageId = "message_id"
@@ -388,6 +389,7 @@ public final class CennadAPIClient: Sendable {
             case spamScore = "spam_score"
             case reasoning
             case modelUsed = "model_used"
+            case excludedCategorySlugs = "excluded_category_slugs"
         }
 
         public init(
@@ -396,7 +398,8 @@ public final class CennadAPIClient: Sendable {
             priority: String,
             spamScore: Double,
             reasoning: String,
-            modelUsed: String = "apple_foundation_models"
+            modelUsed: String = "apple_foundation_models",
+            excludedCategorySlugs: [String]? = nil
         ) {
             self.messageId = messageId
             self.categorySlug = categorySlug
@@ -404,6 +407,7 @@ public final class CennadAPIClient: Sendable {
             self.spamScore = spamScore
             self.reasoning = reasoning
             self.modelUsed = modelUsed
+            self.excludedCategorySlugs = excludedCategorySlugs
         }
     }
 
@@ -639,6 +643,32 @@ public final class CennadAPIClient: Sendable {
                 recordInGuide: recordInGuide
             )
         )
+    }
+
+    public func reclassifyWrongCategory(
+        token: String,
+        messageId: String,
+        excludedCategorySlugs: [String],
+        bodyExcerpt: String? = nil
+    ) async throws -> MessageWireDTO {
+        struct Body: Encodable {
+            let excludedCategorySlugs: [String]
+            let bodyExcerpt: String?
+            enum CodingKeys: String, CodingKey {
+                case excludedCategorySlugs = "excluded_category_slugs"
+                case bodyExcerpt = "body_excerpt"
+            }
+        }
+        struct Wrapper: Decodable {
+            let message: MessageWireDTO
+        }
+        let resp: Wrapper = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/messages/\(Self.encodePathSegment(messageId))/reclassify_wrong_category",
+            token: token,
+            body: Body(excludedCategorySlugs: excludedCategorySlugs, bodyExcerpt: bodyExcerpt)
+        )
+        return resp.message
     }
 
     public func oneClickUnsubscribe(token: String, messageId: String) async throws {

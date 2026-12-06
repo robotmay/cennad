@@ -2375,4 +2375,57 @@ struct CennadCoreTests {
         #expect(await MainActor.run { engine.hasNewMessagesSinceLastViewed(forBucket: nlKey) } == false)
         await MainActor.run { try? engine.logout() }
     }
+
+    @Test("OnDeviceTriageClassifier wrong-category prompts exclude rejected categories and block ping-pong in sanitizeVerdict")
+    func testOnDeviceWrongCategoryPromptAndExclusion() throws {
+        let store = try MailStore(path: nil)
+        let dto = sampleWireMessage(
+            id: "od-wrong-1",
+            uid: 12,
+            subject: "Weekly Platform Digest",
+            fromAddress: "digest@platform.example",
+            categorySlug: "personal",
+            syncSeq: 1
+        )
+        try store.upsertMessagesFromWire([dto], newSyncSeq: 1)
+        let msg = try #require(try store.getMessage(id: "od-wrong-1"))
+
+        let cats = [
+            CategoryRecord(id: "c1", slug: "personal", name: "People", icon: "person.2", color: "blue", aiDescription: "Humans", notifyPolicy: "push", moveToJunk: false, isSystem: true, sortOrder: 10),
+            CategoryRecord(id: "c2", slug: "newsletters", name: "Newsletters", icon: "newspaper", color: "teal", aiDescription: "Digests", notifyPolicy: "silent_badge", moveToJunk: false, isSystem: true, sortOrder: 20),
+            CategoryRecord(id: "c3", slug: "transactional", name: "Transactional", icon: "receipt", color: "indigo", aiDescription: "Receipts", notifyPolicy: "badge", moveToJunk: false, isSystem: true, sortOrder: 30)
+        ]
+
+        let instr = OnDeviceTriageClassifier.buildInstructions(
+            categories: cats,
+            playbookMarkdown: nil,
+            rejectedCategorySlugs: ["personal", "transactional"]
+        )
+        #expect(!instr.contains("- people ("))
+        #expect(!instr.contains("- transactional ("))
+        #expect(instr.contains("- newsletters ("))
+
+        let prompt = OnDeviceTriageClassifier.buildUserPrompt(
+            for: msg,
+            rejectedCategoryNames: ["People", "Transactional"],
+            previousReasoning: "Wrongly assumed human correspondent"
+        )
+        #expect(prompt.contains("User Correction: The user marked the previous category (People, Transactional) as WRONG."))
+        #expect(prompt.contains("Wrongly assumed human correspondent"))
+
+        // Even if model echoes an excluded slug ("people" or "transactional"), sanitizeVerdict forces remaining allowed slug
+        let sanitized = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "people",
+            priority: "normal",
+            spamScore: 0.05,
+            reasoning: "Recategorized as digest",
+            allowedSlugs: Set(cats.map(\.slug)),
+            trustLevel: "verified",
+            subject: msg.cleanSubject,
+            fromAddress: msg.fromAddress,
+            fromDomain: msg.fromDomain,
+            excludedSlugs: ["personal", "transactional"]
+        )
+        #expect(sanitized.categorySlug == "newsletters")
+    }
 }

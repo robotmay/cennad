@@ -375,7 +375,8 @@ struct MessageListView: View {
             showDomainHint: engine.showSenderDomainHint,
             categoryIcon: category?.icon,
             categoryName: category?.name,
-            categoryColor: category?.color
+            categoryColor: category?.color,
+            isReclassifying: engine.reclassifyingMessageIds.contains(row.id)
         )
         .equatable()
         .tag(row.id)
@@ -412,21 +413,10 @@ struct MessageListView: View {
                 .tint(.teal)
             } else {
                 Button {
-                    if let existing = try? engine.store.getMessage(id: row.id) {
-                        onReclassify(existing)
-                        if !existing.isHydrated {
-                            Task { await engine.ensureMessageHydrated(row.id) }
-                        }
-                    } else {
-                        Task {
-                            await engine.ensureMessageHydrated(row.id)
-                            if let full = try? engine.store.getMessage(id: row.id) {
-                                onReclassify(full)
-                            }
-                        }
-                    }
+                    let swipeIds = engine.expandThreadMessageIds([row.id])
+                    Task { await engine.reportWrongCategoryBulk(swipeIds) }
                 } label: {
-                    Label("Reclassify", systemImage: "arrow.triangle.branch")
+                    Label("Wrong Category", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .tint(.indigo)
 
@@ -659,6 +649,18 @@ struct MessageListView: View {
         }
 
         Divider()
+
+        if engine.selectedMailboxScope != .trash {
+            Button {
+                let ids = targetIds(for: row)
+                Task { await engine.reportWrongCategoryBulk(ids) }
+            } label: {
+                Label(
+                    isBulk ? "Wrong Category (\(bulkCount))" : "Wrong Category",
+                    systemImage: "arrow.triangle.2.circlepath"
+                )
+            }
+        }
 
         if !isBulk {
             Button {
@@ -1196,6 +1198,7 @@ private struct MessageRowView: View, Equatable {
     var categoryIcon: String? = nil
     var categoryName: String? = nil
     var categoryColor: String? = nil
+    var isReclassifying: Bool = false
 
     #if os(iOS)
     private let senderFontSize: CGFloat = 17
@@ -1294,7 +1297,11 @@ private struct MessageRowView: View, Equatable {
                             .foregroundStyle(.secondary)
                     }
 
-                    if let categoryIcon, !categoryIcon.isEmpty {
+                    if isReclassifying {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .help("Reclassifying…")
+                    } else if let categoryIcon, !categoryIcon.isEmpty {
                         let label = categoryName ?? row.categorySlug.capitalized
                         Image(systemName: categoryIcon)
                             .font(.system(size: badgeIconSize))

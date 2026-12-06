@@ -1,5 +1,5 @@
 defmodule Cennad.VaultAndTenantIsolationTest do
-  use Cennad.DataCase, async: true
+  use Cennad.DataCase, async: false
   import ExUnit.CaptureLog
 
   alias Cennad.{Accounts, Mail, Repo, Runtime, TenantIsolationError, Vault}

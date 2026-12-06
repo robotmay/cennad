@@ -733,6 +733,12 @@ defmodule CennadWeb.ApiController do
             prompt_manipulation_signals: List.wrap(prov_map["prompt_manipulation_signals"] || [])
           }
 
+          excluded_slugs =
+            case item["excluded_category_slugs"] do
+              list when is_list(list) -> Enum.filter(list, &is_binary/1)
+              _ -> []
+            end
+
           clamped =
             Cennad.Triage.apply_post_llm_clamps(
               user_id,
@@ -748,7 +754,8 @@ defmodule CennadWeb.ApiController do
                 reasoning: reasoning
               },
               internal_date: msg.internal_date,
-              manipulation_signals: clamp_prov.prompt_manipulation_signals
+              manipulation_signals: clamp_prov.prompt_manipulation_signals,
+              excluded_slugs: excluded_slugs
             )
 
           target_cat = Map.get(categories_by_id, clamped.category_id) || fallback_cat
@@ -767,45 +774,7 @@ defmodule CennadWeb.ApiController do
           junk_box = (acct && acct.junk_mailbox) || "Junk"
 
           final_msg =
-            if (target_cat && target_cat.move_to_junk) and updated.mailbox == "INBOX" do
-              moved_loc =
-                if acct && updated.uid > 0 do
-                  case Runtime.move_messages(user_id, acct.id, "INBOX", [updated.uid], junk_box) do
-                    {:ok, %{uid_validity: dv, uid_map: uid_map}} ->
-                      {Map.get(uid_map, updated.uid), dv}
-
-                    _ ->
-                      {nil, nil}
-                  end
-                else
-                  {nil, nil}
-                end
-
-              case Mail.move_message_mailbox(user_id, updated, junk_box) do
-                {:ok, moved} ->
-                  case moved_loc do
-                    {new_uid, dv} when is_integer(new_uid) and new_uid > 0 ->
-                      case Mail.update_message_imap_location(
-                             user_id,
-                             moved.id,
-                             junk_box,
-                             new_uid,
-                             dv
-                           ) do
-                        {:ok, loc_updated} -> loc_updated
-                        _ -> moved
-                      end
-
-                    _ ->
-                      moved
-                  end
-
-                _ ->
-                  updated
-              end
-            else
-              updated
-            end
+            sync_junk_mailbox_transition(user_id, acct, updated, target_cat, junk_box)
 
           serialized = Ingest.serialize_message_metadata(final_msg, categories_by_id)
           broadcast_mail_synced(user_id, [serialized])
@@ -970,6 +939,106 @@ defmodule CennadWeb.ApiController do
     else
       _ ->
         conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  def reclassify_wrong_category(conn, %{"id" => msg_id} = params) do
+    user_id = conn.assigns.user_id
+
+    excluded =
+      case params["excluded_category_slugs"] do
+        list when is_list(list) -> Enum.filter(list, &is_binary/1)
+        _ -> []
+      end
+
+    body_excerpt =
+      if is_binary(params["body_excerpt"]),
+        do: String.slice(params["body_excerpt"], 0, 3_000),
+        else: nil
+
+    with {:ok, _} <- Ecto.UUID.cast(msg_id),
+         %Message{} = msg <- Mail.get_message(user_id, msg_id),
+         %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, msg.account_id) do
+      case Triage.reclassify_wrong_category(user_id, msg,
+             excluded_category_slugs: excluded,
+             body_excerpt: body_excerpt,
+             account_context: Mail.MailAccount.formatted_triage_context(account),
+             ai_config: account.ai_config || %{}
+           ) do
+        {:ok, verdict} ->
+          categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+          target_cat = Map.get(categories_map, verdict.category_id)
+          junk_box = account.junk_mailbox || "Junk"
+
+          {:ok, updated} =
+            Mail.update_message_by_id(user_id, msg.id, %{
+              category_id: target_cat && target_cat.id,
+              priority: verdict.priority,
+              spam_score: verdict.spam_score,
+              triage_status: "triaged",
+              ai_model: verdict.ai_model,
+              ai_reasoning_encrypted: verdict.reasoning
+            })
+
+          final_msg =
+            sync_junk_mailbox_transition(user_id, account, updated, target_cat, junk_box)
+
+          serialized = Ingest.serialize_message_metadata(final_msg, categories_map)
+          broadcast_mail_synced(user_id, [serialized])
+
+          json(conn, %{message: serialized})
+
+        {:error, :missing_ai_api_key} ->
+          conn
+          |> put_status(:unprocessable_entity)
+          |> json(%{error: "Configure an AI API key before reclassifying."})
+
+        {:error, _reason} ->
+          conn
+          |> put_status(:bad_gateway)
+          |> json(%{error: "AI reclassification failed; try again shortly."})
+      end
+    else
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  defp sync_junk_mailbox_transition(user_id, acct, updated, target_cat, junk_box) do
+    should_move_to_junk? = target_cat != nil and target_cat.move_to_junk and updated.mailbox == "INBOX"
+    should_rescue_to_inbox? = target_cat != nil and not target_cat.move_to_junk and updated.mailbox == junk_box
+
+    target_mailbox =
+      cond do
+        should_move_to_junk? -> junk_box
+        should_rescue_to_inbox? -> "INBOX"
+        true -> nil
+      end
+
+    if is_binary(target_mailbox) do
+      src_mailbox = updated.mailbox
+
+      result_msg =
+        case Mail.move_message_mailbox(user_id, updated, target_mailbox) do
+          {:ok, moved} -> moved
+          _ -> updated
+        end
+
+      if acct && (updated.uid > 0 or is_binary(updated.message_id_header)) do
+        run_imap_mutation(user_id, fn ->
+          Ingest.sync_imap_move_and_update_uids(
+            user_id,
+            acct,
+            src_mailbox,
+            target_mailbox,
+            [updated]
+          )
+        end)
+      end
+
+      result_msg
+    else
+      updated
     end
   end
 

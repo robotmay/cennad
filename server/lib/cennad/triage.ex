@@ -124,10 +124,167 @@ defmodule Cennad.Triage do
                 ai_overrides,
                 known_contact?,
                 manipulation_signals,
-                Keyword.get(opts, :account_context)
+                Keyword.get(opts, :account_context),
+                internal_date: Keyword.get(opts, :internal_date)
               )
             end
         end
+    end
+  end
+
+  @doc """
+  Reclassifies an existing message after the user clicks "Wrong Category", excluding the
+  previously rejected category/categories and passing the rejected assessment to the LLM.
+  """
+  @spec reclassify_wrong_category(Ecto.UUID.t(), Cennad.Mail.Message.t(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def reclassify_wrong_category(user_id, %Cennad.Mail.Message{} = msg, opts \\ []) do
+    categories = Mail.list_categories(user_id)
+    current_cat = Enum.find(categories, &(&1.id == msg.category_id))
+    current_slug = (current_cat && current_cat.slug) || "personal"
+
+    raw_excluded =
+      opts
+      |> Keyword.get(:excluded_category_slugs, [])
+      |> Enum.map(&normalize_slug/1)
+
+    initial_excluded = MapSet.new([current_slug | raw_excluded])
+    initial_candidates = Enum.reject(categories, &MapSet.member?(initial_excluded, &1.slug))
+
+    {excluded_set, candidate_categories} =
+      if initial_candidates != [] do
+        {initial_excluded, initial_candidates}
+      else
+        reset_set = MapSet.new([current_slug])
+        reset_candidates = Enum.reject(categories, &MapSet.member?(reset_set, &1.slug))
+
+        if reset_candidates != [],
+          do: {reset_set, reset_candidates},
+          else: {MapSet.new(), categories}
+      end
+
+    rejected_labels =
+      categories
+      |> Enum.filter(&MapSet.member?(excluded_set, &1.slug))
+      |> Enum.map(fn c -> "#{c.name} (`#{to_llm_slug(c.slug)}`)" end)
+
+    prev_label =
+      if current_cat,
+        do: "#{current_cat.name} (`#{to_llm_slug(current_cat.slug)}`)",
+        else: current_slug
+
+    previous_assessment = %{
+      previous_category_label: prev_label,
+      rejected_labels: rejected_labels,
+      previous_reasoning: msg.ai_reasoning_encrypted || ""
+    }
+
+    env_map = msg.encrypted_envelope || %{}
+    prov_map = msg.provenance || %{}
+    body_excerpt = Keyword.get(opts, :body_excerpt) || env_map["preview"] || ""
+
+    env = %{
+      subject: env_map["subject"] || "",
+      from_name: env_map["from_name"],
+      from_address: env_map["from_address"] || "",
+      from_domain: env_map["from_domain"] || "",
+      preview: env_map["preview"] || "",
+      return_path: env_map["return_path"],
+      reply_to: env_map["reply_to"] || [],
+      in_reply_to: env_map["in_reply_to"],
+      references: env_map["references"] || []
+    }
+
+    mime = %{
+      envelope: env,
+      text_plain: body_excerpt,
+      html_visible_text: body_excerpt,
+      raw_text_plain: body_excerpt,
+      hidden_text: ""
+    }
+
+    auth_map = prov_map["auth"] || %{}
+
+    provenance = %{
+      trust_level: prov_map["trust_level"] || "neutral",
+      return_path_aligned: Map.get(prov_map, "return_path_aligned", true),
+      reply_to_mismatch: prov_map["reply_to_mismatch"] == true,
+      auth: %{
+        spf: auth_map["spf"] || "none",
+        dkim: auth_map["dkim"] || "none",
+        dkim_aligned: auth_map["dkim_aligned"] == true,
+        dmarc: auth_map["dmarc"] || "none"
+      },
+      sending_esp: prov_map["sending_esp"],
+      is_bulk_or_automated: prov_map["is_bulk_or_automated"] == true,
+      cold_outreach_signals: prov_map["cold_outreach_signals"] || [],
+      unsubscribe: msg.unsubscribe_info || %{}
+    }
+
+    privacy_scan = %{
+      detections: [],
+      disguised_links: prov_map["disguised_links"] || [],
+      blocked_beacon_count: 0
+    }
+
+    from_addr = env.from_address
+    known_contact? =
+      from_addr != "" and
+        (Mail.trusted_contact?(user_id, from_addr) or Mail.device_contact?(user_id, from_addr))
+
+    manipulation_signals =
+      case List.wrap(prov_map["prompt_manipulation_signals"] || []) do
+        [] -> detect_prompt_manipulation_signals(mime, provenance)
+        existing -> existing
+      end
+
+    ai_overrides = Keyword.get(opts, :ai_config, %{})
+    {_provider, config} = Provider.resolve_for_user(user_id, ai_overrides)
+
+    cond do
+      Map.get(config, :disabled, false) or Map.get(config, :on_device, false) ->
+        cat =
+          resolve_local_heuristic_category(
+            user_id,
+            candidate_categories,
+            env,
+            provenance,
+            privacy_scan,
+            manipulation_signals
+          )
+
+        current_name = (current_cat && current_cat.name) || current_slug
+
+        {:ok,
+         %{
+           category_id: cat.id,
+           category_slug: cat.slug,
+           move_to_junk: cat.move_to_junk,
+           notify_policy: cat.notify_policy,
+           priority: msg.priority || "normal",
+           spam_score: if(cat.slug == "quarantine", do: 0.9, else: 0.05),
+           ai_model: "local_heuristics",
+           reasoning:
+             Prompts.sanitize_reasoning(
+               "Reclassified into #{cat.name} after #{current_name} was marked incorrect"
+             )
+         }}
+
+      true ->
+        classify_with_ai(
+          user_id,
+          categories,
+          mime,
+          provenance,
+          privacy_scan,
+          ai_overrides,
+          known_contact?,
+          manipulation_signals,
+          Keyword.get(opts, :account_context),
+          candidate_categories: candidate_categories,
+          previous_assessment: previous_assessment,
+          internal_date: msg.internal_date
+        )
     end
   end
 
@@ -615,10 +772,14 @@ defmodule Cennad.Triage do
          ai_overrides,
          known_contact?,
          manipulation_signals,
-         account_context
+         account_context,
+         opts
        ) do
     {provider, config} = Provider.resolve_for_user(user_id, ai_overrides)
     env = mime.envelope
+    candidate_categories = Keyword.get(opts, :candidate_categories, categories)
+    previous_assessment = Keyword.get(opts, :previous_assessment)
+    internal_date = Keyword.get(opts, :internal_date)
 
     cond do
       Map.get(config, :on_device, false) ->
@@ -722,12 +883,13 @@ defmodule Cennad.Triage do
         global_context = Cennad.Accounts.global_triage_context(user_id)
 
         bundle = %{
-          categories: categories,
+          categories: candidate_categories,
           playbook_markdown: playbook && playbook.encrypted_markdown,
           global_context: global_context,
           account_context: account_context,
           signals: signals,
           similar_examples: similar_examples,
+          previous_assessment: previous_assessment,
           from_display: format_from_display(env),
           subject: env.subject,
           body_excerpt: body_excerpt
@@ -735,14 +897,15 @@ defmodule Cennad.Triage do
 
         with {:ok, ai_res} <- provider.classify_email(bundle, config) do
           clamped =
-            apply_post_llm_security_clamps(
+            clamp_classified_verdict(
               ai_res,
-              categories,
+              candidate_categories,
               env,
               provenance,
               privacy_scan,
               known_contact?,
-              manipulation_signals
+              manipulation_signals,
+              internal_date
             )
 
           {:ok, clamped}
@@ -775,38 +938,27 @@ defmodule Cennad.Triage do
       Keyword.get(opts, :manipulation_signals) ||
         Map.get(provenance, :prompt_manipulation_signals) ||
         Map.get(provenance, "prompt_manipulation_signals") || []
+
     internal_date = Keyword.get(opts, :internal_date)
+
+    excluded_set =
+      opts
+      |> Keyword.get(:excluded_slugs, [])
+      |> Enum.map(&normalize_slug/1)
+      |> MapSet.new()
+
+    filtered = Enum.reject(categories, &MapSet.member?(excluded_set, &1.slug))
+    candidate_categories = if filtered != [], do: filtered, else: categories
 
     clamp_classified_verdict(
       ai_res,
-      categories,
+      candidate_categories,
       env,
       provenance,
       privacy_scan,
       known_contact?,
       manipulation_signals,
       internal_date
-    )
-  end
-
-  defp apply_post_llm_security_clamps(
-         ai_res,
-         categories,
-         env,
-         provenance,
-         privacy_scan,
-         known_contact?,
-         manipulation_signals
-       ) do
-    clamp_classified_verdict(
-      ai_res,
-      categories,
-      env,
-      provenance,
-      privacy_scan,
-      known_contact?,
-      manipulation_signals,
-      nil
     )
   end
 
@@ -848,36 +1000,49 @@ defmodule Cennad.Triage do
       manipulation_signals != [] and not known_contact?
 
     # 1. Security & provenance category slug guardrails
+    has_quarantine? = find_category(categories, "quarantine") != nil
+    has_personal? = find_category(categories, "personal") != nil
+    non_security_fallback = Enum.find(categories, &(&1.slug != "security")) || hd(categories)
+
     sec_slug =
       cond do
         # Never quarantine a verified/non-suspicious known contact
-        known_contact? and not suspicious? and ai_res.category_slug == "quarantine" ->
+        known_contact? and not suspicious? and ai_res.category_slug == "quarantine" and
+            has_personal? ->
           "personal"
 
         # Untrusted sender attempting prompt injection / schema spoofing / hidden HTML-Unicode stuffing -> Quarantine
         explicit_injection_untrusted? ->
-          "quarantine"
+          if(has_quarantine?, do: "quarantine", else: non_security_fallback.slug)
 
         # Suspicious provenance, disguised phishing links, or multipart mismatch can NEVER enter `security`
         (suspicious? or manipulative_untrusted?) and ai_res.category_slug == "security" and
             not known_contact? ->
-          "quarantine"
+          cond do
+            has_quarantine? -> "quarantine"
+            has_personal? -> "personal"
+            true -> non_security_fallback.slug
+          end
 
         suspicious? and ai_res.category_slug == "security" ->
-          "personal"
+          if(has_personal?, do: "personal", else: non_security_fallback.slug)
 
         true ->
           ai_res.category_slug
       end
 
     # 2. People (internal slug "personal") strictly-human & subscribed-platform guardrails
+    has_trans_or_news? =
+      find_category(categories, "transactional") != nil or
+        find_category(categories, "newsletters") != nil
+
     clamped_out_of_personal? =
-      sec_slug == "personal" and
+      sec_slug == "personal" and has_trans_or_news? and
         (strict_automated_or_bulk?(env, provenance) or
            (not known_contact? and non_personal_automated_or_platform?(env, provenance)))
 
     rescued_from_quarantine? =
-      sec_slug == "quarantine" and not explicit_injection_untrusted? and
+      sec_slug == "quarantine" and has_trans_or_news? and not explicit_injection_untrusted? and
         not suspicious? and not sales_sequencer? and manipulation_signals == [] and
         trust_level == "verified" and
         (platform_broadcast_domain?(from_domain) or platform_broadcast_domain?(from_addr))
@@ -1213,6 +1378,18 @@ defmodule Cennad.Triage do
   defp find_category(categories, slug) do
     Enum.find(categories, &(&1.slug == slug))
   end
+
+  defp normalize_slug(slug) when is_binary(slug) do
+    case slug |> String.trim() |> String.downcase() do
+      "people" -> "personal"
+      other -> other
+    end
+  end
+
+  defp normalize_slug(_), do: ""
+
+  defp to_llm_slug("personal"), do: "people"
+  defp to_llm_slug(slug), do: slug
 
   defp format_from_display(%{from_name: name, from_address: addr})
        when is_binary(name) and name != "" do

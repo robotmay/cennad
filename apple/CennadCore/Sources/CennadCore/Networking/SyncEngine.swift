@@ -85,6 +85,9 @@ public final class SyncEngine {
     public var hasOlderMessagesOnServer: Bool = false
     public var isRunningOnDeviceTriage: Bool = false
     public var onDeviceTriagePendingCount: Int = 0
+    public var reclassifyingMessageIds: Set<String> = []
+    @ObservationIgnored
+    private var rejectedCategoriesByMessageId: [String: Set<String>] = [:]
     public var localStorageStats = MailStore.LocalStorageStats(
         databaseBytes: 0,
         cachedBodyCount: 0,
@@ -824,6 +827,7 @@ public final class SyncEngine {
         }()
 
         let shouldClearSelection = (verdict == "junk") || (selectedCategorySlug != nil && selectedCategorySlug != categorySlug)
+        rejectedCategoriesByMessageId.removeValue(forKey: messageId)
         if shouldClearSelection {
             selectedMessageIds.remove(messageId)
             if _singleSelectedId == messageId {
@@ -2033,6 +2037,10 @@ public final class SyncEngine {
         let ids = Array(Set(messageIds)).filter { !$0.isEmpty }
         guard !ids.isEmpty else { return }
 
+        for id in ids {
+            rejectedCategoriesByMessageId.removeValue(forKey: id)
+        }
+
         let shouldClearSelection =
             (verdict == "junk") ||
             (selectedCategorySlug != nil && selectedCategorySlug != categorySlug) ||
@@ -2139,6 +2147,111 @@ public final class SyncEngine {
             try? store.upsertMessagesFromWire(wireMessages, newSyncSeq: nil)
         }
         reloadFromLocalStore()
+    }
+
+    public func reportWrongCategory(messageId: String) async {
+        await reportWrongCategoryBulk([messageId])
+    }
+
+    public func reportWrongCategoryBulk(_ messageIds: [String]) async {
+        let ids = Array(Set(messageIds)).filter { !$0.isEmpty }
+        guard !ids.isEmpty,
+              let token = currentToken,
+              let client = try? makeClient() else { return }
+
+        reclassifyingMessageIds.formUnion(ids)
+        defer {
+            reclassifyingMessageIds.subtract(ids)
+        }
+
+        let canUseOnDevice = (onDeviceClassifierOverride != nil) || onDeviceAIAvailability.isAvailable
+        let useOnDevice = llmSettings.mode == "on_device" && canUseOnDevice
+
+        for id in ids {
+            await ensureMessageHydrated(id)
+            guard let msg = try? store.getMessage(id: id) else { continue }
+
+            var excluded = rejectedCategoriesByMessageId[id] ?? []
+            excluded.insert(msg.categorySlug)
+            let allSlugs = Set(categories.map(\.slug))
+            if !allSlugs.isEmpty && excluded.isSuperset(of: allSlugs) {
+                excluded = [msg.categorySlug]
+            }
+            rejectedCategoriesByMessageId[id] = excluded
+
+            do {
+                let updated: MessageWireDTO
+                if useOnDevice {
+                    let candidateCats = categories.filter { !excluded.contains($0.slug) }
+                    let catsToPass = candidateCats.isEmpty ? categories : candidateCats
+                    let rejectedNames = categories
+                        .filter { excluded.contains($0.slug) }
+                        .map(\.name)
+
+                    let accountCtx = accounts.first(where: { $0.id == msg.accountId })?.formattedTriageContext
+                    let globalCtx = generalPreferences["global_triage_context"]
+                    let knownContactEmails = Set(contactsBridge.contactsByEmail.keys)
+                    let isKnown = knownContactEmails.contains(msg.fromAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                    let corrections = (try? store.recentManualCorrections(
+                        forFromAddress: msg.fromAddress,
+                        fromDomain: msg.fromDomain,
+                        limit: 5
+                    )) ?? []
+                    let pbMarkdown = playbook?.markdown
+                    let customOverride = onDeviceClassifierOverride
+                    let rawRes: OnDeviceTriageResult = try await {
+                        if let customOverride {
+                            return try await customOverride(msg, catsToPass, pbMarkdown)
+                        }
+                        return try await OnDeviceTriageClassifier.classify(
+                            message: msg,
+                            categories: categories,
+                            playbookMarkdown: pbMarkdown,
+                            manualCorrections: corrections,
+                            accountContext: accountCtx,
+                            globalContext: globalCtx,
+                            isKnownContact: isKnown,
+                            rejectedCategorySlugs: excluded,
+                            rejectedCategoryNames: rejectedNames,
+                            previousReasoning: msg.aiReasoning
+                        )
+                    }()
+
+                    let verdict = CennadAPIClient.DeviceTriageVerdictPayload(
+                        messageId: id,
+                        categorySlug: rawRes.categorySlug,
+                        priority: rawRes.priority,
+                        spamScore: rawRes.spamScore,
+                        reasoning: rawRes.reasoning,
+                        modelUsed: rawRes.modelUsed,
+                        excludedCategorySlugs: Array(excluded).sorted()
+                    )
+                    let returned = try await client.submitDeviceTriageVerdicts(token: token, verdicts: [verdict])
+                    guard let first = returned.first else { continue }
+                    updated = first
+                } else {
+                    let rawText = msg.readablePlainTextBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let excerpt = rawText.isEmpty ? nil : String(rawText.prefix(2_500))
+                    updated = try await client.reclassifyWrongCategory(
+                        token: token,
+                        messageId: id,
+                        excludedCategorySlugs: Array(excluded).sorted(),
+                        bodyExcerpt: excerpt
+                    )
+                }
+
+                try? store.upsertMessagesFromWire([updated], newSyncSeq: nil)
+                if let activeSlug = selectedCategorySlug, activeSlug != updated.categorySlug {
+                    selectedMessageIds.remove(id)
+                    if _singleSelectedId == id {
+                        _singleSelectedId = nil
+                    }
+                }
+                reloadFromLocalStore()
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
     }
 
     public func saveDraft(_ draft: ComposeDraft) {

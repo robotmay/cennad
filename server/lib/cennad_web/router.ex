@@ -75,6 +75,7 @@ defmodule CennadWeb.Router do
     get "/messages/:id/attachments/:part_id", ApiController, :download_attachment
     post "/messages/:id/flags", ApiController, :update_flags
     post "/messages/:id/feedback", ApiController, :submit_feedback
+    post "/messages/:id/reclassify_wrong_category", ApiController, :reclassify_wrong_category
     post "/messages/:id/unsubscribe", ApiController, :one_click_unsubscribe
 
     get "/drafts", ApiController, :list_drafts

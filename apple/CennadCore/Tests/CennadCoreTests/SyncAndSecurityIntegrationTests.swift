@@ -762,4 +762,114 @@ struct SyncAndSecurityIntegrationTests {
 
         await MainActor.run { try? engine.logout() }
     }
+
+    @Test("reportWrongCategory accumulates excluded_category_slugs across repeated clicks in both cloud and on-device modes")
+    func testReportWrongCategoryCloudAndOnDeviceFlows() async throws {
+        final class State: @unchecked Sendable {
+            var cloudCalls: [(path: String, excluded: [String])] = []
+            var deviceTriageExcluded: [[String]] = []
+            var overrideSeenSlugs: [[String]] = []
+        }
+        let state = State()
+        let session = makeMockSession()
+        defer { SyncFlowMockURLProtocol.handler = nil }
+
+        SyncFlowMockURLProtocol.handler = { req in
+            let url = req.url!
+            let rawBody: Data = {
+                if let d = req.httpBody { return d }
+                guard let stream = req.httpBodyStream else { return Data() }
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    if n <= 0 { break }
+                    data.append(buf, count: n)
+                }
+                return data
+            }()
+            let obj = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
+
+            if url.path == "/api/v1/messages/m-wc-1/reclassify_wrong_category" {
+                let excluded = obj["excluded_category_slugs"] as? [String] ?? []
+                state.cloudCalls.append((url.path, excluded))
+                let nextSlug = state.cloudCalls.count == 1 ? "newsletters" : "transactional"
+                return jsonResponse(url: url, json: [
+                    "message": wireDict(id: "m-wc-1", uid: 90, subject: "Weekly Dispatch", categorySlug: nextSlug, syncSeq: Int64(10 + state.cloudCalls.count))
+                ])
+            } else if url.path == "/api/v1/messages/device_triage" {
+                let verdicts = obj["verdicts"] as? [[String: Any]] ?? []
+                let first = verdicts.first ?? [:]
+                let excluded = first["excluded_category_slugs"] as? [String] ?? []
+                state.deviceTriageExcluded.append(excluded)
+                return jsonResponse(url: url, json: [
+                    "messages": [
+                        wireDict(id: "m-wc-1", uid: 90, subject: "Weekly Dispatch", categorySlug: "security", syncSeq: 20)
+                    ]
+                ])
+            }
+            return jsonResponse(url: url, json: [:])
+        }
+
+        let store = try MailStore(path: nil)
+        try store.bindToUser("user-wc-1")
+        let creds = InMemoryCredentialStore()
+        try creds.saveToken("tok-wc", forServer: "https://cennad.wales")
+
+        let cats = [
+            CategoryRecord(id: "c1", slug: "personal", name: "People", icon: "person.2", color: "blue", aiDescription: "Humans", notifyPolicy: "push", moveToJunk: false, isSystem: true, sortOrder: 10),
+            CategoryRecord(id: "c2", slug: "newsletters", name: "Newsletters", icon: "newspaper", color: "teal", aiDescription: "Digests", notifyPolicy: "silent_badge", moveToJunk: false, isSystem: true, sortOrder: 20),
+            CategoryRecord(id: "c3", slug: "transactional", name: "Transactional", icon: "receipt", color: "indigo", aiDescription: "Receipts", notifyPolicy: "badge", moveToJunk: false, isSystem: true, sortOrder: 30),
+            CategoryRecord(id: "c4", slug: "security", name: "Security", icon: "lock.shield", color: "purple", aiDescription: "Auth", notifyPolicy: "push", moveToJunk: false, isSystem: true, sortOrder: 40)
+        ]
+        try store.saveCategories(cats)
+        try store.upsertMessagesFromWire([
+            decodeWire(wireDict(id: "m-wc-1", uid: 90, subject: "Weekly Dispatch", categorySlug: "personal", syncSeq: 1))
+        ], newSyncSeq: 1)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(messageId: "m-wc-1", textPlain: "Weekly dispatch body text.")
+        ])
+
+        let engine = await MainActor.run {
+            let e = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales", urlSession: session)
+            e.currentUser = CennadUser(id: "user-wc-1", email: "alice@cennad.wales", syncSeq: 1)
+            e.reloadFromLocalStore()
+            return e
+        }
+
+        // Cloud clicks 1 & 2 accumulate excluded slugs so categories never ping-pong
+        await engine.reportWrongCategory(messageId: "m-wc-1")
+        #expect((try store.getMessage(id: "m-wc-1"))?.categorySlug == "newsletters")
+        #expect(state.cloudCalls.first?.excluded == ["personal"])
+
+        await engine.reportWrongCategory(messageId: "m-wc-1")
+        #expect((try store.getMessage(id: "m-wc-1"))?.categorySlug == "transactional")
+        #expect(state.cloudCalls.count == 2)
+        #expect(state.cloudCalls[1].excluded == ["newsletters", "personal"])
+
+        // Switch to on-device AI mode -> click 3 uses on-device classifier with excluded ["personal", "newsletters", "transactional"]
+        try store.applySyncedPreferences(SyncedPreferencesDTO(version: 2, llm: SyncedLLMSettingsDTO(mode: "on_device")))
+        await MainActor.run {
+            engine.reloadFromLocalStore()
+            engine.onDeviceClassifierOverride = { _, candidateCats, _ in
+                state.overrideSeenSlugs.append(candidateCats.map(\.slug))
+                return OnDeviceTriageResult(
+                    categorySlug: candidateCats.first?.slug ?? "security",
+                    priority: "normal",
+                    spamScore: 0.05,
+                    reasoning: "On-device wrong-category verdict"
+                )
+            }
+        }
+
+        await engine.reportWrongCategory(messageId: "m-wc-1")
+        #expect(state.overrideSeenSlugs == [["security"]])
+        #expect(state.deviceTriageExcluded == [["newsletters", "personal", "transactional"]])
+        #expect((try store.getMessage(id: "m-wc-1"))?.categorySlug == "security")
+        #expect(await MainActor.run { engine.reclassifyingMessageIds.isEmpty })
+
+        await MainActor.run { try? engine.logout() }
+    }
 }

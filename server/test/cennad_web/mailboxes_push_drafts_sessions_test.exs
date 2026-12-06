@@ -516,4 +516,168 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
     assert Cennad.FakeImapServer.mailbox_messages(imap, "Trash") == []
     assert [%{uid: 10}] = Cennad.FakeImapServer.mailbox_messages(imap, "INBOX")
   end
+
+  test "POST /api/v1/messages/:id/reclassify_wrong_category rejects prior categories cumulatively, broadcasts mail_synced, and rescues from Junk",
+       %{conn: base_conn} do
+    prev_sync_mut = Application.get_env(:cennad, :sync_background_mutations)
+    prev_transport = Application.get_env(:cennad, :imap_transport)
+    prev_ai = Application.get_env(:cennad, :ai)
+    parent = self()
+
+    mock_plug = fn conn ->
+      {:ok, raw, conn} = Plug.Conn.read_body(conn)
+      payload = Jason.decode!(raw)
+      sys = hd(payload["messages"])["content"]
+      usr = List.last(payload["messages"])["content"]
+      send(parent, {:api_wrong_cat_llm, sys, usr})
+
+      chosen =
+        cond do
+          sys =~ "- `newsletters` (" -> "newsletters"
+          sys =~ "- `transactional` (" -> "transactional"
+          true -> "people"
+        end
+
+      resp = %{
+        model: "mock-reclassify",
+        choices: [
+          %{
+            message: %{
+              content:
+                Jason.encode!(%{
+                  category_slug: chosen,
+                  priority: "normal",
+                  spam_score: 0.05,
+                  reasoning: "Reclassified to #{chosen} after user marked previous wrong."
+                })
+            }
+          }
+        ]
+      }
+
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.send_resp(200, Jason.encode!(resp))
+    end
+
+    Application.put_env(:cennad, :sync_background_mutations, true)
+    Application.put_env(:cennad, :imap_transport, Cennad.IMAP.Transport.TCP)
+
+    Application.put_env(:cennad, :ai,
+      api_key: "test-key",
+      base_url: "https://api.openai.com/v1",
+      chat_model: "mock-reclassify",
+      embedding_model: nil,
+      req_options: [plug: mock_plug]
+    )
+
+    on_exit(fn ->
+      if is_nil(prev_sync_mut),
+        do: Application.delete_env(:cennad, :sync_background_mutations),
+        else: Application.put_env(:cennad, :sync_background_mutations, prev_sync_mut)
+
+      if is_nil(prev_transport),
+        do: Application.delete_env(:cennad, :imap_transport),
+        else: Application.put_env(:cennad, :imap_transport, prev_transport)
+
+      if is_nil(prev_ai),
+        do: Application.delete_env(:cennad, :ai),
+        else: Application.put_env(:cennad, :ai, prev_ai)
+    end)
+
+    {:ok, alice} =
+      Accounts.register_user(%{
+        email: "wrong-cat-api@cennad.wales",
+        password: "alice-password-123"
+      })
+
+    {:ok, tok, _} = Accounts.issue_api_token(alice, device_name: "Alice Mac")
+    alice_conn = put_req_header(base_conn, "authorization", "Bearer #{tok}")
+
+    {:ok, imap} =
+      Cennad.FakeImapServer.start_link(
+        username: "alice@cennad.wales",
+        password: "secret",
+        messages: %{
+          "INBOX" => [],
+          "Junk" => [%{uid: 55, raw: "Subject: Misquarantined digest\r\n\r\nNewsletter body", flags: [], parts: %{}}],
+          "Sent" => []
+        }
+      )
+
+    port = Cennad.FakeImapServer.port(imap)
+
+    {:ok, acct} =
+      Mail.create_mail_account(alice.id, %{
+        label: "Alice Mail",
+        email_address: "alice@cennad.wales",
+        imap_host: "127.0.0.1",
+        imap_port: port,
+        smtp_host: "127.0.0.1",
+        smtp_port: 2525,
+        encrypted_credentials: %{"username" => "alice@cennad.wales", "password" => "secret"}
+      })
+
+    {:ok, _} =
+      Cennad.Runtime.ensure_account_started(alice.id, acct,
+        transport: Cennad.IMAP.Transport.TCP,
+        auto_connect: false
+      )
+
+    on_exit(fn -> Cennad.Runtime.stop_user(alice.id) end)
+
+    categories = Mail.list_categories(alice.id)
+    quarantine_cat = Enum.find(categories, &(&1.slug == "quarantine"))
+
+    {:ok, msg} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: acct.id,
+        mailbox: "Junk",
+        uid: 55,
+        uid_validity: 1,
+        category_id: quarantine_cat.id,
+        ai_reasoning_encrypted: "Falsely quarantined earlier",
+        encrypted_envelope: %{
+          "subject" => "Misquarantined digest",
+          "from_address" => "digest@platform.example",
+          "from_domain" => "platform.example",
+          "preview" => "Newsletter digest"
+        },
+        provenance: %{"trust_level" => "verified"}
+      })
+
+    Phoenix.PubSub.subscribe(Cennad.PubSub, Cennad.Runtime.user_topic(alice.id))
+
+    # 1st Wrong Category click: moves out of Quarantine (and Junk -> INBOX on IMAP!) into Newsletters
+    resp1 =
+      alice_conn
+      |> post("/api/v1/messages/#{msg.id}/reclassify_wrong_category", %{
+        "excluded_category_slugs" => ["quarantine"]
+      })
+      |> json_response(200)
+
+    assert resp1["message"]["category_slug"] == "newsletters"
+    assert resp1["message"]["mailbox"] == "INBOX"
+    assert_receive {:api_wrong_cat_llm, sys1, usr1}
+    refute sys1 =~ "- `quarantine` ("
+    assert usr1 =~ "Falsely quarantined earlier"
+
+    msg_id = msg.id
+    assert_receive {:mail_synced, %{message: %{id: ^msg_id, category_slug: "newsletters", mailbox: "INBOX"}}}
+    assert Cennad.FakeImapServer.mailbox_messages(imap, "Junk") == []
+    assert [%{uid: _moved_uid}] = Cennad.FakeImapServer.mailbox_messages(imap, "INBOX")
+
+    # 2nd Wrong Category click: excludes BOTH quarantine & newsletters -> moves into transactional (no ping-pong)
+    resp2 =
+      alice_conn
+      |> post("/api/v1/messages/#{msg.id}/reclassify_wrong_category", %{
+        "excluded_category_slugs" => ["quarantine", "newsletters"]
+      })
+      |> json_response(200)
+
+    assert resp2["message"]["category_slug"] == "transactional"
+    assert_receive {:api_wrong_cat_llm, sys2, _usr2}
+    refute sys2 =~ "- `quarantine` ("
+    refute sys2 =~ "- `newsletters` ("
+  end
 end

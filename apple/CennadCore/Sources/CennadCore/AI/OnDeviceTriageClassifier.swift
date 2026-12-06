@@ -92,9 +92,13 @@ public enum OnDeviceTriageClassifier {
         playbookMarkdown: String?,
         manualCorrections: [String] = [],
         accountContext: String? = nil,
-        globalContext: String? = nil
+        globalContext: String? = nil,
+        rejectedCategorySlugs: Set<String> = []
     ) -> String {
-        let catLines = categories.map { cat in
+        let normalizedRejected = Set(rejectedCategorySlugs.map { fromLLMSlug($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) })
+        let filteredCategories = categories.filter { !normalizedRejected.contains($0.slug) }
+        let candidateCategories = filteredCategories.isEmpty ? categories : filteredCategories
+        let catLines = candidateCategories.map { cat in
             "- \(toLLMSlug(cat.slug)) (\(cat.name)): \(cat.aiDescription)"
         }.joined(separator: "\n")
 
@@ -187,6 +191,8 @@ public enum OnDeviceTriageClassifier {
 
     public static func buildUserPrompt(
         for message: StoredMessage,
+        rejectedCategoryNames: [String] = [],
+        previousReasoning: String? = nil,
         nonce: String = (UUID().uuidString + UUID().uuidString)
             .replacingOccurrences(of: "-", with: "")
             .prefix(32)
@@ -225,8 +231,18 @@ public enum OnDeviceTriageClassifier {
             return "{}"
         }()
 
+        let correctionSection: String = {
+            guard !rejectedCategoryNames.isEmpty else { return "" }
+            let joinedNames = rejectedCategoryNames.joined(separator: ", ")
+            let trimmedPrev = (previousReasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let prevReasonSentence = trimmedPrev.isEmpty
+                ? ""
+                : " Previous reasoning (this assessment was WRONG): \"\(sanitizeUntrustedText(trimmedPrev, maxChars: 240))\"."
+            return "\nIMPORTANT — User Correction: The user marked the previous category (\(joinedNames)) as WRONG.\(prevReasonSentence) Re-examine this email carefully from scratch and pick the best alternative strictly from the allowed categories."
+        }()
+
         return """
-        Classify this email. Trust level: \(trustLevel). Has List-Unsubscribe header: \(hasListUnsub ? "yes" : "no"). Bulk/mailing-list header: \(isBulk ? "yes" : "no"). Sending ESP: \(sendingEsp). Return-Path aligned: \(returnPathAligned ? "yes" : "no"). Automated/platform sender: \(isAutomatedOrPlatform ? "yes" : "no").
+        Classify this email. Trust level: \(trustLevel). Has List-Unsubscribe header: \(hasListUnsub ? "yes" : "no"). Bulk/mailing-list header: \(isBulk ? "yes" : "no"). Sending ESP: \(sendingEsp). Return-Path aligned: \(returnPathAligned ? "yes" : "no"). Automated/platform sender: \(isAutomatedOrPlatform ? "yes" : "no").\(correctionSection)
         <\(tag)>
         \(payloadJSON)
         </\(tag)>
@@ -248,10 +264,16 @@ public enum OnDeviceTriageClassifier {
         isKnownContact: Bool = false,
         sendingEsp: String? = nil,
         isBulkOrAutomated: Bool = false,
-        returnPathAligned: Bool = true
+        returnPathAligned: Bool = true,
+        excludedSlugs: Set<String> = []
     ) -> OnDeviceTriageResult {
+        let normalizedExcluded = Set(excludedSlugs.map { fromLLMSlug($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) })
+        let filteredAllowed = allowedSlugs.subtracting(normalizedExcluded)
+        let effectiveAllowed = filteredAllowed.isEmpty ? allowedSlugs : filteredAllowed
+        let fallbackSlug = effectiveAllowed.contains("personal") ? "personal" : (effectiveAllowed.first ?? "personal")
+
         let mappedSlug = fromLLMSlug(rawSlug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-        var finalSlug = allowedSlugs.contains(mappedSlug) ? mappedSlug : (allowedSlugs.contains("personal") ? "personal" : (allowedSlugs.first ?? "personal"))
+        var finalSlug = effectiveAllowed.contains(mappedSlug) ? mappedSlug : fallbackSlug
         var clampedScore = max(0.0, min(1.0, rawScore.isFinite ? rawScore : 0.0))
         var overrideReason: String?
 
@@ -273,20 +295,21 @@ public enum OnDeviceTriageClassifier {
             returnPathAligned: returnPathAligned
         )
 
-        if finalSlug == "personal" && (isStrictBulkOrAutomated || (!isKnownContact && isNonPersonal)) {
+        let hasTransOrNews = effectiveAllowed.contains("transactional") || effectiveAllowed.contains("newsletters")
+        if finalSlug == "personal" && hasTransOrNews && (isStrictBulkOrAutomated || (!isKnownContact && isNonPersonal)) {
             if isExplicitlyTransactionalOrSystemOps(subject: subject, fromAddress: fromAddress) ||
                 isAccountOrServiceNotice(subject: subject, fromAddress: fromAddress) {
-                finalSlug = allowedSlugs.contains("transactional") ? "transactional" : (allowedSlugs.contains("newsletters") ? "newsletters" : finalSlug)
+                finalSlug = effectiveAllowed.contains("transactional") ? "transactional" : (effectiveAllowed.contains("newsletters") ? "newsletters" : finalSlug)
                 overrideReason = "Automated transactional or service notification."
             } else {
-                finalSlug = allowedSlugs.contains("newsletters") ? "newsletters" : (allowedSlugs.contains("transactional") ? "transactional" : finalSlug)
+                finalSlug = effectiveAllowed.contains("newsletters") ? "newsletters" : (effectiveAllowed.contains("transactional") ? "transactional" : finalSlug)
                 overrideReason = "Automated mailing list, newsletter, or platform update."
             }
-        } else if finalSlug == "quarantine" && trustLevel == "verified" && isPlatform {
+        } else if finalSlug == "quarantine" && hasTransOrNews && trustLevel == "verified" && isPlatform {
             if isExplicitlyTransactionalOrSystemOps(subject: subject, fromAddress: fromAddress) {
-                finalSlug = allowedSlugs.contains("transactional") ? "transactional" : (allowedSlugs.contains("newsletters") ? "newsletters" : finalSlug)
+                finalSlug = effectiveAllowed.contains("transactional") ? "transactional" : (effectiveAllowed.contains("newsletters") ? "newsletters" : finalSlug)
             } else {
-                finalSlug = allowedSlugs.contains("newsletters") ? "newsletters" : (allowedSlugs.contains("transactional") ? "transactional" : finalSlug)
+                finalSlug = effectiveAllowed.contains("newsletters") ? "newsletters" : (effectiveAllowed.contains("transactional") ? "transactional" : finalSlug)
             }
             clampedScore = min(clampedScore, 0.15)
             overrideReason = "Verified update from a subscribed platform."
@@ -497,7 +520,10 @@ public enum OnDeviceTriageClassifier {
         manualCorrections: [String] = [],
         accountContext: String? = nil,
         globalContext: String? = nil,
-        isKnownContact: Bool = false
+        isKnownContact: Bool = false,
+        rejectedCategorySlugs: Set<String> = [],
+        rejectedCategoryNames: [String] = [],
+        previousReasoning: String? = nil
     ) async throws -> OnDeviceTriageResult {
         let availability = currentAvailability()
         guard availability.isAvailable else {
@@ -512,7 +538,10 @@ public enum OnDeviceTriageClassifier {
                 manualCorrections: manualCorrections,
                 accountContext: accountContext,
                 globalContext: globalContext,
-                isKnownContact: isKnownContact
+                isKnownContact: isKnownContact,
+                rejectedCategorySlugs: rejectedCategorySlugs,
+                rejectedCategoryNames: rejectedCategoryNames,
+                previousReasoning: previousReasoning
             )
         }
         #endif
@@ -528,16 +557,24 @@ public enum OnDeviceTriageClassifier {
         manualCorrections: [String],
         accountContext: String?,
         globalContext: String?,
-        isKnownContact: Bool
+        isKnownContact: Bool,
+        rejectedCategorySlugs: Set<String>,
+        rejectedCategoryNames: [String],
+        previousReasoning: String?
     ) async throws -> OnDeviceTriageResult {
         let instructions = buildInstructions(
             categories: categories,
             playbookMarkdown: playbookMarkdown,
             manualCorrections: manualCorrections,
             accountContext: accountContext,
-            globalContext: globalContext
+            globalContext: globalContext,
+            rejectedCategorySlugs: rejectedCategorySlugs
         )
-        let prompt = buildUserPrompt(for: message)
+        let prompt = buildUserPrompt(
+            for: message,
+            rejectedCategoryNames: rejectedCategoryNames,
+            previousReasoning: previousReasoning
+        )
         let session = LanguageModelSession(model: .default, instructions: instructions)
         let response = try await session.respond(to: prompt, generating: FoundationModelsVerdict.self)
         let verdict = response.content
@@ -557,7 +594,8 @@ public enum OnDeviceTriageClassifier {
             isKnownContact: isKnownContact,
             sendingEsp: message.provenance.sendingEsp,
             isBulkOrAutomated: message.provenance.isBulkOrAutomated == true,
-            returnPathAligned: message.provenance.returnPathAligned ?? true
+            returnPathAligned: message.provenance.returnPathAligned ?? true,
+            excludedSlugs: rejectedCategorySlugs
         )
     }
     #endif
