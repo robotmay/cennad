@@ -560,11 +560,6 @@ private struct AISortingSettingsSections: View {
                 globalContextDraft = syncedValue
             }
         }
-        .onChange(of: isGlobalContextFocused) { _, focused in
-            if !focused {
-                flushGlobalContextSave()
-            }
-        }
         .onDisappear {
             globalContextDebounce?.cancel()
             flushGlobalContextSave()
@@ -593,12 +588,6 @@ private struct AISortingSettingsSections: View {
                                 return
                             }
                             globalContextSavedFlash = false
-                            globalContextDebounce?.cancel()
-                            globalContextDebounce = Task {
-                                try? await Task.sleep(for: .milliseconds(450))
-                                guard !Task.isCancelled else { return }
-                                flushGlobalContextSave(showFlash: false)
-                            }
                         }
                 }
                 .frame(minHeight: 88, maxHeight: 140)
