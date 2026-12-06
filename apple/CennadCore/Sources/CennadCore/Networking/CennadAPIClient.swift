@@ -381,6 +381,7 @@ public final class CennadAPIClient: Sendable {
         public let reasoning: String
         public let modelUsed: String
         public let excludedCategorySlugs: [String]?
+        public let hasBody: Bool?
 
         enum CodingKeys: String, CodingKey {
             case messageId = "message_id"
@@ -390,6 +391,7 @@ public final class CennadAPIClient: Sendable {
             case reasoning
             case modelUsed = "model_used"
             case excludedCategorySlugs = "excluded_category_slugs"
+            case hasBody = "has_body"
         }
 
         public init(
@@ -399,7 +401,8 @@ public final class CennadAPIClient: Sendable {
             spamScore: Double,
             reasoning: String,
             modelUsed: String = "apple_foundation_models",
-            excludedCategorySlugs: [String]? = nil
+            excludedCategorySlugs: [String]? = nil,
+            hasBody: Bool? = nil
         ) {
             self.messageId = messageId
             self.categorySlug = categorySlug
@@ -408,6 +411,7 @@ public final class CennadAPIClient: Sendable {
             self.reasoning = reasoning
             self.modelUsed = modelUsed
             self.excludedCategorySlugs = excludedCategorySlugs
+            self.hasBody = hasBody
         }
     }
 

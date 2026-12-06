@@ -950,6 +950,8 @@ defmodule Cennad.Triage do
     filtered = Enum.reject(categories, &MapSet.member?(excluded_set, &1.slug))
     candidate_categories = if filtered != [], do: filtered, else: categories
 
+    has_body? = Keyword.get(opts, :has_body, true)
+
     clamp_classified_verdict(
       ai_res,
       candidate_categories,
@@ -958,7 +960,8 @@ defmodule Cennad.Triage do
       privacy_scan,
       known_contact?,
       manipulation_signals,
-      internal_date
+      internal_date,
+      has_body?
     )
   end
 
@@ -970,7 +973,8 @@ defmodule Cennad.Triage do
          privacy_scan,
          known_contact?,
          manipulation_signals,
-         internal_date
+         internal_date,
+         has_body? \\ true
        ) do
     trust_level = Map.get(provenance, :trust_level) || Map.get(provenance, "trust_level")
 
@@ -1036,33 +1040,64 @@ defmodule Cennad.Triage do
       find_category(categories, "transactional") != nil or
         find_category(categories, "newsletters") != nil
 
+    has_non_quarantine_fallback? = has_trans_or_news? or has_personal?
+
+    sending_esp = Map.get(provenance, :sending_esp) || Map.get(provenance, "sending_esp")
+    in_reply_to = Map.get(env, :in_reply_to) || Map.get(env, "in_reply_to")
+    is_reply? = is_binary(in_reply_to) and String.trim(in_reply_to) != ""
+    has_unsub? = has_unsubscribe_header?(provenance)
+    bulk_esp? = bulk_sending_esp?(sending_esp)
+    platform? = platform_broadcast_domain?(from_domain) or platform_broadcast_domain?(from_addr)
+
+    trans_or_service? =
+      explicitly_transactional_message?(env) or
+        account_or_service_notice?(env) or
+        system_ops_or_status_notification?(env)
+
+    automated_addr? = automated_sender_address?(from_addr)
+
+    is_bulk? =
+      Map.get(provenance, :is_bulk_or_automated) == true or
+        Map.get(provenance, "is_bulk_or_automated") == true
+
+    on_device_model? = ai_res.model_used == "apple_foundation_models"
+
     clamped_out_of_personal? =
       sec_slug == "personal" and has_trans_or_news? and
         (strict_automated_or_bulk?(env, provenance) or
            (not known_contact? and non_personal_automated_or_platform?(env, provenance)))
 
+    universal_rescue_signal? =
+      has_trans_or_news? and (has_unsub? or platform? or trans_or_service? or bulk_esp?)
+
+    on_device_rescue_signal? =
+      on_device_model? and
+        (not has_body? or is_reply? or
+           (trust_level == "verified" and (automated_addr? or is_bulk?)) or
+           ai_res.spam_score < 0.80)
+
     rescued_from_quarantine? =
-      sec_slug == "quarantine" and has_trans_or_news? and not explicit_injection_untrusted? and
-        not suspicious? and not sales_sequencer? and manipulation_signals == [] and
-        trust_level == "verified" and
-        (platform_broadcast_domain?(from_domain) or platform_broadcast_domain?(from_addr))
+      sec_slug == "quarantine" and has_non_quarantine_fallback? and
+        not explicit_injection_untrusted? and not suspicious? and not sales_sequencer? and
+        manipulation_signals == [] and
+        (universal_rescue_signal? or on_device_rescue_signal?)
 
     effective_slug =
       cond do
         clamped_out_of_personal? ->
-          if explicitly_transactional_message?(env) or system_ops_or_status_notification?(env) or
-               account_or_service_notice?(env) do
+          if trans_or_service? do
             if(find_category(categories, "transactional"), do: "transactional", else: "newsletters")
           else
             if(find_category(categories, "newsletters"), do: "newsletters", else: "transactional")
           end
 
         rescued_from_quarantine? ->
-          if explicitly_transactional_message?(env) do
-            if(find_category(categories, "transactional"), do: "transactional", else: "newsletters")
-          else
-            if(find_category(categories, "newsletters"), do: "newsletters", else: "transactional")
-          end
+          pick_quarantine_rescue_slug(
+            categories,
+            sec_slug,
+            trans_or_service?,
+            has_unsub? or platform? or bulk_esp? or automated_addr? or is_bulk?
+          )
 
         true ->
           sec_slug
@@ -1124,7 +1159,11 @@ defmodule Cennad.Triage do
             else: "Automated mailing list, newsletter, or platform update"
 
         rescued_from_quarantine? ->
-          "Verified update from a subscribed platform"
+          case matched_cat.slug do
+            "transactional" -> "Automated transactional or service notification"
+            "personal" -> "Direct message or active thread reply"
+            _ -> "Verified newsletter or subscribed platform update"
+          end
 
         true ->
           Prompts.sanitize_reasoning(ai_res.reasoning)
@@ -1143,9 +1182,10 @@ defmodule Cennad.Triage do
   end
 
   @doc false
-  @spec reclassify_with_local_heuristics(Ecto.UUID.t(), Cennad.Mail.Message.t()) ::
+  @spec reclassify_with_local_heuristics(Ecto.UUID.t(), Cennad.Mail.Message.t(), keyword()) ::
           Cennad.Mail.Category.t()
-  def reclassify_with_local_heuristics(user_id, %Cennad.Mail.Message{} = msg) do
+  def reclassify_with_local_heuristics(user_id, %Cennad.Mail.Message{} = msg, opts \\ []) do
+    allow_quarantine? = Keyword.get(opts, :allow_quarantine, true)
     categories = Mail.list_categories(user_id)
     env_map = msg.encrypted_envelope || %{}
     prov_map = msg.provenance || %{}
@@ -1160,6 +1200,7 @@ defmodule Cennad.Triage do
       trust_level: prov_map["trust_level"] || "neutral",
       cold_outreach_signals: prov_map["cold_outreach_signals"] || [],
       sending_esp: prov_map["sending_esp"],
+      is_bulk_or_automated: prov_map["is_bulk_or_automated"] == true,
       unsubscribe: msg.unsubscribe_info || %{}
     }
 
@@ -1172,7 +1213,8 @@ defmodule Cennad.Triage do
       env,
       provenance,
       privacy_scan,
-      manipulation_signals
+      manipulation_signals,
+      allow_quarantine?
     )
   end
 
@@ -1182,7 +1224,8 @@ defmodule Cennad.Triage do
          env,
          provenance,
          privacy_scan,
-         manipulation_signals
+         manipulation_signals,
+         allow_quarantine? \\ true
        ) do
     from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""
     trust_level = Map.get(provenance, :trust_level) || Map.get(provenance, "trust_level")
@@ -1202,7 +1245,7 @@ defmodule Cennad.Triage do
 
     target_slug =
       cond do
-        not known_contact? and
+        allow_quarantine? and not known_contact? and
             (manipulation_signals != [] or sales_sequencer? or disguised != []) ->
           "quarantine"
 
@@ -1217,7 +1260,7 @@ defmodule Cennad.Triage do
           "newsletters"
 
         automated_or_transactional_message?(env, provenance) ->
-          "transactional"
+          "newsletters"
 
         true ->
           "personal"
@@ -1241,9 +1284,20 @@ defmodule Cennad.Triage do
       local_part
     ) or
       Regex.match?(
-        ~r/\b(receipt|invoice|order\s*#?|order\s+confirmation|payment|payout|refund|dispatched|shipped|delivery|tracking|statement|transfer|deposit|billing|purchase|booking|reservation|e-?ticket|tax\s+invoice|vat\s+receipt|sale\s+summary|daily\s+summary|square\s+receipt)\b/i,
+        ~r/\b(receipt|invoice|order\s*#?|order\s+confirmation|payment|payout|refund|dispatched|shipped|delivery|arriving\s+(?:today|tomorrow)|out\s+for\s+delivery|has\s+been\s+delivered|sent\s+a\s+message\s+about|your\s+quote\s+expires|quotation|tracking|statement|transfer|deposit|billing|purchase|booking|reservation|e-?ticket|tax\s+invoice|vat\s+receipt|sale\s+summary|daily\s+summary|square\s+receipt)\b/i,
         subject
       )
+  end
+
+  defp pick_quarantine_rescue_slug(categories, fallback_slug, trans_or_service?, newsletter_or_bulk?) do
+    preferred =
+      cond do
+        trans_or_service? -> ["transactional", "newsletters", "personal"]
+        newsletter_or_bulk? -> ["newsletters", "transactional", "personal"]
+        true -> ["personal", "newsletters", "transactional"]
+      end
+
+    Enum.find(preferred, &(find_category(categories, &1) != nil)) || fallback_slug
   end
 
   defp routine_delivery_or_newsletter_notification?(_env, "newsletters"), do: true
@@ -1555,7 +1609,7 @@ defmodule Cennad.Triage do
     soundcloud.com vimeo.com kickstarter.com eventbrite.com meetup.com
     goodreads.com spotify.com discord.com steampowered.com itch.io
     buttondown.email buttondown.com beehiiv.com ghost.io mailchimp.com
-    convertkit.com kit.com
+    convertkit.com kit.com gumroad.com
   )
 
   @human_mail_providers MapSet.new([

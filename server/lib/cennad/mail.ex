@@ -218,6 +218,39 @@ defmodule Cennad.Mail do
     end)
   end
 
+  @spec list_device_quarantine_rescue_candidates(Ecto.UUID.t()) :: [Message.t()]
+  def list_device_quarantine_rescue_candidates(user_id) when is_binary(user_id) do
+    junk_boxes =
+      (["Junk" | Enum.map(list_mail_accounts(user_id), &(&1.junk_mailbox || "Junk"))]
+       |> Enum.uniq())
+
+    quarantine_cat_id =
+      Enum.find_value(list_categories(user_id), fn c ->
+        if c.slug == "quarantine", do: c.id, else: nil
+      end)
+
+    with_tenant_value!(user_id, fn ->
+      base =
+        from(m in Message,
+          where:
+            is_nil(m.deleted_at) and
+              m.triage_status != "manual" and
+              m.ai_model == "apple_foundation_models",
+          order_by: [desc: m.internal_date, desc: m.uid],
+          limit: 5_000
+        )
+
+      scoped =
+        if is_binary(quarantine_cat_id) do
+          from(m in base, where: m.mailbox in ^junk_boxes or m.category_id == ^quarantine_cat_id)
+        else
+          from(m in base, where: m.mailbox in ^junk_boxes)
+        end
+
+      Repo.all(scoped, user_id: user_id)
+    end)
+  end
+
   @spec mark_message_awaiting_device_ai(Ecto.UUID.t(), Ecto.UUID.t()) ::
           {:ok, Message.t()} | {:error, term()}
   def mark_message_awaiting_device_ai(user_id, message_id)
@@ -768,13 +801,15 @@ defmodule Cennad.Mail do
         true -> nil
       end
 
+    next_uv = if(msg.mailbox != dest_mailbox, do: 0, else: msg.uid_validity)
+
     Repo.with_tenant(user_id, fn ->
       seq = Accounts.next_sync_seq!(user_id)
 
       from(m in Message,
         where:
           m.id != ^msg.id and m.account_id == ^msg.account_id and
-            m.mailbox == ^dest_mailbox and m.uid_validity == ^msg.uid_validity and
+            m.mailbox == ^dest_mailbox and m.uid_validity == ^next_uv and
             m.uid == ^msg.uid
       )
       |> Repo.delete_all(user_id: user_id)
@@ -783,6 +818,7 @@ defmodule Cennad.Mail do
            |> Message.changeset(%{
              mailbox: dest_mailbox,
              previous_mailbox: next_prev,
+             uid_validity: next_uv,
              sync_seq: seq
            })
            |> Repo.update(user_id: user_id) do
@@ -811,7 +847,12 @@ defmodule Cennad.Mail do
     Repo.with_tenant(user_id, fn ->
       case Repo.get(Message, message_id, user_id: user_id) do
         %Message{} = msg ->
-          eff_uv = new_uid_validity || msg.uid_validity || 1
+          eff_uv =
+            cond do
+              is_integer(new_uid_validity) and new_uid_validity > 0 -> new_uid_validity
+              is_integer(msg.uid_validity) and msg.uid_validity > 0 -> msg.uid_validity
+              true -> 1
+            end
 
           if msg.mailbox == new_mailbox and msg.uid == new_uid and msg.uid_validity == eff_uv do
             {:ok, msg}
@@ -897,7 +938,7 @@ defmodule Cennad.Mail do
         from(m in Message,
           where:
             m.account_id == ^account_id and m.mailbox == ^mailbox and is_nil(m.deleted_at) and
-              m.uid_validity != ^current_uid_validity and m.uid > 0
+              m.uid_validity > 0 and m.uid_validity != ^current_uid_validity and m.uid > 0
         )
         |> Repo.all(user_id: user_id)
 

@@ -313,7 +313,7 @@ defmodule Cennad.FakeImapServer do
         uids =
           msgs
           |> Enum.filter(fn m ->
-            idate_str = Map.get(m, :internal_date, "01-Dec-2026 11:30:00 +0000")
+            idate_str = Map.get(m, :internal_date, default_internal_date())
             msg_dt = Cennad.MIME.parse_imap_internaldate(idate_str)
             is_nil(cutoff) or is_nil(msg_dt) or DateTime.compare(msg_dt, cutoff) != :lt
           end)
@@ -409,7 +409,7 @@ defmodule Cennad.FakeImapServer do
                   [h] -> h <> "\r\n\r\n"
                 end
 
-              idate = Map.get(m, :internal_date, "01-Dec-2026 11:30:00 +0000")
+              idate = Map.get(m, :internal_date, default_internal_date())
 
               head =
                 "* #{seq} FETCH (UID #{m.uid} FLAGS (#{flags}) RFC822.SIZE #{byte_size(m.raw)} INTERNALDATE \"#{idate}\" BODY[HEADER] {#{byte_size(hdr)}}\r\n"
@@ -418,7 +418,7 @@ defmodule Cennad.FakeImapServer do
 
             String.contains?(String.upcase(items_str), "BODY.PEEK[]") ->
               payload = m.raw
-              idate = Map.get(m, :internal_date, "01-Dec-2026 11:30:00 +0000")
+              idate = Map.get(m, :internal_date, default_internal_date())
 
               head =
                 "* #{seq} FETCH (UID #{m.uid} FLAGS (#{flags}) RFC822.SIZE #{byte_size(payload)} INTERNALDATE \"#{idate}\" BODY[] {#{byte_size(payload)}}\r\n"
@@ -584,6 +584,18 @@ defmodule Cennad.FakeImapServer do
          {Enum.unzip(pairs), boxes}
        end}
     )
+  end
+
+  @imap_months ~w(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)
+
+  defp default_internal_date do
+    dt = DateTime.utc_now()
+    day = dt.day |> Integer.to_string() |> String.pad_leading(2, "0")
+    mon = Enum.at(@imap_months, dt.month - 1)
+    hh = dt.hour |> Integer.to_string() |> String.pad_leading(2, "0")
+    mm = dt.minute |> Integer.to_string() |> String.pad_leading(2, "0")
+    ss = dt.second |> Integer.to_string() |> String.pad_leading(2, "0")
+    "#{day}-#{mon}-#{dt.year} #{hh}:#{mm}:#{ss} +0000"
   end
 
   defp parse_uid_set(str) do

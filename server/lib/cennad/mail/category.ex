@@ -89,7 +89,7 @@ defmodule Cennad.Mail.Category do
         icon: "newspaper",
         color: "teal",
         ai_description:
-          "Opted-in publications, mailing lists, digests, release notes, and editorial updates meant for reading later.",
+          "Opted-in publications, mailing lists, brand and retail store newsletters, product announcements, seasonal/Black Friday sales, discounts, digests, release notes, auction/marketplace alerts, and editorial updates meant for reading later.",
         notify_policy: "none",
         move_to_junk: false,
         is_system: true,
@@ -101,7 +101,7 @@ defmodule Cennad.Mail.Category do
         icon: "shield.slash",
         color: "red",
         ai_description:
-          "Spam, phishing, deceptive marketing, and unsolicited cold outreach (including unsolicited app developer, agency, SEO, or B2B sales pitches).",
+          "Spam, phishing, credential scams, spoofed/unauthenticated senders, and unsolicited 1:1 cold B2B outreach (such as unsolicited app developer, agency, SEO, or lead-gen pitches without an unsubscribe header). NOT opted-in retail newsletters or brand promotions.",
         notify_policy: "none",
         move_to_junk: true,
         is_system: true,

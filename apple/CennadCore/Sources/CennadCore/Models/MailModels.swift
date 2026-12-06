@@ -283,6 +283,7 @@ public struct MessageEnvelope: Codable, Sendable, Equatable {
     public var returnPath: String?
     public var dateRaw: String?
     public var preview: String?
+    public var inReplyTo: String?
 
     enum CodingKeys: String, CodingKey {
         case subject
@@ -296,6 +297,7 @@ public struct MessageEnvelope: Codable, Sendable, Equatable {
         case returnPath = "return_path"
         case dateRaw = "date_raw"
         case preview
+        case inReplyTo = "in_reply_to"
     }
 
     public init(
@@ -309,7 +311,8 @@ public struct MessageEnvelope: Codable, Sendable, Equatable {
         deliveredTo: [String] = [],
         returnPath: String? = nil,
         dateRaw: String? = nil,
-        preview: String? = nil
+        preview: String? = nil,
+        inReplyTo: String? = nil
     ) {
         self.subject = subject
         self.fromName = fromName
@@ -322,6 +325,7 @@ public struct MessageEnvelope: Codable, Sendable, Equatable {
         self.returnPath = returnPath
         self.dateRaw = dateRaw
         self.preview = preview
+        self.inReplyTo = inReplyTo
     }
 
     public init(from decoder: any Decoder) throws {
@@ -337,6 +341,7 @@ public struct MessageEnvelope: Codable, Sendable, Equatable {
         self.returnPath = try? c.decodeIfPresent(String.self, forKey: .returnPath)
         self.dateRaw = try? c.decodeIfPresent(String.self, forKey: .dateRaw)
         self.preview = try? c.decodeIfPresent(String.self, forKey: .preview)
+        self.inReplyTo = try? c.decodeIfPresent(String.self, forKey: .inReplyTo)
     }
 }
 

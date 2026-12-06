@@ -707,4 +707,201 @@ defmodule Cennad.AiTriageAndLearningTest do
     assert user_prompt =~ "Sorted as People due to trusted contact match"
     assert verdict.category_slug == "newsletters"
   end
+
+  test "on-device apple_foundation_models quarantine guardrails rescue newsletters, deliveries, headers-only, and replies while preserving real threats" do
+    {:ok, user} = Accounts.register_user(%{email: "afm-guardrails@cennad.wales", password: "strong-password-123"})
+    categories = Mail.list_categories(user.id)
+
+    afm_quarantine = %{
+      category_slug: "quarantine",
+      priority: "low",
+      spam_score: 0.92,
+      model_used: "apple_foundation_models",
+      reasoning: "The email promotes a sale with links"
+    }
+
+    # 1. Retail Black Friday newsletter with List-Unsubscribe (e.wex.co.uk) -> newsletters
+    wex =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{from_address: "enews@e.wex.co.uk", from_domain: "e.wex.co.uk", subject: "Black Friday rolls on"},
+        %{
+          trust_level: "verified",
+          cold_outreach_signals: [],
+          unsubscribe: %{"url" => "https://e.wex.co.uk/unsub"}
+        },
+        %{disguised_links: []},
+        afm_quarantine,
+        has_body: true
+      )
+
+    assert wex.category_slug == "newsletters"
+    assert wex.spam_score <= 0.15
+
+    # 2. Caution SendGrid/Klaviyo newsletter (outreach.impact.com / news.ffx.co.uk) -> newsletters
+    ffx =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{
+          from_address: "deals@news.ffx.co.uk",
+          from_domain: "news.ffx.co.uk",
+          subject: "These 20 Deals are ALMOST GONE!"
+        },
+        %{trust_level: "caution", sending_esp: "SendGrid", cold_outreach_signals: [], unsubscribe: %{}},
+        %{disguised_links: []},
+        afm_quarantine,
+        has_body: true
+      )
+
+    assert ffx.category_slug == "newsletters"
+    assert ffx.spam_score <= 0.15
+
+    # 3. Caution eBay member marketplace message -> transactional
+    ebay_msg =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{
+          from_address: "nephi0@members.ebay.co.uk",
+          from_domain: "members.ebay.co.uk",
+          subject: "Re: nephi0 sent a message about Fujifilm Astia"
+        },
+        %{trust_level: "caution", cold_outreach_signals: ["fake_reply_prefix"], unsubscribe: %{}},
+        %{disguised_links: []},
+        afm_quarantine,
+        has_body: false
+      )
+
+    assert ebay_msg.category_slug == "transactional"
+    assert ebay_msg.spam_score <= 0.15
+
+    # 4. Amazon delivery notification -> transactional
+    amazon =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{
+          from_address: "order-update@amazon.co.uk",
+          from_domain: "amazon.co.uk",
+          subject: "Arriving today: Panasonic CR-P2"
+        },
+        %{trust_level: "verified", cold_outreach_signals: [], unsubscribe: %{}},
+        %{disguised_links: []},
+        afm_quarantine,
+        has_body: true
+      )
+
+    assert amazon.category_slug == "transactional"
+
+    # 5. Unhydrated headers-only email -> rescued out of quarantine
+    unhydrated =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{from_address: "editor@camera-club.example", from_domain: "camera-club.example", subject: "Autumn Exhibition"},
+        %{trust_level: "caution", cold_outreach_signals: [], unsubscribe: %{}},
+        %{disguised_links: []},
+        afm_quarantine,
+        has_body: false
+      )
+
+    assert unhydrated.category_slug != "quarantine"
+    assert unhydrated.spam_score <= 0.15
+
+    # 6. Active thread reply (in_reply_to present) -> personal
+    reply =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{
+          from_address: "alice@cardiffmorris.org",
+          from_domain: "cardiffmorris.org",
+          subject: "Re: Call for the AGM",
+          in_reply_to: "<abc@cardiffmorris.org>"
+        },
+        %{trust_level: "verified", cold_outreach_signals: [], unsubscribe: %{}},
+        %{disguised_links: []},
+        afm_quarantine,
+        has_body: true
+      )
+
+    assert reply.category_slug == "personal"
+
+    # 7. Genuine hydrated unsolicited cold B2B pitch (no unsub, Google Workspace, high spam score) stays in quarantine
+    cold_b2b =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{
+          from_address: "alex@patricktechnologies.info",
+          from_domain: "patricktechnologies.info",
+          subject: "Planning a New Mobile App?"
+        },
+        %{
+          trust_level: "neutral",
+          sending_esp: "Google Workspace / Gmail",
+          cold_outreach_signals: [],
+          unsubscribe: %{}
+        },
+        %{disguised_links: []},
+        afm_quarantine,
+        has_body: true
+      )
+
+    assert cold_b2b.category_slug == "quarantine"
+
+    # 8. Suspicious spoofed sender stays in quarantine
+    suspicious =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{from_address: "security@paypal-verify.example", from_domain: "paypal-verify.example", subject: "Account Alert"},
+        %{trust_level: "suspicious", cold_outreach_signals: [], unsubscribe: %{"url" => "https://x.example/unsub"}},
+        %{disguised_links: []},
+        afm_quarantine,
+        has_body: true
+      )
+
+    assert suspicious.category_slug == "quarantine"
+
+    # 9. Sales sequencer ESP stays in quarantine even with high body/domain
+    sequencer =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{from_address: "rep@agency.example", from_domain: "agency.example", subject: "Quick question"},
+        %{
+          trust_level: "verified",
+          sending_esp: "SendGrid",
+          cold_outreach_signals: ["sales_sequencer_esp"],
+          unsubscribe: %{"url" => "https://agency.example/unsub"}
+        },
+        %{disguised_links: []},
+        afm_quarantine,
+        has_body: true
+      )
+
+    assert sequencer.category_slug == "quarantine"
+
+    # 10. Explicit Wrong Category exclusion of newsletters & transactional is respected
+    excluded =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{from_address: "enews@e.wex.co.uk", from_domain: "e.wex.co.uk", subject: "Black Friday rolls on"},
+        %{
+          trust_level: "verified",
+          cold_outreach_signals: [],
+          unsubscribe: %{"url" => "https://e.wex.co.uk/unsub"}
+        },
+        %{disguised_links: []},
+        afm_quarantine,
+        has_body: true,
+        excluded_slugs: ["newsletters", "transactional", "personal"]
+      )
+
+    assert excluded.category_slug == "quarantine"
+  end
 end

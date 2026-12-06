@@ -680,4 +680,228 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
     refute sys2 =~ "- `quarantine` ("
     refute sys2 =~ "- `newsletters` ("
   end
+
+  test "device_triage never moves historical mail to IMAP Junk, and rescue_device_quarantine restores AFM Junk back to INBOX", %{
+    conn: base_conn
+  } do
+    prev_sync_mut = Application.get_env(:cennad, :sync_background_mutations)
+    prev_transport = Application.get_env(:cennad, :imap_transport)
+    Application.put_env(:cennad, :sync_background_mutations, true)
+    Application.put_env(:cennad, :imap_transport, Cennad.IMAP.Transport.TCP)
+
+    on_exit(fn ->
+      if is_nil(prev_sync_mut),
+        do: Application.delete_env(:cennad, :sync_background_mutations),
+        else: Application.put_env(:cennad, :sync_background_mutations, prev_sync_mut)
+
+      if is_nil(prev_transport),
+        do: Application.delete_env(:cennad, :imap_transport),
+        else: Application.put_env(:cennad, :imap_transport, prev_transport)
+    end)
+
+    {:ok, alice} =
+      Accounts.register_user(%{
+        email: "device-quarantine-rescue@cennad.wales",
+        password: "alice-password-123"
+      })
+
+    {:ok, tok, _} = Accounts.issue_api_token(alice, device_name: "Alice Mac")
+    alice_conn = put_req_header(base_conn, "authorization", "Bearer #{tok}")
+
+    {:ok, imap} =
+      Cennad.FakeImapServer.start_link(
+        username: "alice@cennad.wales",
+        password: "secret",
+        messages: %{
+          "INBOX" => [
+            %{uid: 101, raw: "Subject: Old suspicious mail\r\n\r\nBody", flags: [], parts: %{}},
+            %{uid: 102, raw: "Subject: Fresh phishing alert\r\n\r\nBody", flags: [], parts: %{}}
+          ],
+          "Junk" => [
+            %{uid: 201, raw: "Subject: Wex Black Friday\r\n\r\nSale", flags: [], parts: %{}},
+            %{uid: 202, raw: "Subject: Manual spam\r\n\r\nReal spam", flags: [], parts: %{}},
+            %{uid: 203, raw: "Subject: Cloud spam\r\n\r\nReal pitch", flags: [], parts: %{}}
+          ],
+          "Sent" => []
+        }
+      )
+
+    port = Cennad.FakeImapServer.port(imap)
+
+    {:ok, acct} =
+      Mail.create_mail_account(alice.id, %{
+        label: "Alice Mail",
+        email_address: "alice@cennad.wales",
+        imap_host: "127.0.0.1",
+        imap_port: port,
+        smtp_host: "127.0.0.1",
+        smtp_port: 2525,
+        encrypted_credentials: %{"username" => "alice@cennad.wales", "password" => "secret"}
+      })
+
+    {:ok, _} =
+      Cennad.Runtime.ensure_account_started(alice.id, acct,
+        transport: Cennad.IMAP.Transport.TCP,
+        auto_connect: false
+      )
+
+    on_exit(fn -> Cennad.Runtime.stop_user(alice.id) end)
+
+    categories = Mail.list_categories(alice.id)
+    personal_cat = Enum.find(categories, &(&1.slug == "personal"))
+    quarantine_cat = Enum.find(categories, &(&1.slug == "quarantine"))
+
+    now = DateTime.utc_now()
+    thirty_days_ago = DateTime.add(now, -30 * 86_400, :second)
+
+    {:ok, old_msg} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: acct.id,
+        mailbox: "INBOX",
+        uid: 101,
+        uid_validity: 1,
+        internal_date: thirty_days_ago,
+        category_id: personal_cat.id,
+        encrypted_envelope: %{
+          "subject" => "Old suspicious mail",
+          "from_address" => "spoof@evil.example",
+          "from_domain" => "evil.example"
+        },
+        provenance: %{"trust_level" => "suspicious"}
+      })
+
+    {:ok, fresh_msg} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: acct.id,
+        mailbox: "INBOX",
+        uid: 102,
+        uid_validity: 1,
+        internal_date: now,
+        category_id: personal_cat.id,
+        encrypted_envelope: %{
+          "subject" => "Fresh phishing alert",
+          "from_address" => "spoof@evil.example",
+          "from_domain" => "evil.example"
+        },
+        provenance: %{"trust_level" => "suspicious"}
+      })
+
+    # Post device_triage verdicts putting both in quarantine: only the <48h one should move to IMAP Junk
+    dt_resp =
+      alice_conn
+      |> post("/api/v1/messages/device_triage", %{
+        "verdicts" => [
+          %{
+            "message_id" => old_msg.id,
+            "category_slug" => "quarantine",
+            "priority" => "low",
+            "spam_score" => 0.95,
+            "reasoning" => "Spoofed historical message",
+            "model_used" => "apple_foundation_models",
+            "has_body" => true
+          },
+          %{
+            "message_id" => fresh_msg.id,
+            "category_slug" => "quarantine",
+            "priority" => "low",
+            "spam_score" => 0.95,
+            "reasoning" => "Spoofed recent phishing",
+            "model_used" => "apple_foundation_models",
+            "has_body" => true
+          }
+        ]
+      })
+      |> json_response(200)
+
+    by_id = Map.new(dt_resp["messages"], &{&1["id"], &1})
+    assert by_id[old_msg.id]["mailbox"] == "INBOX"
+    assert by_id[fresh_msg.id]["mailbox"] == "Junk"
+
+    assert [%{uid: 101}] = Cennad.FakeImapServer.mailbox_messages(imap, "INBOX")
+    assert Enum.any?(Cennad.FakeImapServer.mailbox_messages(imap, "Junk"), &(&1.raw =~ "Fresh phishing alert"))
+
+    # Now seed 3 messages in Junk: 1 AFM misquarantined newsletter, 1 manual quarantine, 1 cloud quarantine
+    {:ok, afm_junk} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: acct.id,
+        mailbox: "Junk",
+        uid: 201,
+        uid_validity: 1,
+        internal_date: thirty_days_ago,
+        category_id: quarantine_cat.id,
+        triage_status: "triaged",
+        ai_model: "apple_foundation_models",
+        ai_reasoning_encrypted: "Old bad verdict",
+        encrypted_envelope: %{
+          "subject" => "Wex Black Friday",
+          "from_address" => "enews@e.wex.co.uk",
+          "from_domain" => "e.wex.co.uk"
+        },
+        unsubscribe_info: %{"url" => "https://e.wex.co.uk/unsub"},
+        provenance: %{"trust_level" => "verified"}
+      })
+
+    {:ok, manual_junk} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: acct.id,
+        mailbox: "Junk",
+        uid: 202,
+        uid_validity: 1,
+        internal_date: thirty_days_ago,
+        category_id: quarantine_cat.id,
+        triage_status: "manual",
+        ai_model: "manual",
+        encrypted_envelope: %{
+          "subject" => "Manual spam",
+          "from_address" => "spam@bad.example",
+          "from_domain" => "bad.example"
+        },
+        provenance: %{"trust_level" => "neutral"}
+      })
+
+    {:ok, cloud_junk} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: acct.id,
+        mailbox: "Junk",
+        uid: 203,
+        uid_validity: 1,
+        internal_date: thirty_days_ago,
+        category_id: quarantine_cat.id,
+        triage_status: "triaged",
+        ai_model: "glm-5.3-flash",
+        encrypted_envelope: %{
+          "subject" => "Cloud spam",
+          "from_address" => "pitch@bad.example",
+          "from_domain" => "bad.example"
+        },
+        provenance: %{"trust_level" => "neutral"}
+      })
+
+    # Rescue AFM quarantine messages: afm_junk AND old_msg + fresh_msg (all apple_foundation_models) are requeued;
+    # fresh_msg and afm_junk move from Junk -> INBOX on DB & FakeImapServer; manual_junk & cloud_junk remain untouched in Junk!
+    rescue_resp =
+      alice_conn
+      |> post("/api/v1/messages/requeue_device_triage", %{"scope" => "rescue_device_quarantine"})
+      |> json_response(200)
+
+    assert rescue_resp["queued"] == 3
+    assert rescue_resp["rescued_from_junk"] == 2
+
+    assert Mail.get_message(alice.id, afm_junk.id).mailbox == "INBOX"
+    assert Mail.get_message(alice.id, afm_junk.id).triage_status == "awaiting_device_ai"
+    assert Mail.get_message(alice.id, afm_junk.id).category_id != quarantine_cat.id
+    assert Mail.get_message(alice.id, fresh_msg.id).mailbox == "INBOX"
+
+    assert Mail.get_message(alice.id, manual_junk.id).mailbox == "Junk"
+    assert Mail.get_message(alice.id, cloud_junk.id).mailbox == "Junk"
+
+    junk_raws = Enum.map(Cennad.FakeImapServer.mailbox_messages(imap, "Junk"), & &1.raw)
+    refute Enum.any?(junk_raws, &(&1 =~ "Wex Black Friday"))
+    refute Enum.any?(junk_raws, &(&1 =~ "Fresh phishing alert"))
+    assert Enum.any?(junk_raws, &(&1 =~ "Manual spam"))
+    assert Enum.any?(junk_raws, &(&1 =~ "Cloud spam"))
+
+    inbox_raws = Enum.map(Cennad.FakeImapServer.mailbox_messages(imap, "INBOX"), & &1.raw)
+    assert Enum.any?(inbox_raws, &(&1 =~ "Wex Black Friday"))
+  end
 end

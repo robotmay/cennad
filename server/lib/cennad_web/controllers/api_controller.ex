@@ -739,6 +739,8 @@ defmodule CennadWeb.ApiController do
               _ -> []
             end
 
+          has_body? = item["has_body"] != false
+
           clamped =
             Cennad.Triage.apply_post_llm_clamps(
               user_id,
@@ -755,7 +757,8 @@ defmodule CennadWeb.ApiController do
               },
               internal_date: msg.internal_date,
               manipulation_signals: clamp_prov.prompt_manipulation_signals,
-              excluded_slugs: excluded_slugs
+              excluded_slugs: excluded_slugs,
+              has_body: has_body?
             )
 
           target_cat = Map.get(categories_by_id, clamped.category_id) || fallback_cat
@@ -773,8 +776,21 @@ defmodule CennadWeb.ApiController do
           acct = Map.get(accounts_by_id, msg.account_id)
           junk_box = (acct && acct.junk_mailbox) || "Junk"
 
+          recent_for_auto_junk? =
+            is_struct(msg.internal_date, DateTime) and
+              DateTime.diff(DateTime.utc_now(), msg.internal_date, :second) <= 48 * 3_600
+
+          allow_move_to_junk? = excluded_slugs != [] or recent_for_auto_junk?
+
           final_msg =
-            sync_junk_mailbox_transition(user_id, acct, updated, target_cat, junk_box)
+            sync_junk_mailbox_transition(
+              user_id,
+              acct,
+              updated,
+              target_cat,
+              junk_box,
+              allow_move_to_junk?: allow_move_to_junk?
+            )
 
           serialized = Ingest.serialize_message_metadata(final_msg, categories_by_id)
           broadcast_mail_synced(user_id, [serialized])
@@ -790,6 +806,96 @@ defmodule CennadWeb.ApiController do
 
   def apply_device_triage(conn, _params) do
     conn |> put_status(:bad_request) |> json(%{error: "verdicts_required"})
+  end
+
+  def requeue_device_triage(conn, %{"scope" => "rescue_device_quarantine"}) do
+    user_id = conn.assigns.user_id
+    candidates = Mail.list_device_quarantine_rescue_candidates(user_id)
+    categories = Mail.list_categories(user_id)
+    accounts_by_id = Mail.list_mail_accounts(user_id) |> Map.new(&{&1.id, &1})
+
+    non_quarantine_fallback =
+      Enum.find(categories, &(&1.slug == "newsletters")) ||
+        Enum.find(categories, &(&1.slug == "transactional")) ||
+        Enum.find(categories, &(&1.slug == "personal")) ||
+        List.first(categories)
+
+    {queued_count, imap_moves} =
+      Enum.reduce(candidates, {0, []}, fn msg, {q_acc, moves_acc} ->
+        prov = msg.provenance || %{}
+        cold_signals = List.wrap(prov["cold_outreach_signals"] || [])
+        manip_signals = List.wrap(prov["prompt_manipulation_signals"] || [])
+
+        if "sales_sequencer_esp" in cold_signals or manip_signals != [] do
+          {q_acc, moves_acc}
+        else
+          heuristic_cat = Cennad.Triage.reclassify_with_local_heuristics(user_id, msg, allow_quarantine: false)
+
+          cat =
+            if heuristic_cat && heuristic_cat.slug != "quarantine" do
+              heuristic_cat
+            else
+              non_quarantine_fallback
+            end
+
+          src_mailbox = msg.mailbox
+
+          {after_move_msg, next_moves} =
+            if src_mailbox != "INBOX" do
+              moved_msg =
+                case Mail.move_message_mailbox(user_id, msg, "INBOX") do
+                  {:ok, moved} -> moved
+                  _ -> msg
+                end
+
+              {moved_msg, [{msg.account_id, src_mailbox, msg} | moves_acc]}
+            else
+              {msg, moves_acc}
+            end
+
+          case Mail.update_message_by_id(user_id, after_move_msg.id, %{
+                 category_id: cat && cat.id,
+                 priority: "normal",
+                 spam_score: 0.0,
+                 triage_status: "awaiting_device_ai",
+                 ai_model: "pending_on_device",
+                 ai_reasoning_encrypted:
+                   "Rescued from on-device quarantine for re-sorting (local rules applied)"
+               }) do
+            {:ok, _} -> {q_acc + 1, next_moves}
+            _ -> {q_acc, next_moves}
+          end
+        end
+      end)
+
+    moved_count = length(imap_moves)
+
+    if moved_count > 0 do
+      run_imap_mutation(user_id, fn ->
+        imap_moves
+        |> Enum.group_by(fn {acct_id, src_box, _msg} -> {acct_id, src_box} end, fn {_, _, msg} ->
+          msg
+        end)
+        |> Enum.each(fn {{acct_id, src_box}, group_msgs} ->
+          acct = Map.get(accounts_by_id, acct_id)
+
+          if acct do
+            group_msgs
+            |> Enum.filter(&(&1.uid > 0 or is_binary(&1.message_id_header)))
+            |> Enum.chunk_every(50)
+            |> Enum.each(fn chunk ->
+              Ingest.sync_imap_move_and_update_uids(user_id, acct, src_box, "INBOX", chunk)
+            end)
+          end
+        end)
+      end)
+    end
+
+    if queued_count > 0 do
+      broadcast_sync_required(user_id, "device_quarantine_rescued")
+    end
+
+    json(conn, %{queued: queued_count, rescued_from_junk: moved_count})
   end
 
   def requeue_device_triage(conn, params) do
@@ -1004,9 +1110,15 @@ defmodule CennadWeb.ApiController do
     end
   end
 
-  defp sync_junk_mailbox_transition(user_id, acct, updated, target_cat, junk_box) do
-    should_move_to_junk? = target_cat != nil and target_cat.move_to_junk and updated.mailbox == "INBOX"
-    should_rescue_to_inbox? = target_cat != nil and not target_cat.move_to_junk and updated.mailbox == junk_box
+  defp sync_junk_mailbox_transition(user_id, acct, updated, target_cat, junk_box, opts \\ []) do
+    allow_move_to_junk? = Keyword.get(opts, :allow_move_to_junk?, true)
+
+    should_move_to_junk? =
+      allow_move_to_junk? and target_cat != nil and target_cat.move_to_junk and
+        updated.mailbox == "INBOX"
+
+    should_rescue_to_inbox? =
+      target_cat != nil and not target_cat.move_to_junk and updated.mailbox == junk_box
 
     target_mailbox =
       cond do

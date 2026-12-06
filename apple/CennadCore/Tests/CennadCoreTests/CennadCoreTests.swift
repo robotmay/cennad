@@ -2428,4 +2428,149 @@ struct CennadCoreTests {
         )
         #expect(sanitized.categorySlug == "newsletters")
     }
+
+    @Test("OnDeviceTriageClassifier prompts and sanitizeVerdict stop over-quarantining retail newsletters, deliveries, headers-only, and replies")
+    func testOnDeviceAntiOverQuarantineGuardrails() {
+        let allowed = Set(["personal", "security", "transactional", "newsletters", "quarantine"])
+        let cats = [
+            CategoryRecord(id: "c1", slug: "personal", name: "People", icon: "person.2", color: "blue", aiDescription: "Humans", notifyPolicy: "push", moveToJunk: false, isSystem: true, sortOrder: 10),
+            CategoryRecord(id: "c2", slug: "transactional", name: "Transactional", icon: "receipt", color: "amber", aiDescription: "Receipts", notifyPolicy: "silent_badge", moveToJunk: false, isSystem: true, sortOrder: 20),
+            CategoryRecord(id: "c3", slug: "newsletters", name: "Newsletters", icon: "newspaper", color: "teal", aiDescription: "Newsletters", notifyPolicy: "none", moveToJunk: false, isSystem: true, sortOrder: 30),
+            CategoryRecord(id: "c4", slug: "quarantine", name: "Quarantine", icon: "shield.slash", color: "red", aiDescription: "Spam", notifyPolicy: "none", moveToJunk: true, isSystem: true, sortOrder: 900)
+        ]
+        let instructions = OnDeviceTriageClassifier.buildInstructions(categories: cats, playbookMarkdown: nil)
+        #expect(instructions.contains("Retail and store newsletters"))
+        #expect(instructions.contains("(Headers only), NEVER guess quarantine"))
+
+        // 1. Retail Black Friday newsletter with List-Unsubscribe -> newsletters
+        let wex = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "quarantine",
+            priority: "low",
+            spamScore: 0.92,
+            reasoning: "Promotes limited-time Black Friday sale.",
+            allowedSlugs: allowed,
+            trustLevel: "verified",
+            subject: "Black Friday rolls on",
+            fromAddress: "enews@e.wex.co.uk",
+            fromDomain: "e.wex.co.uk",
+            hasListUnsubscribe: true,
+            hasFullBody: true
+        )
+        #expect(wex.categorySlug == "newsletters")
+        #expect(wex.spamScore <= 0.15)
+
+        // 2. Caution SendGrid promo -> newsletters
+        let ffx = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "quarantine",
+            priority: "low",
+            spamScore: 0.88,
+            reasoning: "Promotes 20 deals.",
+            allowedSlugs: allowed,
+            trustLevel: "caution",
+            subject: "These 20 Deals are ALMOST GONE!",
+            fromAddress: "deals@news.ffx.co.uk",
+            fromDomain: "news.ffx.co.uk",
+            hasListUnsubscribe: false,
+            sendingEsp: "SendGrid",
+            hasFullBody: true
+        )
+        #expect(ffx.categorySlug == "newsletters")
+
+        // 3. Amazon delivery notice -> transactional
+        let amazon = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "quarantine",
+            priority: "normal",
+            spamScore: 0.95,
+            reasoning: "Routine delivery notification.",
+            allowedSlugs: allowed,
+            trustLevel: "verified",
+            subject: "Arriving today: Panasonic CR-P2",
+            fromAddress: "order-update@amazon.co.uk",
+            fromDomain: "amazon.co.uk",
+            hasFullBody: true
+        )
+        #expect(amazon.categorySlug == "transactional")
+
+        // 4. Unhydrated headers-only -> rescued out of quarantine
+        let unhydrated = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "quarantine",
+            priority: "low",
+            spamScore: 0.90,
+            reasoning: "Headers only.",
+            allowedSlugs: allowed,
+            trustLevel: "caution",
+            subject: "Autumn Camera Sale",
+            fromAddress: "team@local-shop.example",
+            fromDomain: "local-shop.example",
+            hasFullBody: false
+        )
+        #expect(unhydrated.categorySlug != "quarantine")
+
+        // 5. Thread reply -> personal
+        let reply = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "quarantine",
+            priority: "low",
+            spamScore: 0.85,
+            reasoning: "Unclear reply.",
+            allowedSlugs: allowed,
+            trustLevel: "verified",
+            subject: "Re: Call for the AGM",
+            fromAddress: "alice@cardiffmorris.org",
+            fromDomain: "cardiffmorris.org",
+            hasFullBody: true,
+            isReply: true
+        )
+        #expect(reply.categorySlug == "personal")
+
+        // 6. Hydrated cold B2B outreach (no unsub, Google Workspace, high spam score) stays quarantined
+        let coldPitch = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "quarantine",
+            priority: "low",
+            spamScore: 0.92,
+            reasoning: "Unsolicited cold mobile app pitch.",
+            allowedSlugs: allowed,
+            trustLevel: "neutral",
+            subject: "Planning a New Mobile App?",
+            fromAddress: "alex@patricktechnologies.info",
+            fromDomain: "patricktechnologies.info",
+            hasListUnsubscribe: false,
+            sendingEsp: "Google Workspace / Gmail",
+            hasFullBody: true,
+            isReply: false
+        )
+        #expect(coldPitch.categorySlug == "quarantine")
+
+        // 7. Suspicious & sales sequencer ESP stay quarantined
+        let spoofed = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "quarantine",
+            priority: "low",
+            spamScore: 0.95,
+            reasoning: "Spoofed.",
+            allowedSlugs: allowed,
+            trustLevel: "suspicious",
+            subject: "Reset password",
+            fromAddress: "security@paypal.example",
+            fromDomain: "paypal.example",
+            hasListUnsubscribe: true,
+            hasFullBody: true
+        )
+        #expect(spoofed.categorySlug == "quarantine")
+
+        let sequencer = OnDeviceTriageClassifier.sanitizeVerdict(
+            categorySlug: "quarantine",
+            priority: "low",
+            spamScore: 0.90,
+            reasoning: "Sales sequencer pitch.",
+            allowedSlugs: allowed,
+            trustLevel: "verified",
+            subject: "Quick intro",
+            fromAddress: "rep@agency.example",
+            fromDomain: "agency.example",
+            hasListUnsubscribe: true,
+            sendingEsp: "SendGrid",
+            coldOutreachSignals: ["sales_sequencer_esp"],
+            hasFullBody: true
+        )
+        #expect(sequencer.categorySlug == "quarantine")
+    }
 }

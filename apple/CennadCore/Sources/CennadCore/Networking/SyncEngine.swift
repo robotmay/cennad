@@ -582,6 +582,14 @@ public final class SyncEngine {
             await syncBlindContactsIfNeeded(client: client, token: token)
         }
 
+        // Rescue historical mail mis-quarantined by older on-device prompts/guardrails once after upgrading,
+        // before pulling delta sync so rescued messages return cleanly to INBOX for re-sorting.
+        if store.localSetting(forKey: "rescued_device_quarantine_v1") != "1" {
+            if (try? await client.requeueDeviceTriage(token: token, scope: "rescue_device_quarantine")) != nil {
+                try? store.setLocalSetting("1", forKey: "rescued_device_quarantine_v1")
+            }
+        }
+
         // Automatically queue historical heuristic/backfill-capped mail once when Apple Intelligence is available,
         // right before delta sync so Step 3 pulls the updated categories & awaiting_device_ai statuses cleanly.
         let canUseOnDevice = (onDeviceClassifierOverride != nil) || onDeviceAIAvailability.isAvailable
@@ -1029,6 +1037,7 @@ public final class SyncEngine {
                     let res = try await Task.detached(priority: .utility) {
                         try await classifier(msg, cats, pbMarkdown)
                     }.value
+                    let hasBody = msg.isHydrated || !msg.readablePlainTextBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     batch.append(
                         CennadAPIClient.DeviceTriageVerdictPayload(
                             messageId: msg.id,
@@ -1036,7 +1045,8 @@ public final class SyncEngine {
                             priority: res.priority,
                             spamScore: res.spamScore,
                             reasoning: res.reasoning,
-                            modelUsed: res.modelUsed
+                            modelUsed: res.modelUsed,
+                            hasBody: hasBody
                         )
                     )
                 } catch {
@@ -2217,6 +2227,7 @@ public final class SyncEngine {
                         )
                     }()
 
+                    let hasBody = msg.isHydrated || !msg.readablePlainTextBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     let verdict = CennadAPIClient.DeviceTriageVerdictPayload(
                         messageId: id,
                         categorySlug: rawRes.categorySlug,
@@ -2224,7 +2235,8 @@ public final class SyncEngine {
                         spamScore: rawRes.spamScore,
                         reasoning: rawRes.reasoning,
                         modelUsed: rawRes.modelUsed,
-                        excludedCategorySlugs: Array(excluded).sorted()
+                        excludedCategorySlugs: Array(excluded).sorted(),
+                        hasBody: hasBody
                     )
                     let returned = try await client.submitDeviceTriageVerdicts(token: token, verdicts: [verdict])
                     guard let first = returned.first else { continue }
