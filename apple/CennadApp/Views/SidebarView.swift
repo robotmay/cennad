@@ -21,6 +21,7 @@ struct SidebarView: View {
                     hasNewSinceLastViewed: engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.allInboxBucketKey),
                     unreadCount: engine.showUnreadCounts ? engine.unreadNonJunkCount : 0
                 )
+                .equatable()
                 .tag(SidebarDestination.allInbox)
             }
 
@@ -32,6 +33,7 @@ struct SidebarView: View {
                         hasNewSinceLastViewed: engine.hasNewMessagesSinceLastViewed(forBucket: MailStore.categoryBucketKey(category.slug)),
                         unreadCount: engine.showUnreadCounts ? (engine.unreadCategoryCounts[category.slug] ?? 0) : 0
                     )
+                    .equatable()
                     .tag(SidebarDestination.category(category.slug))
                 }
 
@@ -125,7 +127,11 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
             }
         }
+        #if os(iOS)
+        .listStyle(.insetGrouped)
+        #else
         .listStyle(.sidebar)
+        #endif
         .navigationTitle("Cennad")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -162,32 +168,32 @@ struct SidebarView: View {
                 )
                 .keyboardShortcut("n", modifiers: [.command, .shift])
             }
-        }
-        #if os(iOS)
-        .safeAreaInset(edge: .bottom) {
-            HStack(spacing: 12) {
+            #if os(iOS)
+            ToolbarItemGroup(placement: .bottomBar) {
                 Button {
                     showingSettingsSheet = true
                 } label: {
                     Label("Settings", systemImage: "gearshape")
-                        .font(.subheadline)
                 }
+
+                Spacer()
+
                 if let email = engine.currentUser?.email {
                     Text(email)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+
                 Spacer()
+
                 Button("Sign out", role: .destructive) {
                     try? engine.logout()
                 }
-                .font(.subheadline)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .background(.bar)
+            #endif
         }
+        #if os(iOS)
         .sheet(isPresented: $showingSettingsSheet) {
             AppSettingsView(engine: engine)
         }
@@ -195,7 +201,7 @@ struct SidebarView: View {
     }
 }
 
-private struct SidebarMailboxRow: View {
+private struct SidebarMailboxRow: View, Equatable {
     let title: String
     let systemImage: String
     let hasNewSinceLastViewed: Bool
@@ -220,62 +226,14 @@ private struct SidebarMailboxRow: View {
 private struct SmoothSyncIcon: View {
     let isSyncing: Bool
 
-    @State private var angle: Double = 0
-    @State private var velocity: Double = 0
-    @State private var isAnimating: Bool = false
-
     var body: some View {
-        TimelineView(.animation(paused: !isAnimating)) { context in
-            Image(systemName: "arrow.2.circlepath")
-                .frame(width: 16, height: 16)
-                .rotationEffect(.degrees(angle))
-                .onChange(of: context.date) { oldDate, newDate in
-                    let dt = min(max(newDate.timeIntervalSince(oldDate), 0), 0.05)
-                    advance(dt: dt)
-                }
-        }
-        .onAppear {
-            if isSyncing { isAnimating = true }
-        }
-        .onChange(of: isSyncing) { _, syncing in
-            if syncing { isAnimating = true }
-        }
-    }
-
-    private func advance(dt: Double) {
-        guard dt > 0 else { return }
-        if isSyncing {
-            velocity = min(420.0, velocity + 1400.0 * dt)
-            angle = (angle + velocity * dt).truncatingRemainder(dividingBy: 360.0)
-        } else {
-            let remaining = angle <= 0.5 ? 0.0 : (360.0 - angle)
-            if remaining <= 0.5 {
-                angle = 0
-                velocity = 0
-                isAnimating = false
-                return
-            }
-            let targetSpeed = max(45.0, min(velocity, remaining * 4.5))
-            let step = targetSpeed * dt
-            if step >= remaining {
-                angle = 0
-                velocity = 0
-                isAnimating = false
-            } else {
-                angle += step
-                velocity = targetSpeed
-            }
-        }
+        Image(systemName: "arrow.2.circlepath")
+            .symbolEffect(.rotate, options: .repeating, isActive: isSyncing)
     }
 }
 
 private extension View {
-    @ViewBuilder
     func unreadCountBadge(_ count: Int) -> some View {
-        if count > 0 {
-            self.badge(count)
-        } else {
-            self
-        }
+        self.badge(count)
     }
 }

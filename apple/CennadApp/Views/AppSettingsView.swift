@@ -496,7 +496,7 @@ private struct AISortingSettingsSections: View {
                     Label(
                         mode == "on_device"
                             ? availability.statusSummary
-                            : "Apple Intelligence is ready — automatically sorts backlog mail on-device.",
+                            : "Apple Intelligence is available on this device for manual sorting.",
                         systemImage: availability.isAvailable ? "apple.intelligence" : "info.circle"
                     )
                     .font(.footnote)
@@ -505,7 +505,7 @@ private struct AISortingSettingsSections: View {
 
                 if availability.isAvailable {
                     Button {
-                        Task { await engine.runOnDeviceTriageIfNeeded() }
+                        Task { await engine.runOnDeviceTriageIfNeeded(force: true) }
                     } label: {
                         HStack(spacing: 8) {
                             if engine.isRunningOnDeviceTriage {

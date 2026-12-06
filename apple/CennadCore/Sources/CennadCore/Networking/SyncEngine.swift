@@ -498,7 +498,7 @@ public final class SyncEngine {
         // Automatically queue historical heuristic/backfill-capped mail once when Apple Intelligence is available,
         // right before delta sync so Step 3 pulls the updated categories & awaiting_device_ai statuses cleanly.
         let canUseOnDevice = (onDeviceClassifierOverride != nil) || onDeviceAIAvailability.isAvailable
-        if llmSettings.mode != "disabled", canUseOnDevice,
+        if llmSettings.mode == "on_device", canUseOnDevice,
            store.localSetting(forKey: "requeued_backfill_for_on_device_v3") != "1" {
             try? store.setLocalSetting("1", forKey: "requeued_backfill_for_on_device_v3")
             _ = try? await client.requeueDeviceTriage(token: token, scope: "heuristic_and_capped")
@@ -861,9 +861,10 @@ public final class SyncEngine {
         }.value
     }
 
-    public func runOnDeviceTriageIfNeeded() async {
+    public func runOnDeviceTriageIfNeeded(force: Bool = false) async {
         guard isAuthenticated,
               llmSettings.mode != "disabled",
+              force || llmSettings.mode == "on_device" || onDeviceClassifierOverride != nil,
               !isRunningOnDeviceTriage,
               let token = currentToken,
               let client = try? makeClient() else { return }
@@ -871,7 +872,10 @@ public final class SyncEngine {
         let canRun = (onDeviceClassifierOverride != nil) || onDeviceAIAvailability.isAvailable
         guard canRun else { return }
 
-        let totalPending = (try? store.countMessagesAwaitingOnDeviceTriage()) ?? 0
+        let storeRef = self.store
+        let totalPending = await Task.detached(priority: .utility) {
+            (try? storeRef.countMessagesAwaitingOnDeviceTriage()) ?? 0
+        }.value
         guard totalPending > 0 else {
             onDeviceTriagePendingCount = 0
             return
@@ -881,25 +885,29 @@ public final class SyncEngine {
         onDeviceTriagePendingCount = totalPending
         defer {
             isRunningOnDeviceTriage = false
-            onDeviceTriagePendingCount = (try? store.countMessagesAwaitingOnDeviceTriage()) ?? 0
+            Task.detached(priority: .utility) {
+                let remaining = (try? storeRef.countMessagesAwaitingOnDeviceTriage()) ?? 0
+                await MainActor.run { [weak self] in
+                    self?.onDeviceTriagePendingCount = remaining
+                }
+            }
         }
 
         let cats = self.categories
         let pbMarkdown = self.playbook?.markdown
-        let storeRef = self.store
-        let classifier = self.onDeviceClassifierOverride ?? { [weak self] msg, cats, pb in
+        let accountContextsById = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0.formattedTriageContext) })
+        let globalCtx = generalPreferences["global_triage_context"]
+        let knownContactEmails = Set(contactsBridge.contactsByEmail.keys)
+        let customOverride = self.onDeviceClassifierOverride
+
+        let classifier: OnDeviceClassifierHandler = customOverride ?? { msg, cats, pb in
             let corrections = (try? storeRef.recentManualCorrections(
                 forFromAddress: msg.fromAddress,
                 fromDomain: msg.fromDomain,
                 limit: 5
             )) ?? []
-            let accountCtx = (try? storeRef.listAccounts())?
-                .first(where: { $0.id == msg.accountId })?
-                .formattedTriageContext
-            let globalCtx = (try? storeRef.allGeneralPreferences())?["global_triage_context"]
-            let isKnown = await MainActor.run {
-                self?.contactsBridge.lookup(email: msg.fromAddress) != nil
-            }
+            let accountCtx = accountContextsById[msg.accountId] ?? nil
+            let isKnown = knownContactEmails.contains(msg.fromAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
             return try await OnDeviceTriageClassifier.classify(
                 message: msg,
                 categories: cats,
@@ -913,15 +921,20 @@ public final class SyncEngine {
 
         var failedIds: Set<String> = []
         while !Task.isCancelled && isAuthenticated {
-            let fetched = (try? store.messagesAwaitingOnDeviceTriage(limit: 50 + failedIds.count)) ?? []
-            let batchPending = fetched.filter { !failedIds.contains($0.id) }
+            let capturedFailed = failedIds
+            let batchPending = await Task.detached(priority: .utility) {
+                let fetched = (try? storeRef.messagesAwaitingOnDeviceTriage(limit: 50 + capturedFailed.count)) ?? []
+                return fetched.filter { !capturedFailed.contains($0.id) }
+            }.value
             guard !batchPending.isEmpty else { break }
 
             var batch: [CennadAPIClient.DeviceTriageVerdictPayload] = []
             for msg in batchPending {
                 guard !Task.isCancelled, isAuthenticated else { break }
                 do {
-                    let res = try await classifier(msg, cats, pbMarkdown)
+                    let res = try await Task.detached(priority: .utility) {
+                        try await classifier(msg, cats, pbMarkdown)
+                    }.value
                     batch.append(
                         CennadAPIClient.DeviceTriageVerdictPayload(
                             messageId: msg.id,
@@ -939,9 +952,12 @@ public final class SyncEngine {
 
                 if batch.count >= 5 {
                     if let updated = try? await client.submitDeviceTriageVerdicts(token: token, verdicts: batch) {
-                        try? store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
-                        onDeviceTriagePendingCount = (try? store.countMessagesAwaitingOnDeviceTriage()) ?? 0
-                        reloadFromLocalStore()
+                        let remaining = await Task.detached(priority: .utility) {
+                            try? storeRef.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                            return (try? storeRef.countMessagesAwaitingOnDeviceTriage()) ?? 0
+                        }.value
+                        onDeviceTriagePendingCount = remaining
+                        scheduleCoalescedLocalReload()
                     } else {
                         failedIds.formUnion(batch.map(\.messageId))
                     }
@@ -951,15 +967,18 @@ public final class SyncEngine {
 
             if !batch.isEmpty {
                 if let updated = try? await client.submitDeviceTriageVerdicts(token: token, verdicts: batch) {
-                    try? store.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
-                    onDeviceTriagePendingCount = (try? store.countMessagesAwaitingOnDeviceTriage()) ?? 0
-                    reloadFromLocalStore()
+                    let remaining = await Task.detached(priority: .utility) {
+                        try? storeRef.upsertMessagesFromWire(updated, newSyncSeq: updated.map(\.syncSeq).max())
+                        return (try? storeRef.countMessagesAwaitingOnDeviceTriage()) ?? 0
+                    }.value
+                    onDeviceTriagePendingCount = remaining
+                    scheduleCoalescedLocalReload()
                 } else {
                     failedIds.formUnion(batch.map(\.messageId))
                 }
             }
 
-            if onDeviceClassifierOverride != nil {
+            if customOverride != nil {
                 break
             }
         }
@@ -2129,22 +2148,29 @@ public final class SyncEngine {
     }
 
     public func reloadFromLocalStore() {
-        accounts = (try? store.listAccounts()) ?? []
-        categories = (try? store.listCategories()) ?? []
-        senderPlainTextPreferences = (try? store.allSenderViewPreferences()) ?? [:]
-        generalPreferences = (try? store.allGeneralPreferences()) ?? [:]
-        llmSettings = (try? store.loadLLMSettings()) ?? SyncedLLMSettingsDTO()
-        drafts = (try? store.listLocalDrafts()) ?? []
-        outboxMessages = (try? store.listOutboxMessages()) ?? []
+        let newAccounts = (try? store.listAccounts()) ?? []
+        if newAccounts != accounts { accounts = newAccounts }
+        let newCategories = (try? store.listCategories()) ?? []
+        if newCategories != categories { categories = newCategories }
+        let newSenderPrefs = (try? store.allSenderViewPreferences()) ?? [:]
+        if newSenderPrefs != senderPlainTextPreferences { senderPlainTextPreferences = newSenderPrefs }
+        let newGenPrefs = (try? store.allGeneralPreferences()) ?? [:]
+        if newGenPrefs != generalPreferences { generalPreferences = newGenPrefs }
+        let newLLM = (try? store.loadLLMSettings()) ?? SyncedLLMSettingsDTO()
+        if newLLM != llmSettings { llmSettings = newLLM }
+        let newDrafts = (try? store.listLocalDrafts()) ?? []
+        if newDrafts != drafts { drafts = newDrafts }
+        let newOutbox = (try? store.listOutboxMessages()) ?? []
+        if newOutbox != outboxMessages { outboxMessages = newOutbox }
         if let counts = try? store.sidebarCounts() {
-            categoryCounts = counts.byCategory
-            totalNonJunkCount = counts.nonJunk
-            totalUrgentCount = counts.urgent
+            if counts.byCategory != categoryCounts { categoryCounts = counts.byCategory }
+            if counts.nonJunk != totalNonJunkCount { totalNonJunkCount = counts.nonJunk }
+            if counts.urgent != totalUrgentCount { totalUrgentCount = counts.urgent }
         }
         if let unreadCounts = try? store.unreadSidebarCounts() {
-            unreadCategoryCounts = unreadCounts.byCategory
-            unreadNonJunkCount = unreadCounts.nonJunk
-            unreadUrgentCount = unreadCounts.urgent
+            if unreadCounts.byCategory != unreadCategoryCounts { unreadCategoryCounts = unreadCounts.byCategory }
+            if unreadCounts.nonJunk != unreadNonJunkCount { unreadNonJunkCount = unreadCounts.nonJunk }
+            if unreadCounts.urgent != unreadUrgentCount { unreadUrgentCount = unreadCounts.urgent }
         }
 
         refreshNewMessageBuckets()
@@ -2363,7 +2389,9 @@ public final class SyncEngine {
                 updatedSet.insert(bucketKey)
             }
         }
-        bucketsWithNewMessages = updatedSet
+        if updatedSet != bucketsWithNewMessages {
+            bucketsWithNewMessages = updatedSet
+        }
         refreshOtherCategoriesNewSummaries(latestTimestamps: latest)
     }
 
