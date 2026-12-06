@@ -761,7 +761,7 @@ private struct BulkSelectionDetailView: View {
                     Button(role: .destructive) {
                         Task { await engine.moveMessages(ids, to: "trash") }
                     } label: {
-                        Label("Move to Trash", systemImage: "trash")
+                        Label("Move to Bin", systemImage: "trash")
                     }
                     .buttonStyle(.bordered)
                 } else {

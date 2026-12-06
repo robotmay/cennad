@@ -99,7 +99,7 @@ private struct MessageMenuCommands: View {
         .keyboardShortcut("a", modifiers: [.command, .control])
         .disabled(selectedIds.isEmpty)
 
-        Button("Move to Trash") {
+        Button(engine.selectedMailboxScope == .trash ? "Delete Permanently" : "Move to Bin") {
             let ids = engine.expandThreadMessageIds(selectedIds)
             let dest = engine.selectedMailboxScope == .trash ? "delete_permanent" : "trash"
             Task { await engine.moveMessages(ids, to: dest) }

@@ -642,7 +642,7 @@ struct MessageListView: View {
                 let ids = targetIds(for: row)
                 Task { await engine.moveMessages(ids, to: "trash") }
             } label: {
-                Label(isBulk ? "Move \(bulkCount) to Trash" : "Move to Trash", systemImage: "trash")
+                Label(isBulk ? "Move \(bulkCount) to Bin" : "Move to Bin", systemImage: "trash")
             }
         }
 
@@ -745,7 +745,7 @@ struct MessageListView: View {
         switch engine.selectedMailboxScope {
         case .sent: return "Sent"
         case .archive: return "Archive"
-        case .trash: return "Trash"
+        case .trash: return "Bin"
         case .inbox:
             if engine.showPriorityOnly { return "Urgent & Priority" }
             guard let slug = engine.selectedCategorySlug else { return "Unified Inbox" }

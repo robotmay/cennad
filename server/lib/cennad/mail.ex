@@ -862,6 +862,27 @@ defmodule Cennad.Mail do
     end)
   end
 
+  @spec soft_delete_all_trash_messages(Ecto.UUID.t()) :: [Message.t()]
+  def soft_delete_all_trash_messages(user_id) when is_binary(user_id) do
+    trash_names =
+      (["Trash" | Enum.map(list_mail_accounts(user_id), &(&1.trash_mailbox || "Trash"))]
+       |> Enum.uniq())
+
+    with_tenant_value!(user_id, fn ->
+      now = DateTime.utc_now()
+
+      from(m in Message, where: m.mailbox in ^trash_names and is_nil(m.deleted_at))
+      |> Repo.all(user_id: user_id)
+      |> Enum.map(fn msg ->
+        seq = Accounts.next_sync_seq!(user_id)
+
+        msg
+        |> Message.changeset(%{deleted_at: now, sync_seq: seq})
+        |> Repo.update!(user_id: user_id)
+      end)
+    end)
+  end
+
   @spec soft_delete_stale_uid_validity_messages(
           Ecto.UUID.t(),
           Ecto.UUID.t(),

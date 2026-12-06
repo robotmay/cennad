@@ -210,6 +210,19 @@ public final class CennadAPIClient: Sendable {
         )
     }
 
+    @discardableResult
+    public func emptyTrash(token: String) async throws -> Int {
+        struct Response: Decodable {
+            let deleted_count: Int
+        }
+        let res: Response = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/mailboxes/trash/empty",
+            token: token
+        )
+        return res.deleted_count
+    }
+
     public func listDrafts(token: String) async throws -> [ServerDraftDTO] {
         struct Wrapper: Decodable { let drafts: [ServerDraftDTO] }
         let res: Wrapper = try await requestJSON(method: "GET", path: "/api/v1/drafts", token: token)

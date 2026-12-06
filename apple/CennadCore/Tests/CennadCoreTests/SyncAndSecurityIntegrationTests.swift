@@ -709,4 +709,57 @@ struct SyncAndSecurityIntegrationTests {
 
         await MainActor.run { try? engine.logout() }
     }
+
+    @Test("emptyBin clears local Trash messages and calls server empty_trash endpoint without touching Inbox/Archive")
+    func testEmptyBinFlow() async throws {
+        final class State: @unchecked Sendable {
+            var emptyCalled = false
+        }
+        let state = State()
+        let session = makeMockSession()
+        defer { SyncFlowMockURLProtocol.handler = nil }
+        SyncFlowMockURLProtocol.handler = { req in
+            let url = req.url!
+            if url.path == "/api/v1/mailboxes/trash/empty" && req.httpMethod == "POST" {
+                state.emptyCalled = true
+                return jsonResponse(url: url, json: ["deleted_count": 2])
+            }
+            return jsonResponse(url: url, json: [:])
+        }
+
+        let store = try MailStore(path: nil)
+        try store.bindToUser("user-bin-1")
+        let creds = InMemoryCredentialStore()
+        try creds.saveToken("tok-bin", forServer: "https://cennad.wales")
+
+        try store.upsertMessagesFromWire([
+            decodeWire(wireDict(id: "in-1", mailbox: "INBOX", uid: 1, subject: "Keep Inbox", syncSeq: 1)),
+            decodeWire(wireDict(id: "arch-1", mailbox: "Archive", uid: 2, subject: "Keep Archive", syncSeq: 2)),
+            decodeWire(wireDict(id: "tr-1", mailbox: "Trash", uid: 3, subject: "Bin 1", syncSeq: 3)),
+            decodeWire(wireDict(id: "tr-2", mailbox: "Trash", uid: 4, subject: "Bin 2", syncSeq: 4))
+        ], newSyncSeq: 4)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(messageId: "tr-1", textPlain: "Deleted body 1"),
+            HydratedBodyDTO(messageId: "tr-2", textPlain: "Deleted body 2")
+        ])
+
+        let engine = await MainActor.run {
+            let e = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales", urlSession: session)
+            e.currentUser = CennadUser(id: "user-bin-1", email: "alice@cennad.wales", syncSeq: 4)
+            e.selectSpecialMailbox(.trash)
+            e.selectedMessageIds = ["tr-1"]
+            return e
+        }
+
+        await engine.emptyBin()
+
+        #expect(state.emptyCalled)
+        #expect(try store.getMessage(id: "tr-1") == nil)
+        #expect(try store.getMessage(id: "tr-2") == nil)
+        #expect(try store.getMessage(id: "in-1") != nil)
+        #expect(try store.getMessage(id: "arch-1") != nil)
+        #expect(await MainActor.run { engine.selectedMessageIds.isEmpty && engine.messageRows.isEmpty })
+
+        await MainActor.run { try? engine.logout() }
+    }
 }

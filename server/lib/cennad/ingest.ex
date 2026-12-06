@@ -1107,6 +1107,58 @@ defmodule Cennad.Ingest do
     {:ok, total}
   end
 
+  @doc """
+  Expunges all messages currently in the configured Trash (`Bin`) folder across
+  all active mail accounts for `user_id` over upstream IMAP.
+  """
+  @spec empty_trash_mailboxes(Ecto.UUID.t()) :: :ok
+  def empty_trash_mailboxes(user_id) when is_binary(user_id) do
+    accounts = Mail.list_mail_accounts(user_id) |> Enum.filter(&(&1.status == "active"))
+
+    Enum.each(accounts, fn account ->
+      empty_single_account_trash(account)
+    end)
+
+    :ok
+  end
+
+  defp empty_single_account_trash(account) do
+    Process.flag(:sensitive, true)
+    creds = account.encrypted_credentials || %{}
+    transport = Application.get_env(:cennad, :imap_transport, Cennad.IMAP.Transport.SSL)
+    trash_mailbox = account.trash_mailbox || "Trash"
+
+    with {:ok, client} <-
+           Cennad.IMAP.Client.connect(
+             host: account.imap_host,
+             port: account.imap_port,
+             transport: transport,
+             timeout: 20_000
+           ) do
+      try do
+        with {:ok, client} <-
+               Cennad.IMAP.Client.login(client, creds["username"], creds["password"]),
+             {:ok, client, _info} <- Cennad.IMAP.Client.select(client, trash_mailbox),
+             {:ok, client, all_uids} <- Cennad.IMAP.Client.uid_search(client, "ALL") do
+          all_uids
+          |> Enum.chunk_every(200)
+          |> Enum.reduce_while(client, fn uid_chunk, cli ->
+            case Cennad.IMAP.Client.uid_expunge(cli, uid_chunk) do
+              {:ok, next_cli} -> {:cont, next_cli}
+              {:error, _reason} -> {:halt, cli}
+            end
+          end)
+        else
+          _ -> :ok
+        end
+      after
+        Cennad.IMAP.Client.close(client)
+      end
+    else
+      _ -> :ok
+    end
+  end
+
   defp sync_single_account_folder(user_id, account, mailbox_name, limit) do
     Process.flag(:sensitive, true)
     creds = account.encrypted_credentials || %{}

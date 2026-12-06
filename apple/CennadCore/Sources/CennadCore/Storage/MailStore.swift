@@ -2328,6 +2328,29 @@ public final class MailStore: Sendable {
         }
     }
 
+    @discardableResult
+    public func deleteAllTrashMessages() throws -> Int {
+        var diskFilesToRemove: [String] = []
+        var deletedCount = 0
+        try dbWriter.write { db in
+            deletedCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM messages WHERE mailbox = 'Trash'") ?? 0
+            guard deletedCount > 0 else { return }
+            let files = try String.fetchAll(
+                db,
+                sql: "SELECT fileNameOnDisk FROM cached_attachments WHERE messageId IN (SELECT id FROM messages WHERE mailbox = 'Trash')"
+            )
+            diskFilesToRemove.append(contentsOf: files)
+            try db.execute(sql: "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE mailbox = 'Trash')")
+            try db.execute(sql: "DELETE FROM message_bodies WHERE messageId IN (SELECT id FROM messages WHERE mailbox = 'Trash')")
+            try db.execute(sql: "DELETE FROM cached_attachments WHERE messageId IN (SELECT id FROM messages WHERE mailbox = 'Trash')")
+            try db.execute(sql: "DELETE FROM messages WHERE mailbox = 'Trash'")
+        }
+        for fileName in diskFilesToRemove {
+            try? FileManager.default.removeItem(at: attachmentCacheDirectory.appendingPathComponent(fileName))
+        }
+        return deletedCount
+    }
+
     public func applyLocalBulkFlagUpdate(
         messageIds: [String],
         mode: String,

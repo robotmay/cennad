@@ -1974,6 +1974,24 @@ public final class SyncEngine {
         }
     }
 
+    public func emptyBin() async {
+        if selectedMailboxScope == .trash || selectedMessage?.mailbox == "Trash" {
+            selectedMessageIds = []
+            _singleSelectedId = nil
+        }
+
+        _ = try? store.deleteAllTrashMessages()
+        reloadFromLocalStore()
+
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        do {
+            _ = try await client.emptyTrash(token: token)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            try? await performFullSync(silent: true)
+        }
+    }
+
     public func setReadBulk(_ messageIds: [String], read: Bool) async {
         let ids = Array(Set(messageIds)).filter { !$0.isEmpty }
         guard !ids.isEmpty else { return }

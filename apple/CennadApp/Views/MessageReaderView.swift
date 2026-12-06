@@ -169,7 +169,7 @@ struct MessageReaderView: View {
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
-                    .help("Move Message to Trash (⌘⌫)")
+                    .help("Move Message to Bin (⌘⌫)")
                     .keyboardShortcut(.delete, modifiers: [.command])
                 } else {
                     Button(role: .destructive) {

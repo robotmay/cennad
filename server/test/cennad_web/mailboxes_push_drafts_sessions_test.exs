@@ -394,4 +394,126 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
 
     assert_receive {:mail_synced, %{user_id: ^user_id, message: %{id: ^msg_id, mailbox: "Archive"}}}
   end
+
+  test "POST /api/v1/mailboxes/trash/empty deletes all Trash messages for user and expunges upstream IMAP Trash",
+       %{conn: base_conn} do
+    prev_sync_mut = Application.get_env(:cennad, :sync_background_mutations)
+    prev_transport = Application.get_env(:cennad, :imap_transport)
+    Application.put_env(:cennad, :sync_background_mutations, true)
+    Application.put_env(:cennad, :imap_transport, Cennad.IMAP.Transport.TCP)
+
+    on_exit(fn ->
+      if is_nil(prev_sync_mut) do
+        Application.delete_env(:cennad, :sync_background_mutations)
+      else
+        Application.put_env(:cennad, :sync_background_mutations, prev_sync_mut)
+      end
+
+      if is_nil(prev_transport) do
+        Application.delete_env(:cennad, :imap_transport)
+      else
+        Application.put_env(:cennad, :imap_transport, prev_transport)
+      end
+    end)
+
+    {:ok, alice} =
+      Accounts.register_user(%{
+        email: "emptybin-alice@cennad.wales",
+        password: "alice-password-123"
+      })
+
+    {:ok, bob} =
+      Accounts.register_user(%{email: "emptybin-bob@cennad.wales", password: "bob-password-123"})
+
+    {:ok, alice_tok, _} = Accounts.issue_api_token(alice, device_name: "Alice Mac")
+    alice_conn = put_req_header(base_conn, "authorization", "Bearer #{alice_tok}")
+
+    {:ok, imap} =
+      Cennad.FakeImapServer.start_link(
+        username: "alice@cennad.wales",
+        password: "secret",
+        messages: %{
+          "INBOX" => [%{uid: 10, raw: "Subject: Keep\r\n\r\nKeep me", flags: [], parts: %{}}],
+          "Trash" => [
+            %{uid: 21, raw: "Subject: Trash 1\r\n\r\nDrop 1", flags: [], parts: %{}},
+            %{uid: 22, raw: "Subject: Trash 2\r\n\r\nDrop 2", flags: [], parts: %{}}
+          ],
+          "Sent" => []
+        }
+      )
+
+    port = Cennad.FakeImapServer.port(imap)
+
+    {:ok, alice_acct} =
+      Mail.create_mail_account(alice.id, %{
+        label: "Alice Mail",
+        email_address: "alice@cennad.wales",
+        imap_host: "127.0.0.1",
+        imap_port: port,
+        smtp_host: "127.0.0.1",
+        smtp_port: 2525,
+        encrypted_credentials: %{"username" => "alice@cennad.wales", "password" => "secret"}
+      })
+
+    {:ok, bob_acct} =
+      Mail.create_mail_account(bob.id, %{
+        label: "Bob Mail",
+        email_address: "bob@cennad.wales",
+        imap_host: "127.0.0.1",
+        imap_port: port,
+        smtp_host: "127.0.0.1",
+        smtp_port: 2525,
+        encrypted_credentials: %{"username" => "bob@cennad.wales", "password" => "secret"}
+      })
+
+    {:ok, inbox_msg} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: alice_acct.id,
+        mailbox: "INBOX",
+        uid: 10,
+        uid_validity: 1,
+        encrypted_envelope: %{"subject" => "Keep", "from_address" => "a@b.c", "preview" => "Keep"}
+      })
+
+    {:ok, trash_1} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: alice_acct.id,
+        mailbox: "Trash",
+        uid: 21,
+        uid_validity: 1,
+        encrypted_envelope: %{"subject" => "Trash 1", "from_address" => "a@b.c", "preview" => "1"}
+      })
+
+    {:ok, trash_2} =
+      Mail.upsert_message_metadata(alice.id, %{
+        account_id: alice_acct.id,
+        mailbox: "Trash",
+        uid: 22,
+        uid_validity: 1,
+        encrypted_envelope: %{"subject" => "Trash 2", "from_address" => "a@b.c", "preview" => "2"}
+      })
+
+    {:ok, bob_trash} =
+      Mail.upsert_message_metadata(bob.id, %{
+        account_id: bob_acct.id,
+        mailbox: "Trash",
+        uid: 99,
+        uid_validity: 1,
+        encrypted_envelope: %{"subject" => "Bob Trash", "from_address" => "b@b.c", "preview" => "B"}
+      })
+
+    resp =
+      alice_conn
+      |> post("/api/v1/mailboxes/trash/empty")
+      |> json_response(200)
+
+    assert resp["deleted_count"] == 2
+    assert is_nil(Mail.get_message(alice.id, inbox_msg.id).deleted_at)
+    refute is_nil(Mail.get_message(alice.id, trash_1.id).deleted_at)
+    refute is_nil(Mail.get_message(alice.id, trash_2.id).deleted_at)
+    assert is_nil(Mail.get_message(bob.id, bob_trash.id).deleted_at)
+
+    assert Cennad.FakeImapServer.mailbox_messages(imap, "Trash") == []
+    assert [%{uid: 10}] = Cennad.FakeImapServer.mailbox_messages(imap, "INBOX")
+  end
 end

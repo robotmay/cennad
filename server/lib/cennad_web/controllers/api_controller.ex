@@ -1344,6 +1344,35 @@ defmodule CennadWeb.ApiController do
     json(conn, %{synced: synced})
   end
 
+  def empty_trash(conn, _params) do
+    user_id = conn.assigns.user_id
+    deleted_msgs = Mail.soft_delete_all_trash_messages(user_id)
+    categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+
+    run_imap_mutation(user_id, fn ->
+      Ingest.empty_trash_mailboxes(user_id)
+    end)
+
+    if deleted_msgs != [] do
+      serialized =
+        deleted_msgs
+        |> Enum.take(100)
+        |> Enum.map(&Ingest.serialize_message_metadata(&1, categories_map))
+
+      broadcast_mail_synced(user_id, serialized)
+
+      if length(deleted_msgs) > 100 do
+        Phoenix.PubSub.broadcast(
+          Cennad.PubSub,
+          Runtime.user_topic(user_id),
+          {:sync_required, %{user_id: user_id, reason: "trash_emptied"}}
+        )
+      end
+    end
+
+    json(conn, %{deleted_count: length(deleted_msgs)})
+  end
+
   def list_drafts(conn, _params) do
     drafts = Mail.list_compose_drafts(conn.assigns.user_id) |> Enum.map(&serialize_draft/1)
     json(conn, %{drafts: drafts})

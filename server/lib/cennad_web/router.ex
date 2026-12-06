@@ -58,6 +58,7 @@ defmodule CennadWeb.Router do
     post "/accounts/:id/backfill", ApiController, :backfill_account
     post "/accounts/:id/dismiss_backfill", ApiController, :dismiss_account_backfill
     post "/mailboxes/sync", ApiController, :sync_mailbox_folder
+    post "/mailboxes/trash/empty", ApiController, :empty_trash
 
     get "/categories", ApiController, :list_categories
     post "/categories", ApiController, :create_category

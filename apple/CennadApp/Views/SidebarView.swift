@@ -12,6 +12,7 @@ struct SidebarView: View {
     @State private var showingSettingsSheet: Bool = false
     #endif
     @State private var dropTargetedDestination: SidebarDestination? = nil
+    @State private var showingEmptyBinConfirmation: Bool = false
 
     var body: some View {
         List(selection: $selection) {
@@ -77,8 +78,13 @@ struct SidebarView: View {
                     .sidebarDropTarget(for: .archive, engine: engine, targetedDestination: $dropTargetedDestination)
                     .tag(SidebarDestination.archive)
 
-                Label("Trash", systemImage: "trash")
+                Label("Bin", systemImage: "trash")
                     .sidebarDropTarget(for: .trash, engine: engine, targetedDestination: $dropTargetedDestination)
+                    .contextMenu {
+                        Button("Empty Bin…", role: .destructive) {
+                            showingEmptyBinConfirmation = true
+                        }
+                    }
                     .tag(SidebarDestination.trash)
             }
 
@@ -148,6 +154,14 @@ struct SidebarView: View {
         .listStyle(.sidebar)
         #endif
         .navigationTitle("Cennad")
+        .alert("Empty Bin?", isPresented: $showingEmptyBinConfirmation) {
+            Button("Empty Bin", role: .destructive) {
+                Task { await engine.emptyBin() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("All messages in your Bin will be permanently deleted from Cennad and your mail server. This cannot be undone.")
+        }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable {
