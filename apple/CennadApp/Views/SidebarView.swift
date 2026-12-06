@@ -55,13 +55,17 @@ struct SidebarView: View {
                     .unreadCountBadge(engine.drafts.count)
                     .tag(SidebarDestination.drafts)
 
-                Label {
-                    Text("Outbox")
-                } icon: {
-                    Image(systemName: engine.outboxMessages.contains(where: \.isFailed)
-                          ? "exclamationmark.triangle.fill"
-                          : "tray.and.arrow.up")
-                        .foregroundStyle(engine.outboxMessages.contains(where: \.isFailed) ? .red : .accentColor)
+                Group {
+                    if engine.outboxMessages.contains(where: \.isFailed) {
+                        Label {
+                            Text("Outbox")
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                        }
+                    } else {
+                        Label("Outbox", systemImage: "tray.and.arrow.up")
+                    }
                 }
                 .unreadCountBadge(engine.outboxMessages.count)
                 .tag(SidebarDestination.outbox)
@@ -91,11 +95,17 @@ struct SidebarView: View {
                     Button {
                         editingAccount = account
                     } label: {
-                        Label {
-                            Text(account.label)
-                        } icon: {
-                            Image(systemName: account.status == "error" ? "exclamationmark.triangle.fill" : "at")
-                                .foregroundStyle(account.status == "error" ? .red : .accentColor)
+                        Group {
+                            if account.status == "error" {
+                                Label {
+                                    Text(account.label)
+                                } icon: {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.red)
+                                }
+                            } else {
+                                Label(account.label, systemImage: "at")
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
