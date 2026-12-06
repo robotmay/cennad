@@ -43,6 +43,14 @@ struct MessageListView: View {
         Set(engine.accounts.map { $0.emailAddress.lowercased() })
     }
 
+    private var categoriesBySlug: [String: CategoryRecord] {
+        Dictionary(engine.categories.map { ($0.slug, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var isUnifiedInbox: Bool {
+        engine.selectedMailboxScope == .inbox && engine.selectedCategorySlug == nil
+    }
+
     private var regularChronologicalRows: [MessageListRow] {
         guard !engine.unreadPriorityRows.isEmpty else { return engine.messageRows }
         let priorityIds = Set(engine.unreadPriorityRows.map(\.id))
@@ -359,11 +367,15 @@ struct MessageListView: View {
 
     @ViewBuilder
     private func configuredMessageRow(_ row: MessageListRow, isHighlightedPriority: Bool) -> some View {
+        let category = isUnifiedInbox ? categoriesBySlug[row.categorySlug] : nil
         MessageRowView(
             row: row,
             matchedContact: engine.contactsBridge.lookup(email: row.fromAddress),
             previewLines: engine.listPreviewLines,
-            showDomainHint: engine.showSenderDomainHint
+            showDomainHint: engine.showSenderDomainHint,
+            categoryIcon: category?.icon,
+            categoryName: category?.name,
+            categoryColor: category?.color
         )
         .equatable()
         .tag(row.id)
@@ -1181,6 +1193,9 @@ private struct MessageRowView: View, Equatable {
     var matchedContact: LocalContactEntry? = nil
     var previewLines: Int = 2
     var showDomainHint: Bool = true
+    var categoryIcon: String? = nil
+    var categoryName: String? = nil
+    var categoryColor: String? = nil
 
     #if os(iOS)
     private let senderFontSize: CGFloat = 17
@@ -1277,6 +1292,15 @@ private struct MessageRowView: View, Equatable {
                         Image(systemName: "paperclip")
                             .font(.system(size: badgeIconSize))
                             .foregroundStyle(.secondary)
+                    }
+
+                    if let categoryIcon, !categoryIcon.isEmpty {
+                        let label = categoryName ?? row.categorySlug.capitalized
+                        Image(systemName: categoryIcon)
+                            .font(.system(size: badgeIconSize))
+                            .foregroundStyle(categoryColor.map { CategoryPalette.swiftUIColor(for: $0) } ?? .secondary)
+                            .help(label)
+                            .accessibilityLabel(label)
                     }
 
                     if !row.mailbox.lowercased().contains("sent") && row.trustLevel != "sent" {

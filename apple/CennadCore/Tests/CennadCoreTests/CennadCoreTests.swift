@@ -2283,4 +2283,96 @@ struct CennadCoreTests {
         )
         #expect(sendGrid.categorySlug == "newsletters")
     }
+
+    @Test("Category new-message dot clears automatically once triggering new messages are marked read")
+    func testCategoryNewDotClearsWhenTriggeringMessagesRead() async throws {
+        let store = try MailStore(path: nil)
+        try store.bindToUser("user-dots-1")
+        let creds = InMemoryCredentialStore()
+        try creds.saveToken("tok-dots", forServer: "https://cennad.wales")
+
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let iso = ISO8601DateFormatter()
+
+        let newslettersCat = CategoryRecord(
+            id: "cat-news",
+            slug: "newsletters",
+            name: "Newsletters",
+            icon: "newspaper",
+            color: "teal",
+            aiDescription: "Digests",
+            notifyPolicy: "silent_badge",
+            moveToJunk: false,
+            isSystem: true,
+            sortOrder: 30
+        )
+        let personalCat = CategoryRecord(
+            id: "cat-personal",
+            slug: "personal",
+            name: "People",
+            icon: "person.2",
+            color: "blue",
+            aiDescription: "Humans",
+            notifyPolicy: "push",
+            moveToJunk: false,
+            isSystem: true,
+            sortOrder: 10
+        )
+        try store.saveCategories([personalCat, newslettersCat])
+
+        // Older read message T0 establishes initial baseline watermark
+        var oldMsg = sampleWireMessage(
+            id: "nl-old",
+            uid: 1,
+            subject: "Old Digest",
+            categorySlug: "newsletters",
+            flags: ["\\Seen"],
+            syncSeq: 1
+        )
+        oldMsg.internalDate = iso.string(from: baseDate)
+        try store.upsertMessagesFromWire([oldMsg], newSyncSeq: 1)
+
+        let engine = await MainActor.run {
+            let e = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales")
+            e.currentUser = CennadUser(id: "user-dots-1", email: "alice@cennad.wales", syncSeq: 1)
+            e.reloadFromLocalStore()
+            e.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+            return e
+        }
+
+        let nlKey = MailStore.categoryBucketKey("newsletters")
+        #expect(await MainActor.run { engine.hasNewMessagesSinceLastViewed(forBucket: nlKey) } == false)
+
+        // Two new unread messages T1 & T2 arrive after T0 while staying on Unified Inbox
+        var new1 = sampleWireMessage(id: "nl-new-1", uid: 2, subject: "Issue #1", categorySlug: "newsletters", flags: [], syncSeq: 2)
+        new1.internalDate = iso.string(from: baseDate.addingTimeInterval(600))
+        var new2 = sampleWireMessage(id: "nl-new-2", uid: 3, subject: "Issue #2", categorySlug: "newsletters", flags: [], syncSeq: 3)
+        new2.internalDate = iso.string(from: baseDate.addingTimeInterval(1200))
+        try store.upsertMessagesFromWire([new1, new2], newSyncSeq: 3)
+        await MainActor.run { engine.reloadFromLocalStore() }
+
+        #expect(await MainActor.run { engine.hasNewMessagesSinceLastViewed(forBucket: nlKey) } == true)
+        #expect((try store.otherCategoryNewCounts(excluding: "personal", categories: [personalCat, newslettersCat])).first?.newCount == 2)
+
+        // Mark T2 read: T1 is still unread and newer than T0 -> dot stays on, count drops to 1
+        try store.applyLocalFlagUpdate(messageId: "nl-new-2", mode: "add", flags: ["\\Seen"], queueOffline: false)
+        await MainActor.run { engine.reloadFromLocalStore() }
+
+        #expect(await MainActor.run { engine.hasNewMessagesSinceLastViewed(forBucket: nlKey) } == true)
+        #expect((try store.otherCategoryNewCounts(excluding: "personal", categories: [personalCat, newslettersCat])).first?.newCount == 1)
+
+        // Mark T1 read: no unread messages newer than watermark -> dot clears
+        try store.applyLocalFlagUpdate(messageId: "nl-new-1", mode: "add", flags: ["\\Seen"], queueOffline: false)
+        await MainActor.run { engine.reloadFromLocalStore() }
+
+        #expect(await MainActor.run { engine.hasNewMessagesSinceLastViewed(forBucket: nlKey) } == false)
+        #expect((try store.otherCategoryNewCounts(excluding: "personal", categories: [personalCat, newslettersCat])).isEmpty)
+
+        // Marking pre-watermark message T0 unread must not re-trigger the new-message dot
+        try store.applyLocalFlagUpdate(messageId: "nl-old", mode: "remove", flags: ["\\Seen"], queueOffline: false)
+        await MainActor.run { engine.reloadFromLocalStore() }
+
+        #expect(await MainActor.run { engine.hasNewMessagesSinceLastViewed(forBucket: nlKey) } == false)
+        await MainActor.run { try? engine.logout() }
+    }
 }

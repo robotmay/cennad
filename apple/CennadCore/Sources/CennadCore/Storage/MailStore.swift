@@ -2634,8 +2634,9 @@ public final class MailStore: Sendable {
     }
 
     /// Returns the newest `receivedAt` epoch seconds for `inbox:all`, `inbox:priority`, and each `category:<slug>`.
-    public func bucketLatestTimestamps() throws -> [String: Double] {
-        try dbWriter.read { db in
+    public func bucketLatestTimestamps(unreadOnly: Bool = false) throws -> [String: Double] {
+        let unreadClause = unreadOnly ? " AND isUnreadFlag = 1" : ""
+        return try dbWriter.read { db in
             var result: [String: Double] = [:]
             var maxNonJunk: Double = 0
 
@@ -2644,7 +2645,7 @@ public final class MailStore: Sendable {
                 sql: """
                     SELECT categorySlug, MAX(receivedAt) AS latest
                     FROM messages
-                    WHERE mailbox = 'INBOX' AND categorySlug != 'quarantine'
+                    WHERE mailbox = 'INBOX' AND categorySlug != 'quarantine'\(unreadClause)
                     GROUP BY categorySlug
                     """
             )
@@ -2667,7 +2668,7 @@ public final class MailStore: Sendable {
                 db,
                 sql: """
                     SELECT MAX(receivedAt) FROM messages
-                    WHERE \(Self.activePriorityClause)
+                    WHERE \(Self.activePriorityClause)\(unreadClause)
                     """,
                 arguments: [priorityCutoffs.personal, priorityCutoffs.automated]
             ) {
@@ -2678,7 +2679,7 @@ public final class MailStore: Sendable {
                 db,
                 sql: """
                     SELECT MAX(receivedAt) FROM messages
-                    WHERE categorySlug = 'quarantine' AND mailbox != 'Trash' AND mailbox != 'Archive'
+                    WHERE categorySlug = 'quarantine' AND mailbox != 'Trash' AND mailbox != 'Archive'\(unreadClause)
                     """
             ) {
                 result[Self.categoryBucketKey("quarantine")] = quarantineDate.timeIntervalSince1970
@@ -2830,6 +2831,7 @@ public final class MailStore: Sendable {
                     sql: """
                         SELECT COUNT(*) FROM messages
                         WHERE mailbox = 'INBOX'
+                          AND isUnreadFlag = 1
                           AND categorySlug = ? AND receivedAt > ?
                         """,
                     arguments: [cat.slug, cutoffDate]

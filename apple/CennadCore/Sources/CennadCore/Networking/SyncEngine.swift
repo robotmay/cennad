@@ -2666,8 +2666,9 @@ public final class SyncEngine {
             }
         }
 
+        let latestUnread = (try? store.bucketLatestTimestamps(unreadOnly: true)) ?? [:]
         var updatedSet = Set<String>()
-        for (bucketKey, latestTs) in latest {
+        for (bucketKey, latestTs) in latestUnread {
             let seenTs = watermarks[bucketKey] ?? 0
             if latestTs > seenTs + 0.001 {
                 updatedSet.insert(bucketKey)
@@ -2676,7 +2677,7 @@ public final class SyncEngine {
         if updatedSet != bucketsWithNewMessages {
             bucketsWithNewMessages = updatedSet
         }
-        refreshOtherCategoriesNewSummaries(latestTimestamps: latest)
+        refreshOtherCategoriesNewSummaries(latestTimestamps: latestUnread)
     }
 
     private func reloadMessageWindowOnly(refreshOtherSummaries: Bool = true) {
