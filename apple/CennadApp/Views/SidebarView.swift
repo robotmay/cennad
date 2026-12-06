@@ -169,26 +169,11 @@ struct SidebarView: View {
                 .keyboardShortcut("n", modifiers: [.command, .shift])
             }
             #if os(iOS)
-            ToolbarItemGroup(placement: .bottomBar) {
+            ToolbarItem(placement: .bottomBar) {
                 Button {
                     showingSettingsSheet = true
                 } label: {
                     Label("Settings", systemImage: "gearshape")
-                }
-
-                Spacer()
-
-                if let email = engine.currentUser?.email {
-                    Text(email)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                Button("Sign out", role: .destructive) {
-                    try? engine.logout()
                 }
             }
             #endif
