@@ -218,6 +218,8 @@ defmodule Cennad.Triage do
       sending_esp: prov_map["sending_esp"],
       is_bulk_or_automated: prov_map["is_bulk_or_automated"] == true,
       cold_outreach_signals: prov_map["cold_outreach_signals"] || [],
+      warnings: prov_map["warnings"] || [],
+      disguised_links: prov_map["disguised_links"] || [],
       unsubscribe: msg.unsubscribe_info || %{}
     }
 
@@ -976,16 +978,28 @@ defmodule Cennad.Triage do
          internal_date,
          has_body? \\ true
        ) do
+    from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""
+    from_domain = Map.get(env, :from_domain) || Map.get(env, "from_domain") || from_addr
+
+    reconciled_prov =
+      provenance
+      |> Map.put_new(:disguised_links, Map.get(privacy_scan, :disguised_links) || [])
+      |> Privacy.TrackerInspector.reconcile_stored_provenance(from_domain)
+
+    provenance = reconciled_prov.provenance
     trust_level = Map.get(provenance, :trust_level) || Map.get(provenance, "trust_level")
 
     cold_signals =
       Map.get(provenance, :cold_outreach_signals) ||
         Map.get(provenance, "cold_outreach_signals") || []
 
-    disguised = Map.get(privacy_scan, :disguised_links) || []
+    raw_disguised = Map.get(privacy_scan, :disguised_links) || []
 
-    from_addr = Map.get(env, :from_address) || Map.get(env, "from_address") || ""
-    from_domain = Map.get(env, :from_domain) || Map.get(env, "from_domain") || from_addr
+    disguised =
+      Enum.reject(
+        raw_disguised,
+        &Privacy.TrackerInspector.benign_disguised_link?(&1, from_domain, provenance)
+      )
 
     suspicious? = trust_level == "suspicious" or disguised != []
     sales_sequencer? = "sales_sequencer_esp" in cold_signals
@@ -1328,14 +1342,19 @@ defmodule Cennad.Triage do
 
   defp routine_delivery_or_newsletter_notification?(_env, _slug), do: false
 
-  defp has_unsubscribe_header?(provenance) do
-    get_in(provenance, [:unsubscribe, :has_list_unsubscribe]) == true or
-      get_in(provenance, ["unsubscribe", "has_list_unsubscribe"]) == true or
-      not is_nil(get_in(provenance, [:unsubscribe, :url])) or
-      not is_nil(get_in(provenance, ["unsubscribe", :url])) or
-      not is_nil(get_in(provenance, [:unsubscribe, :mailto])) or
-      not is_nil(get_in(provenance, ["unsubscribe", :mailto]))
+  defp has_unsubscribe_header?(provenance) when is_map(provenance) do
+    unsub = Map.get(provenance, :unsubscribe) || Map.get(provenance, "unsubscribe") || %{}
+
+    is_map(unsub) and
+      ((Map.get(unsub, :has_list_unsubscribe) || Map.get(unsub, "has_list_unsubscribe")) == true or
+         present_string?(Map.get(unsub, :url) || Map.get(unsub, "url")) or
+         present_string?(Map.get(unsub, :mailto) || Map.get(unsub, "mailto")))
   end
+
+  defp has_unsubscribe_header?(_), do: false
+
+  defp present_string?(v) when is_binary(v), do: String.trim(v) != ""
+  defp present_string?(_), do: false
 
   defp prompt_instruction_pattern?(text) when is_binary(text) do
     Regex.match?(

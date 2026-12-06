@@ -489,7 +489,8 @@ defmodule Cennad.Ingest do
       TrackerInspector.inspect_and_sanitize(mime.html_raw,
         user_id: user_id,
         sender_domain: mime.envelope.from_domain,
-        inline_cids: mime.inline_cids
+        inline_cids: mime.inline_cids,
+        provenance: prov
       )
 
     manipulation_signals = Triage.detect_prompt_manipulation_signals(mime, prov)
@@ -710,7 +711,8 @@ defmodule Cennad.Ingest do
       TrackerInspector.inspect_and_sanitize(mime.html_raw,
         user_id: user_id,
         sender_domain: mime.envelope.from_domain,
-        inline_cids: mime.inline_cids
+        inline_cids: mime.inline_cids,
+        provenance: msg.provenance
       )
 
     %{
@@ -737,7 +739,8 @@ defmodule Cennad.Ingest do
       "delivered_to" => Map.get(env, :delivered_to, []),
       "return_path" => env.return_path,
       "date_raw" => env.date_raw,
-      "preview" => env.preview
+      "preview" => env.preview,
+      "in_reply_to" => Map.get(env, :in_reply_to)
     }
   end
 
@@ -1295,7 +1298,8 @@ defmodule Cennad.Ingest do
       TrackerInspector.inspect_and_sanitize(mime.html_raw,
         user_id: user_id,
         sender_domain: mime.envelope.from_domain,
-        inline_cids: mime.inline_cids
+        inline_cids: mime.inline_cids,
+        provenance: prov
       )
 
     true_date =

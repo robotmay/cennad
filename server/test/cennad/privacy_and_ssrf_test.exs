@@ -266,5 +266,84 @@ defmodule Cennad.PrivacyAndSsrfTest do
       assert opts_587[:tls_options][:server_name_indication] == ~c"smtp.migadu.com"
       assert is_list(opts_587[:tls_options][:cacerts]) and opts_587[:tls_options][:cacerts] != []
     end
+
+    test "exempts legitimate ESP click-trackers and Google/shortener redirects when auth passes, while still catching failed-auth & phishing links" do
+      user_id = Ecto.UUID.generate()
+      passed_auth = %{auth: %{spf: "pass", dkim: "pass", dkim_aligned: true, dmarc: "pass"}}
+      failed_auth = %{auth: %{spf: "pass", dkim: "pass", dkim_aligned: false, dmarc: "fail"}}
+
+      esp_html = """
+      <html><body>
+        <a href="https://adorama.cmail19.com/t/r-l-123/abc/">https://www.adorama.com/deal</a>
+        <a href="https://mpb.cmail20.com/t/r-l-456/def/">https://www.mpb.com/camera</a>
+        <a href="https://u18493072.ct.sendgrid.net/ls/click?upn=xyz">https://www.flintsauctions.com/lots</a>
+        <a href="https://c17j3.r.sp1-brevo.net/mk/cl/f/abc">https://download-center.dxo.com/trial</a>
+        <a href="https://c.vialoops.com/track/click/123">https://cardboard.ai/update</a>
+      </body></html>
+      """
+
+      esp_res =
+        TrackerInspector.inspect_and_sanitize(esp_html,
+          user_id: user_id,
+          sender_domain: "adorama.com",
+          provenance: passed_auth
+        )
+
+      assert esp_res.disguised_links == []
+      assert Enum.any?(esp_res.detections, &(&1.kind == "click_wrapper"))
+
+      # Microsoft own-org tracking subdomain wrapping aka.ms shortener & Google Business/Redirect
+      ms_html = """
+      <a href="https://clicks.customeremail.microsoftrewards.com/f/a/123">https://aka.ms/rewards</a>
+      """
+
+      ms_res =
+        TrackerInspector.inspect_and_sanitize(ms_html,
+          user_id: user_id,
+          sender_domain: "customeremail.microsoftrewards.com",
+          provenance: passed_auth
+        )
+
+      assert ms_res.disguised_links == []
+
+      google_html = """
+      <a href="https://www.google.com/url?q=https://us04web.zoom.us/j/123">https://us04web.zoom.us/j/123</a>
+      <a href="https://business.google.com/dashboard/l/123">https://retaildemo.example</a>
+      """
+
+      google_res =
+        TrackerInspector.inspect_and_sanitize(google_html,
+          user_id: user_id,
+          sender_domain: "google.com",
+          provenance: passed_auth
+        )
+
+      assert google_res.disguised_links == []
+      assert google_res.html_sanitized =~ "https://us04web.zoom.us/j/123"
+
+      # Failed authentication (DMARC fail) using SendGrid tracker MUST still flag disguised link
+      failed_res =
+        TrackerInspector.inspect_and_sanitize(
+          ~s(<a href="https://u18493072.ct.sendgrid.net/ls/click?upn=xyz">https://www.paypal.com/login</a>),
+          user_id: user_id,
+          sender_domain: "spoof.example",
+          provenance: failed_auth
+        )
+
+      assert [%{visible_domain: "www.paypal.com", actual_domain: "u18493072.ct.sendgrid.net"}] =
+               failed_res.disguised_links
+
+      # Arbitrary domain even with passing auth wrapping id.apple.com MUST still flag phishing!
+      phish_res =
+        TrackerInspector.inspect_and_sanitize(
+          ~s(<a href="https://evil-bank.com/auth">https://id.apple.com</a>),
+          user_id: user_id,
+          sender_domain: "evil-bank.com",
+          provenance: passed_auth
+        )
+
+      assert [%{visible_domain: "id.apple.com", actual_domain: "evil-bank.com"}] =
+               phish_res.disguised_links
+    end
   end
 end

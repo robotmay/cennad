@@ -140,8 +140,52 @@ defmodule Cennad.Privacy.TrackerInspector do
     "instantly.ai",
     "lemlist.com",
     "smartlead.ai",
-    "urldefense.proofpoint.com"
+    "urldefense.proofpoint.com",
+    "safelinks.protection.outlook.com"
   ]
+
+  @benign_esp_click_tracker_domains ~w(
+    sendgrid.net
+    vialoops.com
+    loops.so
+    awstrack.me
+    pstmrk.it
+    list-manage.com
+    mandrillapp.com
+    klaviyomail.com
+    customeriomail.com
+    hubspotlinks.com
+    hscta.net
+    mailgun.org
+    mailgun.net
+    sendibtd.com
+    sibmail.com
+    sendibm1.com
+    ck.page
+    rs6.net
+    constantcontact.com
+    mjt.lu
+    mailjet.com
+    sparkpostmail.com
+    substack.com
+    beehiiv.com
+    braze.com
+    exacttarget.com
+    pardot.com
+    mktoweb.com
+    sailthru.com
+    iterable.com
+    safelinks.protection.outlook.com
+    urldefense.proofpoint.com
+    urldefense.com
+    mimecastprotect.com
+  )
+
+  @tracking_subdomain_prefixes ~w(
+    clicks. click. link. links. track. trk. go. t. r. email. mail. em. e.
+  )
+
+  @known_shortener_domains MapSet.new(~w(aka.ms prf.hn bit.ly youtu.be t.co amzn.to goo.gl))
 
   @doc """
   Inspects and sanitizes `html_raw` for `user_id`, returning clean HTML alongside
@@ -160,6 +204,7 @@ defmodule Cennad.Privacy.TrackerInspector do
     user_id = Keyword.get(opts, :user_id)
     sender_domain = (Keyword.get(opts, :sender_domain) || "unknown") |> String.downcase()
     inline_cids = Keyword.get(opts, :inline_cids, %{})
+    provenance = Keyword.get(opts, :provenance)
 
     case Floki.parse_document(html_raw) do
       {:ok, dom} ->
@@ -167,6 +212,7 @@ defmodule Cennad.Privacy.TrackerInspector do
           user_id: user_id,
           sender_domain: sender_domain,
           inline_cids: inline_cids,
+          provenance: provenance,
           detections: [],
           disguised_links: [],
           remote_image_count: 0,
@@ -443,6 +489,23 @@ defmodule Cennad.Privacy.TrackerInspector do
             :none
         end
 
+      host in ["www.google.com", "google.com"] and path == "/url" and is_binary(query) ->
+        params = URI.decode_query(query)
+
+        candidate =
+          Enum.find_value(["q", "url"], fn k ->
+            case Map.get(params, k) do
+              val when is_binary(val) -> if valid_http_url?(val), do: val, else: nil
+              _ -> nil
+            end
+          end)
+
+        if candidate do
+          {:unwrapped, candidate, "Google Redirect"}
+        else
+          :none
+        end
+
       Enum.any?(@click_wrapper_hosts, &String.contains?(host, &1)) and is_binary(query) ->
         params = URI.decode_query(query)
 
@@ -512,13 +575,197 @@ defmodule Cennad.Privacy.TrackerInspector do
             href: actual_href
           }
 
-          %{acc | disguised_links: [warning | acc.disguised_links]}
+          if benign_disguised_link?(warning, acc.sender_domain, Map.get(acc, :provenance)) do
+            if benign_esp_click_tracker_host?(actual_host) do
+              vendor = match_tracker_vendor(actual_href, actual_host) || "ESP Click Tracker"
+              add_detection(acc, actual_host, vendor, "click_wrapper")
+            else
+              acc
+            end
+          else
+            %{acc | disguised_links: [warning | acc.disguised_links]}
+          end
         else
           acc
         end
 
       nil ->
         acc
+    end
+  end
+
+  @doc """
+  Returns true when `host` belongs to a recognized newsletter/transactional ESP click-tracking
+  or enterprise link-rewriting domain (excluding cold-outreach sales sequencers and arbitrary hosts).
+  """
+  @spec benign_esp_click_tracker_host?(String.t() | nil) :: boolean()
+  def benign_esp_click_tracker_host?(host) when is_binary(host) do
+    clean = host |> String.trim() |> String.downcase()
+
+    clean != "" and
+      (Enum.any?(@benign_esp_click_tracker_domains, fn dom ->
+         clean == dom or String.ends_with?(clean, "." <> dom)
+       end) or
+         Regex.match?(~r/(?:^|\.)(?:cmail\d+|createsend\d*)\.com\z/i, clean) or
+         Regex.match?(~r/(?:^|\.)(?:[a-z0-9-]+\.)?(?:sp\d+-)?brevo\.net\z/i, clean) or
+         Regex.match?(~r/(?:^|\.)(?:convertkit-mail\d*|kit-mail\d*)\.com\z/i, clean))
+  end
+
+  def benign_esp_click_tracker_host?(_), do: false
+
+  @doc """
+  Returns true when a claimed-vs-actual link domain mismatch is an expected click-tracking or
+  shortener redirect rather than a phishing disguise. Always returns false when email authentication
+  failed.
+  """
+  @spec benign_disguised_link?(map(), String.t() | nil, map() | nil) :: boolean()
+  def benign_disguised_link?(warning, sender_domain, provenance \\ nil) when is_map(warning) do
+    auth = provenance_auth_map(provenance)
+    dmarc = auth_field(auth, :dmarc)
+    spf = auth_field(auth, :spf)
+    dkim = auth_field(auth, :dkim)
+
+    auth_failed? = dmarc == "fail" or spf == "fail" or dkim == "fail"
+    auth_passed? = not auth_failed? and (dmarc == "pass" or dkim == "pass" or spf == "pass")
+
+    if auth_failed? do
+      false
+    else
+      actual_host =
+        (map_field(warning, :actual_domain) ||
+           URI.parse(map_field(warning, :href) || "").host || "")
+        |> String.trim()
+        |> String.downcase()
+
+      visible_host = (map_field(warning, :visible_domain) || "") |> String.trim() |> String.downcase()
+      claimed_org = Provenance.organizational_domain(visible_host)
+      actual_org = Provenance.organizational_domain(actual_host)
+      sender_org = Provenance.organizational_domain((sender_domain || "") |> String.trim() |> String.downcase())
+
+      benign_esp_click_tracker_host?(actual_host) or
+        (auth_passed? and sender_org != "" and actual_org == sender_org and
+           ((tracking_subdomain_host?(actual_host) and
+               (MapSet.member?(@known_shortener_domains, claimed_org) or claimed_org == sender_org)) or
+              (sender_org == "google.com" and actual_host == "business.google.com")))
+    end
+  end
+
+  defp tracking_subdomain_host?(host) when is_binary(host) do
+    Enum.any?(@tracking_subdomain_prefixes, &String.starts_with?(host, &1))
+  end
+
+  defp provenance_auth_map(prov) when is_map(prov) do
+    Map.get(prov, :auth) || Map.get(prov, "auth") || %{}
+  end
+
+  defp provenance_auth_map(_), do: %{}
+
+  defp auth_field(auth, key) when is_map(auth) do
+    val = Map.get(auth, key) || Map.get(auth, Atom.to_string(key))
+    val && val |> to_string() |> String.downcase()
+  end
+
+  defp map_field(map, key) when is_map(map) do
+    Map.get(map, key) || Map.get(map, Atom.to_string(key))
+  end
+
+  @doc """
+  Filters benign ESP click-tracker entries out of a stored `provenance` map and downgrades
+  legacy `"suspicious"` flags when disguised-link false positives were the sole suspicious signal
+  (and authentication did not fail).
+  """
+  @spec reconcile_stored_provenance(map() | nil, String.t() | nil) :: %{
+          provenance: map(),
+          disguised_links: [map()],
+          changed?: boolean()
+        }
+  def reconcile_stored_provenance(provenance, sender_domain) when is_map(provenance) do
+    raw_disguised = List.wrap(map_field(provenance, :disguised_links) || [])
+
+    filtered_disguised =
+      Enum.reject(raw_disguised, &benign_disguised_link?(&1, sender_domain, provenance))
+
+    auth = provenance_auth_map(provenance)
+    dmarc = auth_field(auth, :dmarc)
+    spf = auth_field(auth, :spf)
+    dkim = auth_field(auth, :dkim)
+    dkim_aligned? = map_field(auth, :dkim_aligned) == true
+
+    auth_failed? = dmarc == "fail" or spf == "fail" or dkim == "fail"
+    old_trust = map_field(provenance, :trust_level)
+    raw_warnings = List.wrap(map_field(provenance, :warnings) || [])
+
+    removed_disguised =
+      Enum.filter(raw_disguised, &benign_disguised_link?(&1, sender_domain, provenance))
+
+    removed_prefixes =
+      Enum.map(removed_disguised, fn dl ->
+        "Link text claims #{map_field(dl, :visible_domain)} but points to #{map_field(dl, :actual_domain)}"
+      end)
+      |> MapSet.new()
+
+    filtered_warnings = Enum.reject(raw_warnings, &MapSet.member?(removed_prefixes, &1))
+
+    other_suspicious_warning? =
+      auth_failed? or
+        Enum.any?(filtered_warnings, fn w ->
+          is_binary(w) and
+            (String.starts_with?(w, "Sender display name contains") or
+               String.contains?(w, "matches a known contact but uses an unrecognised address"))
+        end)
+
+    cleaned_benign_only? =
+      raw_disguised != [] and filtered_disguised == [] and not other_suspicious_warning?
+
+    new_trust =
+      if cleaned_benign_only? and old_trust == "suspicious" do
+        cold_signals = List.wrap(map_field(provenance, :cold_outreach_signals) || [])
+        reply_mismatch? = map_field(provenance, :reply_to_mismatch) == true
+        fake_reply? = "fake_reply_prefix" in cold_signals
+
+        cond do
+          reply_mismatch? or fake_reply? -> "caution"
+          dmarc == "pass" or (dkim_aligned? and spf == "pass") -> "verified"
+          true -> "caution"
+        end
+      else
+        old_trust
+      end
+
+    changed? =
+      cleaned_benign_only? and
+        (length(filtered_disguised) != length(raw_disguised) or new_trust != old_trust or
+           length(filtered_warnings) != length(raw_warnings))
+
+    updated_prov =
+      if changed? do
+        provenance
+        |> put_preserving_key_style(:disguised_links, filtered_disguised)
+        |> put_preserving_key_style(:warnings, filtered_warnings)
+        |> put_preserving_key_style(:trust_level, new_trust)
+      else
+        provenance
+      end
+
+    %{
+      provenance: updated_prov,
+      disguised_links: filtered_disguised,
+      changed?: changed?
+    }
+  end
+
+  def reconcile_stored_provenance(provenance, _sender_domain) do
+    %{provenance: provenance || %{}, disguised_links: [], changed?: false}
+  end
+
+  defp put_preserving_key_style(map, atom_key, value) do
+    str_key = Atom.to_string(atom_key)
+
+    cond do
+      Map.has_key?(map, str_key) -> Map.put(map, str_key, value)
+      Map.has_key?(map, atom_key) -> Map.put(map, atom_key, value)
+      Enum.any?(Map.keys(map), &is_binary/1) -> Map.put(map, str_key, value)
+      true -> Map.put(map, atom_key, value)
     end
   end
 

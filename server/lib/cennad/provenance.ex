@@ -38,10 +38,11 @@ defmodule Cennad.Provenance do
     {"Klaviyo", ["klaviyomail.com"]},
     {"Substack", ["substack.com", "mg1.substack.com"]},
     {"Buttondown", ["buttondown.email", "buttondown.com"]},
-    {"Brevo / Sendinblue", ["sendinblue.com", "brevo.com", "sendibtd.com"]},
+    {"Brevo / Sendinblue", ["sendinblue.com", "brevo.com", "brevo.net", "sibmail.com", "sendibtd.com"]},
     {"ConvertKit / Kit", ["convertkit.com", "ck.page", "kit.com"]},
-    {"Campaign Monitor", ["createsend.com", "cmail19.com", "cmail20.com"]},
+    {"Campaign Monitor", ["createsend.com", "createsend7.com", "cmail2.com", "cmail19.com", "cmail20.com"]},
     {"Constant Contact", ["constantcontact.com", "rs6.net"]},
+    {"Loops", ["vialoops.com", "loops.so"]},
     {"SparkPost", ["sparkpostmail.com"]},
     {"Customer.io", ["customer.io"]},
     {"Braze", ["braze.com"]},
@@ -419,7 +420,17 @@ defmodule Cennad.Provenance do
 
     Enum.find_value(@esp_signatures, fn {vendor, patterns} ->
       if Enum.any?(patterns, &String.contains?(haystack, &1)), do: vendor, else: nil
-    end)
+    end) ||
+      cond do
+        Regex.match?(~r/(?:^|[\s.])(?:cmail\d+|createsend\d*)\.com(?:\s|$)/i, haystack) ->
+          "Campaign Monitor"
+
+        Regex.match?(~r/(?:^|[\s.])(?:[a-z0-9-]+\.)?(?:sp\d+-)?brevo\.net(?:\s|$)/i, haystack) ->
+          "Brevo / Sendinblue"
+
+        true ->
+          nil
+      end
   end
 
   defp extract_unsubscribe(header_map) do

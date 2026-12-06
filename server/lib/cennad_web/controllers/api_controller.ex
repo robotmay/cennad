@@ -723,14 +723,26 @@ defmodule CennadWeb.ApiController do
             in_reply_to: env_map["in_reply_to"]
           }
 
+          reconciled =
+            Cennad.Privacy.TrackerInspector.reconcile_stored_provenance(
+              prov_map,
+              clamp_env.from_domain
+            )
+
+          effective_prov_map = reconciled.provenance
+
           clamp_prov = %{
-            trust_level: prov_map["trust_level"] || "neutral",
-            cold_outreach_signals: prov_map["cold_outreach_signals"] || [],
-            sending_esp: prov_map["sending_esp"],
-            is_bulk_or_automated: prov_map["is_bulk_or_automated"] == true,
-            return_path_aligned: Map.get(prov_map, "return_path_aligned", true),
+            trust_level: effective_prov_map["trust_level"] || "neutral",
+            cold_outreach_signals: effective_prov_map["cold_outreach_signals"] || [],
+            sending_esp: effective_prov_map["sending_esp"],
+            is_bulk_or_automated: effective_prov_map["is_bulk_or_automated"] == true,
+            return_path_aligned: Map.get(effective_prov_map, "return_path_aligned", true),
+            auth: effective_prov_map["auth"] || %{},
+            warnings: effective_prov_map["warnings"] || [],
+            disguised_links: reconciled.disguised_links,
             unsubscribe: msg.unsubscribe_info || %{},
-            prompt_manipulation_signals: List.wrap(prov_map["prompt_manipulation_signals"] || [])
+            prompt_manipulation_signals:
+              List.wrap(effective_prov_map["prompt_manipulation_signals"] || [])
           }
 
           excluded_slugs =
@@ -747,7 +759,7 @@ defmodule CennadWeb.ApiController do
               categories_list,
               clamp_env,
               clamp_prov,
-              %{disguised_links: prov_map["disguised_links"] || []},
+              %{disguised_links: reconciled.disguised_links},
               %{
                 category_slug: slug,
                 priority: raw_prio,
@@ -763,15 +775,21 @@ defmodule CennadWeb.ApiController do
 
           target_cat = Map.get(categories_by_id, clamped.category_id) || fallback_cat
 
-          {:ok, updated} =
-            Mail.update_message_by_id(user_id, msg.id, %{
-              category_id: target_cat && target_cat.id,
-              priority: clamped.priority,
-              spam_score: clamped.spam_score,
-              triage_status: "triaged",
-              ai_model: clamped.ai_model,
-              ai_reasoning_encrypted: clamped.reasoning
-            })
+          update_attrs = %{
+            category_id: target_cat && target_cat.id,
+            priority: clamped.priority,
+            spam_score: clamped.spam_score,
+            triage_status: "triaged",
+            ai_model: clamped.ai_model,
+            ai_reasoning_encrypted: clamped.reasoning
+          }
+
+          update_attrs =
+            if reconciled.changed?,
+              do: Map.put(update_attrs, :provenance, effective_prov_map),
+              else: update_attrs
+
+          {:ok, updated} = Mail.update_message_by_id(user_id, msg.id, update_attrs)
 
           acct = Map.get(accounts_by_id, msg.account_id)
           junk_box = (acct && acct.junk_mailbox) || "Junk"

@@ -903,5 +903,56 @@ defmodule Cennad.AiTriageAndLearningTest do
       )
 
     assert excluded.category_slug == "quarantine"
+
+    # 11. Stored historical Campaign Monitor newsletter with legacy disguised_links + suspicious trust_level (SPF/DKIM/DMARC pass) rescues cleanly
+    adorama_cm =
+      Triage.apply_post_llm_clamps(
+        user.id,
+        categories,
+        %{from_address: "yoniy@rdhtdlu.createsend7.com", from_domain: "rdhtdlu.createsend7.com", subject: "New Sigma Contemporary Lenses"},
+        %{
+          trust_level: "suspicious",
+          auth: %{"spf" => "pass", "dkim" => "pass", "dkim_aligned" => true, "dmarc" => "pass"},
+          warnings: [
+            "Reply-To redirects replies to a different domain (adorama.com)",
+            "Link text claims www.adorama.com but points to adorama.cmail19.com"
+          ],
+          reply_to_mismatch: true,
+          cold_outreach_signals: [],
+          unsubscribe: %{"url" => "https://createsend7.com/unsub"}
+        },
+        %{
+          disguised_links: [
+            %{"visible_domain" => "www.adorama.com", "actual_domain" => "adorama.cmail19.com", "href" => "https://adorama.cmail19.com/t/r-l-123"}
+          ]
+        },
+        afm_quarantine,
+        has_body: true
+      )
+
+    assert adorama_cm.category_slug == "newsletters"
+    assert adorama_cm.spam_score <= 0.15
+
+    # 12. Provenance detects Campaign Monitor (createsend7 / cmail20), Brevo (sp1-brevo.net), and Loops (vialoops.com)
+    cm_mime =
+      Cennad.MIME.parse(
+        "Return-Path: <bounce@cmail20.com>\r\nFrom: Adorama <yoniy@rdhtdlu.createsend7.com>\r\nSubject: Deal\r\n\r\nHi"
+      )
+
+    assert Cennad.Provenance.analyze(cm_mime).sending_esp == "Campaign Monitor"
+
+    brevo_mime =
+      Cennad.MIME.parse(
+        "Return-Path: <bounce@shared.d.sp1-brevo.net>\r\nFrom: DxO <news@dxo.com>\r\nSubject: Deal\r\n\r\nHi"
+      )
+
+    assert Cennad.Provenance.analyze(brevo_mime).sending_esp == "Brevo / Sendinblue"
+
+    loops_mime =
+      Cennad.MIME.parse(
+        "Return-Path: <bounces@vialoops.com>\r\nFrom: Cardboard <hi@usecardboard.com>\r\nSubject: Update\r\n\r\nHi"
+      )
+
+    assert Cennad.Provenance.analyze(loops_mime).sending_esp == "Loops"
   end
 end
