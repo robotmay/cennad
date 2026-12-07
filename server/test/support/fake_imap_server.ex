@@ -21,6 +21,15 @@ defmodule Cennad.FakeImapServer do
   def set_uid_validity(server, uid_validity) when is_integer(uid_validity),
     do: GenServer.call(server, {:set_uid_validity, uid_validity})
 
+  def set_fail_expunge_count(server, count) when is_integer(count) and count >= 0,
+    do: GenServer.call(server, {:set_fail_expunge_count, count})
+
+  def set_silent_drop_expunge_count(server, count) when is_integer(count) and count >= 0,
+    do: GenServer.call(server, {:set_silent_drop_expunge_count, count})
+
+  def set_select_error(server, mailbox, response_line) when is_binary(mailbox),
+    do: GenServer.call(server, {:set_select_error, mailbox, response_line})
+
   def drop_idle_clients(server), do: GenServer.call(server, :drop_idle_clients)
 
   def push_new_message(server, mailbox, uid, raw_rfc5322, flags \\ []) do
@@ -58,7 +67,10 @@ defmodule Cennad.FakeImapServer do
       uid_validity: Keyword.get(opts, :uid_validity, 424_242),
       mailboxes: initial_messages,
       commands: [],
-      idle_sockets: MapSet.new()
+      idle_sockets: MapSet.new(),
+      fail_expunge_count: 0,
+      silent_drop_expunge_count: 0,
+      select_errors: %{}
     }
 
     server = self()
@@ -98,6 +110,44 @@ defmodule Cennad.FakeImapServer do
 
   def handle_call({:set_uid_validity, uid_validity}, _from, state) do
     {:reply, :ok, %{state | uid_validity: uid_validity}}
+  end
+
+  def handle_call({:set_fail_expunge_count, count}, _from, state) do
+    {:reply, :ok, %{state | fail_expunge_count: count}}
+  end
+
+  def handle_call({:set_silent_drop_expunge_count, count}, _from, state) do
+    {:reply, :ok, %{state | silent_drop_expunge_count: count}}
+  end
+
+  def handle_call({:set_select_error, mailbox, nil}, _from, state) do
+    {:reply, :ok, %{state | select_errors: Map.delete(state.select_errors, mailbox)}}
+  end
+
+  def handle_call({:set_select_error, mailbox, response_line}, _from, state) do
+    {:reply, :ok, %{state | select_errors: Map.put(state.select_errors, mailbox, response_line)}}
+  end
+
+  def handle_call({:execute_expunge, mailbox, wanted_uids}, _from, state) do
+    cond do
+      state.fail_expunge_count > 0 ->
+        {:reply, :fail, %{state | fail_expunge_count: state.fail_expunge_count - 1}}
+
+      state.silent_drop_expunge_count > 0 ->
+        {:reply, :silent_drop,
+         %{state | silent_drop_expunge_count: state.silent_drop_expunge_count - 1}}
+
+      true ->
+        updated =
+          Map.update(state.mailboxes, mailbox, [], fn list ->
+            Enum.reject(list, fn m ->
+              "\\Deleted" in m.flags and
+                (is_nil(wanted_uids) or MapSet.member?(wanted_uids, m.uid))
+            end)
+          end)
+
+        {:reply, :ok, %{state | mailboxes: updated}}
+    end
   end
 
   def handle_call(:drop_idle_clients, _from, state) do
@@ -259,19 +309,27 @@ defmodule Cennad.FakeImapServer do
 
       match = Regex.run(~r/^(?:SELECT|EXAMINE)\s+"([^"]+)"\z/i, rest) ->
         [_, box] = match
-        msgs = Map.get(cfg.mailboxes, box, [])
-        uid_next = (Enum.map(msgs, & &1.uid) |> Enum.max(fn -> 0 end)) + 1
 
-        resp = [
-          "* #{length(msgs)} EXISTS\r\n",
-          "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n",
-          "* OK [UIDVALIDITY #{cfg.uid_validity}] UIDs valid\r\n",
-          "* OK [UIDNEXT #{uid_next}] Predicted next UID\r\n",
-          "#{tag} OK [READ-WRITE] SELECT completed\r\n"
-        ]
+        case Map.get(cfg.select_errors, box) do
+          err_line when is_binary(err_line) ->
+            :ok = :gen_tcp.send(sock, "#{tag} #{err_line}\r\n")
+            {:cont, sess}
 
-        :ok = :gen_tcp.send(sock, resp)
-        {:cont, %{sess | selected: box}}
+          _ ->
+            msgs = Map.get(cfg.mailboxes, box, [])
+            uid_next = (Enum.map(msgs, & &1.uid) |> Enum.max(fn -> 0 end)) + 1
+
+            resp = [
+              "* #{length(msgs)} EXISTS\r\n",
+              "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n",
+              "* OK [UIDVALIDITY #{cfg.uid_validity}] UIDs valid\r\n",
+              "* OK [UIDNEXT #{uid_next}] Predicted next UID\r\n",
+              "#{tag} OK [READ-WRITE] SELECT completed\r\n"
+            ]
+
+            :ok = :gen_tcp.send(sock, resp)
+            {:cont, %{sess | selected: box}}
+        end
 
       Regex.match?(~r/^IDLE\z/i, rest) ->
         GenServer.call(server, {:register_idle, sock})
@@ -295,6 +353,21 @@ defmodule Cennad.FakeImapServer do
         min_uid = String.to_integer(min_str)
         msgs = Map.get(cfg.mailboxes, sess.selected, [])
         uids = msgs |> Enum.map(& &1.uid) |> Enum.filter(&(&1 >= min_uid)) |> Enum.join(" ")
+        search_line = if uids == "", do: "* SEARCH\r\n", else: "* SEARCH #{uids}\r\n"
+        :ok = :gen_tcp.send(sock, [search_line, "#{tag} OK UID SEARCH completed\r\n"])
+        {:cont, sess}
+
+      match = Regex.run(~r/^UID SEARCH UID ([0-9,:]+)\z/i, rest) ->
+        [_, uid_set_str] = match
+        wanted = parse_uid_set(uid_set_str)
+        msgs = Map.get(cfg.mailboxes, sess.selected, [])
+
+        uids =
+          msgs
+          |> Enum.map(& &1.uid)
+          |> Enum.filter(&MapSet.member?(wanted, &1))
+          |> Enum.join(" ")
+
         search_line = if uids == "", do: "* SEARCH\r\n", else: "* SEARCH #{uids}\r\n"
         :ok = :gen_tcp.send(sock, [search_line, "#{tag} OK UID SEARCH completed\r\n"])
         {:cont, sess}
@@ -529,21 +602,24 @@ defmodule Cennad.FakeImapServer do
 
         {:cont, sess}
 
-      Regex.match?(~r/^(?:UID )?EXPUNGE/i, rest) ->
-        GenServer.call(
-          server,
-          {:mutate_mailboxes,
-           fn boxes ->
-             updated =
-               Map.update(boxes, sess.selected, [], fn list ->
-                 Enum.reject(list, &("\\Deleted" in &1.flags))
-               end)
+      Regex.match?(~r/^(?:UID\s+)?EXPUNGE(?:\s+[0-9,:]+)?\z/i, rest) ->
+        wanted_uids =
+          case Regex.run(~r/^UID\s+EXPUNGE\s+([0-9,:]+)\z/i, rest) do
+            [_, set_str] -> parse_uid_set(set_str)
+            _ -> nil
+          end
 
-             {:ok, updated}
-           end}
-        )
+        case GenServer.call(server, {:execute_expunge, sess.selected, wanted_uids}) do
+          :fail ->
+            :ok = :gen_tcp.send(sock, "#{tag} NO Temporary expunge failure\r\n")
 
-        :ok = :gen_tcp.send(sock, "#{tag} OK EXPUNGE completed\r\n")
+          :silent_drop ->
+            :ok = :gen_tcp.send(sock, "#{tag} OK EXPUNGE completed\r\n")
+
+          :ok ->
+            :ok = :gen_tcp.send(sock, "#{tag} OK EXPUNGE completed\r\n")
+        end
+
         {:cont, sess}
 
       match = Regex.run(~r/^APPEND\s+"([^"]+)"(?:\s+\(([^)]*)\))?\s+\{(\d+)\}\z/i, rest) ->

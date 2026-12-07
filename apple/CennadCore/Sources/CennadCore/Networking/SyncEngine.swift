@@ -2005,15 +2005,20 @@ public final class SyncEngine {
             _singleSelectedId = nil
         }
 
-        _ = try? store.deleteAllTrashMessages()
-        reloadFromLocalStore()
-
-        guard let token = currentToken, let client = try? makeClient() else { return }
-        do {
-            _ = try await client.emptyTrash(token: token)
-        } catch {
-            lastErrorMessage = error.localizedDescription
-            try? await performFullSync(silent: true)
+        if let token = currentToken, let client = try? makeClient() {
+            _ = try? store.deleteAllTrashMessages(queueOffline: false)
+            reloadFromLocalStore()
+            do {
+                _ = try await client.emptyTrash(token: token)
+            } catch CennadAPIError.unauthorized {
+                try? logout()
+            } catch {
+                try? store.enqueueEmptyTrashMutation()
+                lastErrorMessage = error.localizedDescription
+            }
+        } else {
+            _ = try? store.deleteAllTrashMessages(queueOffline: true)
+            reloadFromLocalStore()
         }
     }
 
@@ -2932,6 +2937,8 @@ public final class SyncEngine {
                     if let draftId = UUID(uuidString: item.messageId) {
                         try await client.deleteDraft(token: token, draftId: draftId)
                     }
+                case "empty_trash":
+                    _ = try await client.emptyTrash(token: token)
                 default:
                     break
                 }

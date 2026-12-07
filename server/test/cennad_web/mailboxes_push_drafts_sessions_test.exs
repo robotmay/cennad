@@ -1,8 +1,11 @@
 defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
   use CennadWeb.ConnCase, async: false
 
-  alias Cennad.{Accounts, Mail, Repo}
+  import Ecto.Query
+
+  alias Cennad.{Accounts, FakeImapServer, Mail, Repo}
   alias Cennad.Push.APNs
+  alias Cennad.Workers.ImapExpungeWorker
 
   test "supports Archive, Trash, Restore, Permanent Delete, Bulk Flags, Drafts RLS, APNs ES256 push, and Session/Password security",
        %{conn: base_conn} do
@@ -353,7 +356,10 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
       |> json_response(200)
 
     assert [%{"category_slug" => "newsletters"}] = triage_resp["messages"]
-    assert_receive {:mail_synced, %{user_id: user_id, message: %{id: msg_id, category_slug: "newsletters"}}}
+
+    assert_receive {:mail_synced,
+                    %{user_id: user_id, message: %{id: msg_id, category_slug: "newsletters"}}}
+
     assert user_id == alice.id
     assert msg_id == msg.id
 
@@ -368,7 +374,9 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
       |> json_response(200)
 
     assert fb_resp["message"]["category_slug"] == "transactional"
-    assert_receive {:mail_synced, %{user_id: ^user_id, message: %{id: ^msg_id, category_slug: "transactional"}}}
+
+    assert_receive {:mail_synced,
+                    %{user_id: ^user_id, message: %{id: ^msg_id, category_slug: "transactional"}}}
 
     # 3. bulk_update_flags broadcasts mail_synced
     _flags_resp =
@@ -392,7 +400,8 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
       })
       |> json_response(200)
 
-    assert_receive {:mail_synced, %{user_id: ^user_id, message: %{id: ^msg_id, mailbox: "Archive"}}}
+    assert_receive {:mail_synced,
+                    %{user_id: ^user_id, message: %{id: ^msg_id, mailbox: "Archive"}}}
   end
 
   test "POST /api/v1/mailboxes/trash/empty deletes all Trash messages for user and expunges upstream IMAP Trash",
@@ -499,7 +508,11 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
         mailbox: "Trash",
         uid: 99,
         uid_validity: 1,
-        encrypted_envelope: %{"subject" => "Bob Trash", "from_address" => "b@b.c", "preview" => "B"}
+        encrypted_envelope: %{
+          "subject" => "Bob Trash",
+          "from_address" => "b@b.c",
+          "preview" => "B"
+        }
       })
 
     resp =
@@ -600,7 +613,14 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
         password: "secret",
         messages: %{
           "INBOX" => [],
-          "Junk" => [%{uid: 55, raw: "Subject: Misquarantined digest\r\n\r\nNewsletter body", flags: [], parts: %{}}],
+          "Junk" => [
+            %{
+              uid: 55,
+              raw: "Subject: Misquarantined digest\r\n\r\nNewsletter body",
+              flags: [],
+              parts: %{}
+            }
+          ],
           "Sent" => []
         }
       )
@@ -663,7 +683,10 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
     assert usr1 =~ "Falsely quarantined earlier"
 
     msg_id = msg.id
-    assert_receive {:mail_synced, %{message: %{id: ^msg_id, category_slug: "newsletters", mailbox: "INBOX"}}}
+
+    assert_receive {:mail_synced,
+                    %{message: %{id: ^msg_id, category_slug: "newsletters", mailbox: "INBOX"}}}
+
     assert Cennad.FakeImapServer.mailbox_messages(imap, "Junk") == []
     assert [%{uid: _moved_uid}] = Cennad.FakeImapServer.mailbox_messages(imap, "INBOX")
 
@@ -681,9 +704,10 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
     refute sys2 =~ "- `newsletters` ("
   end
 
-  test "device_triage never moves historical mail to IMAP Junk, and rescue_device_quarantine restores AFM Junk back to INBOX", %{
-    conn: base_conn
-  } do
+  test "device_triage never moves historical mail to IMAP Junk, and rescue_device_quarantine restores AFM Junk back to INBOX",
+       %{
+         conn: base_conn
+       } do
     prev_sync_mut = Application.get_env(:cennad, :sync_background_mutations)
     prev_transport = Application.get_env(:cennad, :imap_transport)
     Application.put_env(:cennad, :sync_background_mutations, true)
@@ -818,7 +842,11 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
     assert by_id[fresh_msg.id]["mailbox"] == "Junk"
 
     assert [%{uid: 101}] = Cennad.FakeImapServer.mailbox_messages(imap, "INBOX")
-    assert Enum.any?(Cennad.FakeImapServer.mailbox_messages(imap, "Junk"), &(&1.raw =~ "Fresh phishing alert"))
+
+    assert Enum.any?(
+             Cennad.FakeImapServer.mailbox_messages(imap, "Junk"),
+             &(&1.raw =~ "Fresh phishing alert")
+           )
 
     # Now seed 3 messages in Junk: 1 AFM misquarantined newsletter, 1 manual quarantine, 1 cloud quarantine
     {:ok, afm_junk} =
@@ -903,5 +931,328 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
 
     inbox_raws = Enum.map(Cennad.FakeImapServer.mailbox_messages(imap, "INBOX"), & &1.raw)
     assert Enum.any?(inbox_raws, &(&1 =~ "Wex Black Friday"))
+  end
+
+  describe "ImapExpungeWorker durable deletion and verification" do
+    setup do
+      prev_sync_mut = Application.get_env(:cennad, :sync_background_mutations)
+      prev_transport = Application.get_env(:cennad, :imap_transport)
+      prev_delay = Application.get_env(:cennad, :imap_expunge_verify_delay_seconds)
+      Application.put_env(:cennad, :sync_background_mutations, true)
+      Application.put_env(:cennad, :imap_transport, Cennad.IMAP.Transport.TCP)
+      Application.put_env(:cennad, :imap_expunge_verify_delay_seconds, 0)
+
+      on_exit(fn ->
+        restore_env(:sync_background_mutations, prev_sync_mut)
+        restore_env(:imap_transport, prev_transport)
+        restore_env(:imap_expunge_verify_delay_seconds, prev_delay)
+      end)
+
+      :ok
+    end
+
+    defp restore_env(key, nil), do: Application.delete_env(:cennad, key)
+    defp restore_env(key, val), do: Application.put_env(:cennad, key, val)
+
+    defp setup_expunge_user(base_conn, email, initial_mailboxes) do
+      {:ok, user} = Accounts.register_user(%{email: email, password: "expunge-password-123"})
+      {:ok, tok, _} = Accounts.issue_api_token(user, device_name: "Test Mac")
+      conn = put_req_header(base_conn, "authorization", "Bearer #{tok}")
+
+      {:ok, imap} =
+        FakeImapServer.start_link(
+          username: "user@cennad.wales",
+          password: "secret",
+          messages: initial_mailboxes
+        )
+
+      port = FakeImapServer.port(imap)
+
+      {:ok, acct} =
+        Mail.create_mail_account(user.id, %{
+          label: "Work",
+          email_address: "user@cennad.wales",
+          imap_host: "127.0.0.1",
+          imap_port: port,
+          smtp_host: "127.0.0.1",
+          smtp_port: 2525,
+          encrypted_credentials: %{"username" => "user@cennad.wales", "password" => "secret"}
+        })
+
+      %{user: user, conn: conn, imap: imap, acct: acct}
+    end
+
+    defp expunge_jobs_for(user_id) do
+      Repo.all(
+        from(j in Oban.Job,
+          where: j.worker == "Cennad.Workers.ImapExpungeWorker",
+          order_by: [asc: j.id]
+        )
+      )
+      |> Enum.filter(&(&1.args["user_id"] == user_id))
+    end
+
+    test "transient EXPUNGE failure enqueues PII-free retry job that empties IMAP Trash and schedules verification",
+         %{conn: base_conn} do
+      %{user: user, conn: conn, imap: imap, acct: acct} =
+        setup_expunge_user(base_conn, "retry-empty@cennad.wales", %{
+          "INBOX" => [%{uid: 10, raw: "Subject: Keep\r\n\r\nStay", flags: [], parts: %{}}],
+          "Trash" => [
+            %{
+              uid: 21,
+              raw: "Subject: Confidential Retry\r\n\r\nSECRET-TRASH-CANARY",
+              flags: [],
+              parts: %{}
+            },
+            %{uid: 22, raw: "Subject: Trash Two\r\n\r\nDrop", flags: [], parts: %{}}
+          ]
+        })
+
+      {:ok, _} =
+        Mail.upsert_message_metadata(user.id, %{
+          account_id: acct.id,
+          mailbox: "Trash",
+          uid: 21,
+          uid_validity: 424_242,
+          encrypted_envelope: %{"subject" => "Confidential Retry", "from_address" => "a@b.c"}
+        })
+
+      FakeImapServer.set_fail_expunge_count(imap, 1)
+
+      resp = conn |> post("/api/v1/mailboxes/trash/empty") |> json_response(200)
+      assert resp["deleted_count"] == 1
+      # IMAP Trash still holds both messages because EXPUNGE failed transiently
+      assert length(FakeImapServer.mailbox_messages(imap, "Trash")) == 2
+
+      [retry_job] = expunge_jobs_for(user.id)
+      assert retry_job.args["mode"] == "empty_trash"
+      assert retry_job.args["account_id"] == acct.id
+      encoded = Jason.encode!(retry_job.args)
+      refute encoded =~ "Confidential"
+      refute encoded =~ "SECRET-TRASH-CANARY"
+      refute encoded =~ "secret"
+
+      assert :ok = ImapExpungeWorker.perform(retry_job)
+      assert FakeImapServer.mailbox_messages(imap, "Trash") == []
+      assert [%{uid: 10}] = FakeImapServer.mailbox_messages(imap, "INBOX")
+
+      verify_jobs =
+        Enum.filter(expunge_jobs_for(user.id), &(&1.args["mode"] == "verify_expunged"))
+
+      assert [verify_job] = verify_jobs
+      assert Enum.sort(verify_job.args["uids"]) == [21, 22]
+      assert :ok = ImapExpungeWorker.perform(verify_job)
+    end
+
+    test "silent EXPUNGE drop is caught by in-session verification and retried cleanly", %{
+      conn: base_conn
+    } do
+      %{user: user, conn: conn, imap: imap} =
+        setup_expunge_user(base_conn, "silent-drop@cennad.wales", %{
+          "INBOX" => [],
+          "Trash" => [
+            %{uid: 21, raw: "Subject: Sticky 1\r\n\r\nBody", flags: [], parts: %{}},
+            %{uid: 22, raw: "Subject: Sticky 2\r\n\r\nBody", flags: [], parts: %{}}
+          ]
+        })
+
+      FakeImapServer.set_silent_drop_expunge_count(imap, 1)
+
+      conn |> post("/api/v1/mailboxes/trash/empty") |> json_response(200)
+      assert length(FakeImapServer.mailbox_messages(imap, "Trash")) == 2
+
+      [retry_job] = expunge_jobs_for(user.id)
+      assert retry_job.args["mode"] == "empty_trash"
+
+      # Second silent drop if performed directly returns {:error, {:expunge_unverified, 2}}
+      FakeImapServer.set_silent_drop_expunge_count(imap, 1)
+      assert {:error, {:expunge_unverified, 2}} = ImapExpungeWorker.perform(retry_job)
+
+      # Subsequent retry without silent drop completes and empties Trash
+      assert :ok = ImapExpungeWorker.perform(retry_job)
+      assert FakeImapServer.mailbox_messages(imap, "Trash") == []
+    end
+
+    test "delayed verify_expunged re-expunges lingering UID without wiping newly trashed active message or rollover",
+         %{conn: base_conn} do
+      %{user: user, conn: conn, imap: imap, acct: acct} =
+        setup_expunge_user(base_conn, "verify-safe@cennad.wales", %{
+          "INBOX" => [],
+          "Trash" => [
+            %{uid: 21, raw: "Subject: Old Trash\r\n\r\nDrop", flags: [], parts: %{}}
+          ]
+        })
+
+      {:ok, old_msg} =
+        Mail.upsert_message_metadata(user.id, %{
+          account_id: acct.id,
+          mailbox: "Trash",
+          uid: 21,
+          uid_validity: 424_242,
+          encrypted_envelope: %{"subject" => "Old Trash", "from_address" => "a@b.c"}
+        })
+
+      conn |> post("/api/v1/mailboxes/trash/empty") |> json_response(200)
+      assert FakeImapServer.mailbox_messages(imap, "Trash") == []
+      refute is_nil(Mail.get_message(user.id, old_msg.id).deleted_at)
+
+      # Simulate UID 21 resurfacing (lag), PLUS newly trashed active UID 30 and external UID 40
+      :ok =
+        FakeImapServer.add_message_without_push(
+          imap,
+          "Trash",
+          21,
+          "Subject: Resurfaced\r\n\r\nGhost",
+          []
+        )
+
+      :ok =
+        FakeImapServer.add_message_without_push(
+          imap,
+          "Trash",
+          30,
+          "Subject: Freshly Trashed\r\n\r\nKeep",
+          []
+        )
+
+      :ok =
+        FakeImapServer.add_message_without_push(
+          imap,
+          "Trash",
+          40,
+          "Subject: External Trash\r\n\r\nLeave alone",
+          []
+        )
+
+      {:ok, _active_new_trash} =
+        Mail.upsert_message_metadata(user.id, %{
+          account_id: acct.id,
+          mailbox: "Trash",
+          uid: 30,
+          uid_validity: 424_242,
+          encrypted_envelope: %{"subject" => "Freshly Trashed", "from_address" => "a@b.c"}
+        })
+
+      [verify_job] =
+        Enum.filter(expunge_jobs_for(user.id), &(&1.args["mode"] == "verify_expunged"))
+
+      assert :ok = ImapExpungeWorker.perform(verify_job)
+
+      remaining_uids = FakeImapServer.mailbox_messages(imap, "Trash") |> Enum.map(& &1.uid)
+      refute 21 in remaining_uids
+      assert 30 in remaining_uids
+      assert 40 in remaining_uids
+
+      # UIDVALIDITY rollover guard: add UID 21 back after rolling UIDVALIDITY -> verification no-ops
+      FakeImapServer.set_uid_validity(imap, 999_999)
+
+      :ok =
+        FakeImapServer.add_message_without_push(
+          imap,
+          "Trash",
+          21,
+          "Subject: Different Epoch\r\n\r\nDo not delete",
+          []
+        )
+
+      assert :ok = ImapExpungeWorker.perform(verify_job)
+
+      assert 21 in (FakeImapServer.mailbox_messages(imap, "Trash") |> Enum.map(& &1.uid))
+    end
+
+    test "non-existent Trash folder returns :ok without enqueuing retries", %{conn: base_conn} do
+      %{user: user, conn: conn, imap: imap} =
+        setup_expunge_user(base_conn, "missing-trash@cennad.wales", %{"INBOX" => []})
+
+      FakeImapServer.set_select_error(imap, "Trash", "NO [NONEXISTENT] Mailbox doesn't exist")
+
+      conn |> post("/api/v1/mailboxes/trash/empty") |> json_response(200)
+      assert expunge_jobs_for(user.id) == []
+    end
+
+    test "delete_permanent retries failed EXPUNGE via ImapExpungeWorker and removes UID on retry",
+         %{conn: base_conn} do
+      %{user: user, conn: conn, imap: imap, acct: acct} =
+        setup_expunge_user(base_conn, "perm-delete@cennad.wales", %{
+          "INBOX" => [],
+          "Archive" => [%{uid: 55, raw: "Subject: Burn Me\r\n\r\nBody", flags: [], parts: %{}}]
+        })
+
+      {:ok, msg} =
+        Mail.upsert_message_metadata(user.id, %{
+          account_id: acct.id,
+          mailbox: "Archive",
+          uid: 55,
+          uid_validity: 424_242,
+          encrypted_envelope: %{"subject" => "Burn Me", "from_address" => "a@b.c"}
+        })
+
+      FakeImapServer.set_fail_expunge_count(imap, 1)
+
+      conn
+      |> post("/api/v1/messages/move", %{
+        "message_ids" => [msg.id],
+        "destination" => "delete_permanent"
+      })
+      |> json_response(200)
+
+      # Soft-deleted in DB immediately, IMAP retained due to transient failure
+      refute is_nil(Mail.get_message(user.id, msg.id).deleted_at)
+      assert [%{uid: 55}] = FakeImapServer.mailbox_messages(imap, "Archive")
+
+      [retry_job] = expunge_jobs_for(user.id)
+      assert retry_job.args["mode"] == "expunge_uids"
+      assert retry_job.args["mailbox"] == "Archive"
+      assert retry_job.args["uids"] == [55]
+
+      assert :ok = ImapExpungeWorker.perform(retry_job)
+      assert FakeImapServer.mailbox_messages(imap, "Archive") == []
+    end
+
+    test "sync_mailbox_folder for trash skips soft-deleted UIDs and enqueues self-heal expunge",
+         %{
+           conn: base_conn
+         } do
+      %{user: user, conn: conn, imap: imap, acct: acct} =
+        setup_expunge_user(base_conn, "trash-selfheal@cennad.wales", %{
+          "INBOX" => [],
+          "Trash" => [%{uid: 77, raw: "Subject: Zombie\r\n\r\nStill here", flags: [], parts: %{}}]
+        })
+
+      {:ok, zombie} =
+        Mail.upsert_message_metadata(user.id, %{
+          account_id: acct.id,
+          mailbox: "Trash",
+          uid: 77,
+          uid_validity: 424_242,
+          encrypted_envelope: %{"subject" => "Zombie", "from_address" => "a@b.c"}
+        })
+
+      # Mark deleted locally without removing from IMAP yet (e.g. failed first attempt)
+      {:ok, _} = Mail.soft_delete_message(user.id, zombie)
+
+      sync_resp =
+        conn
+        |> post("/api/v1/mailboxes/sync", %{"folder" => "trash"})
+        |> json_response(200)
+
+      assert sync_resp["synced"] == 0
+      refute is_nil(Mail.get_message(user.id, zombie.id).deleted_at)
+
+      assert Repo.all(
+               from(m in Cennad.Mail.Message,
+                 where: m.account_id == ^acct.id and m.mailbox == "Trash" and is_nil(m.deleted_at)
+               ),
+               user_id: user.id
+             ) == []
+
+      [heal_job] = expunge_jobs_for(user.id)
+      assert heal_job.args["mode"] == "expunge_uids"
+      assert heal_job.args["mailbox"] == "Trash"
+      assert heal_job.args["uids"] == [77]
+
+      assert :ok = ImapExpungeWorker.perform(heal_job)
+      assert FakeImapServer.mailbox_messages(imap, "Trash") == []
+    end
   end
 end

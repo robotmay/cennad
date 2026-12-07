@@ -967,4 +967,81 @@ struct SyncAndSecurityIntegrationTests {
 
         await MainActor.run { try? engine.logout() }
     }
+
+    @Test("emptyBin queues deduplicated empty_trash mutation on transient failure/offline and replays FIFO before sync")
+    func testEmptyBinOfflineRetryAndReplay() async throws {
+        final class State: @unchecked Sendable {
+            var failEmpty = true
+            var callOrder: [String] = []
+        }
+        let state = State()
+        let session = makeMockSession()
+        defer { SyncFlowMockURLProtocol.handler = nil }
+
+        SyncFlowMockURLProtocol.handler = { req in
+            let url = req.url!
+            let path = url.path
+            if path == "/api/v1/mailboxes/trash/empty" && req.httpMethod == "POST" {
+                state.callOrder.append("empty_trash")
+                if state.failEmpty {
+                    return jsonResponse(url: url, status: 503, json: ["error": "service_unavailable"])
+                }
+                return jsonResponse(url: url, status: 200, json: ["deleted_count": 1])
+            } else if path == "/api/v1/sync" {
+                state.callOrder.append("sync")
+                return jsonResponse(url: url, status: 200, json: [
+                    "sync_seq": 10,
+                    "has_more": false,
+                    "has_older_on_server": false,
+                    "messages": [],
+                    "categories": bootstrapJSON()["categories"]!,
+                    "accounts": bootstrapJSON()["accounts"]!
+                ])
+            } else if path == "/api/v1/bootstrap" {
+                return jsonResponse(url: url, status: 200, json: bootstrapJSON())
+            } else if path == "/api/v1/messages/hydrate" {
+                return jsonResponse(url: url, status: 200, json: ["hydrated": []])
+            }
+            return jsonResponse(url: url, status: 200, json: [:])
+        }
+
+        let store = try MailStore(path: nil)
+        try store.bindToUser("user-bin-retry")
+        let creds = InMemoryCredentialStore()
+        try creds.saveToken("tok-bin-retry", forServer: "https://cennad.wales")
+
+        try store.upsertMessagesFromWire([
+            decodeWire(wireDict(id: "tr-retry-1", mailbox: "Trash", uid: 7, subject: "Bin Item", syncSeq: 1))
+        ], newSyncSeq: 1)
+
+        let engine = await MainActor.run {
+            let e = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales", urlSession: session)
+            e.currentUser = CennadUser(id: "user-bin-retry", email: "alice@cennad.wales", syncSeq: 1)
+            return e
+        }
+
+        // Transient 503 deletes locally and enqueues a single deduplicated empty_trash mutation
+        await engine.emptyBin()
+        #expect(try store.getMessage(id: "tr-retry-1") == nil)
+        let pendingAfterFail = try store.listPendingMutations()
+        #expect(pendingAfterFail.map(\.kind) == ["empty_trash"])
+
+        // Second offline-like emptyBin attempt (empty local Trash) keeps only 1 queued mutation
+        try store.enqueueEmptyTrashMutation()
+        #expect((try store.listPendingMutations()).filter { $0.kind == "empty_trash" }.count == 1)
+
+        // Recovery: performFullSync replays empty_trash BEFORE pulling /api/v1/sync
+        state.failEmpty = false
+        state.callOrder = []
+        try await engine.performFullSync(silent: true)
+
+        #expect(state.callOrder.first == "empty_trash")
+        if let emptyIdx = state.callOrder.firstIndex(of: "empty_trash"),
+           let syncIdx = state.callOrder.firstIndex(of: "sync") {
+            #expect(emptyIdx < syncIdx)
+        }
+        #expect((try store.listPendingMutations()).isEmpty)
+
+        await MainActor.run { try? engine.logout() }
+    }
 }

@@ -10,6 +10,7 @@ defmodule CennadWeb.ApiController do
   alias Cennad.{Accounts, Ingest, Mail, Privacy, Runtime, SMTP, Triage}
   alias Cennad.Mail.Message
   alias Cennad.Privacy.ImageProxy
+  alias Cennad.Workers.ImapExpungeWorker
 
   # --- Health & Auth ---
 
@@ -847,7 +848,8 @@ defmodule CennadWeb.ApiController do
         if "sales_sequencer_esp" in cold_signals or manip_signals != [] do
           {q_acc, moves_acc}
         else
-          heuristic_cat = Cennad.Triage.reclassify_with_local_heuristics(user_id, msg, allow_quarantine: false)
+          heuristic_cat =
+            Cennad.Triage.reclassify_with_local_heuristics(user_id, msg, allow_quarantine: false)
 
           cat =
             if heuristic_cat && heuristic_cat.slug != "quarantine" do
@@ -1327,7 +1329,8 @@ defmodule CennadWeb.ApiController do
       {:error, :private_ip_blocked} ->
         conn |> put_status(:forbidden) |> json(%{error: "private_ip_blocked"})
 
-      {:error, reason} when reason in [:image_too_large, :unsupported_media_type, :https_required] ->
+      {:error, reason}
+      when reason in [:image_too_large, :unsupported_media_type, :https_required] ->
         conn |> put_status(:bad_gateway) |> json(%{error: Atom.to_string(reason)})
 
       {:error, _reason} ->
@@ -1363,7 +1366,8 @@ defmodule CennadWeb.ApiController do
         broadcast_playbook_updated(user_id, pb)
         json(conn, %{playbook: serialize_playbook(pb)})
 
-      {:error, reason} when reason in [:llm_disabled, :insufficient_history, :missing_ai_api_key] ->
+      {:error, reason}
+      when reason in [:llm_disabled, :insufficient_history, :missing_ai_api_key] ->
         conn |> put_status(:bad_gateway) |> json(%{error: Atom.to_string(reason)})
 
       {:error, _reason} ->
@@ -1455,27 +1459,53 @@ defmodule CennadWeb.ApiController do
         end
       end)
 
-    if imap_ops != [] do
+    {expunge_ops, move_ops} = Enum.split_with(imap_ops, &(elem(&1, 0) == :expunge))
+
+    if expunge_ops != [] do
+      expunge_ops
+      |> Enum.group_by(
+        fn {:expunge, acct_id, mailbox, _, msg} ->
+          uv =
+            if is_integer(msg.uid_validity) and msg.uid_validity > 0,
+              do: msg.uid_validity,
+              else: nil
+
+          {acct_id, mailbox, uv}
+        end,
+        fn {:expunge, _, _, _, msg} -> msg.uid end
+      )
+      |> Enum.each(fn {{acct_id, mailbox, uv}, group_uids} ->
+        uids = group_uids |> Enum.filter(&(is_integer(&1) and &1 > 0)) |> Enum.uniq()
+        acct = Map.get(accounts_map, acct_id)
+        trash_name = (acct && acct.trash_mailbox) || "Trash"
+
+        if uids != [] do
+          ImapExpungeWorker.dispatch_expunge_uids(user_id, acct_id, mailbox, uids,
+            uid_validity: uv,
+            include_soft_deleted_trash: mailbox == trash_name
+          )
+        end
+      end)
+    end
+
+    if move_ops != [] do
       run_imap_mutation(user_id, fn ->
-        imap_ops
+        move_ops
         |> Enum.group_by(
-          fn {op, acct_id, src, dst, _msg} -> {op, acct_id, src, dst} end,
+          fn {:move, acct_id, src, dst, _msg} -> {acct_id, src, dst} end,
           fn {_, _, _, _, msg} -> msg end
         )
-        |> Enum.each(fn
-          {{:expunge, acct_id, mailbox, _}, group_msgs} ->
-            uids = group_msgs |> Enum.map(& &1.uid) |> Enum.filter(&(&1 > 0)) |> Enum.uniq()
-            if uids != [], do: _ = Runtime.expunge_messages(user_id, acct_id, mailbox, uids)
-
-          {{:move, acct_id, src, dst}, group_msgs} ->
-            if acct = Map.get(accounts_map, acct_id) do
-              Ingest.sync_imap_move_and_update_uids(user_id, acct, src, dst, group_msgs)
-            end
+        |> Enum.each(fn {{acct_id, src, dst}, group_msgs} ->
+          if acct = Map.get(accounts_map, acct_id) do
+            Ingest.sync_imap_move_and_update_uids(user_id, acct, src, dst, group_msgs)
+          end
         end)
       end)
     end
 
-    serialized_msgs = Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
+    serialized_msgs =
+      Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
+
     broadcast_mail_synced(user_id, serialized_msgs)
 
     json(conn, %{
@@ -1528,7 +1558,9 @@ defmodule CennadWeb.ApiController do
           end
         end)
 
-      serialized_msgs = Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
+      serialized_msgs =
+        Enum.map(updated_msgs, &Ingest.serialize_message_metadata(&1, categories_map))
+
       broadcast_mail_synced(user_id, serialized_msgs)
 
       json(conn, %{
@@ -1547,9 +1579,14 @@ defmodule CennadWeb.ApiController do
     user_id = conn.assigns.user_id
     deleted_msgs = Mail.soft_delete_all_trash_messages(user_id)
     categories_map = Mail.list_categories(user_id) |> Map.new(&{&1.id, &1})
+    deleted_acct_ids = MapSet.new(deleted_msgs, & &1.account_id)
 
-    run_imap_mutation(user_id, fn ->
-      Ingest.empty_trash_mailboxes(user_id)
+    Mail.list_mail_accounts(user_id)
+    |> Enum.filter(&(&1.status == "active"))
+    |> Enum.each(fn account ->
+      ImapExpungeWorker.dispatch_empty_trash(user_id, account.id,
+        had_local_trash: MapSet.member?(deleted_acct_ids, account.id)
+      )
     end)
 
     if deleted_msgs != [] do

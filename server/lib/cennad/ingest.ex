@@ -13,7 +13,7 @@ defmodule Cennad.Ingest do
   alias Cennad.{Mail, MIME, Provenance, Repo, Runtime, Triage}
   alias Cennad.Mail.{Category, Message}
   alias Cennad.Privacy.TrackerInspector
-  alias Cennad.Workers.TriageRetryWorker
+  alias Cennad.Workers.{ImapExpungeWorker, TriageRetryWorker}
 
   @doc """
   Processes newly arrived IMAP UIDs in memory for `event.user_id`.
@@ -271,10 +271,16 @@ defmodule Cennad.Ingest do
           String.t(),
           [map()]
         ) :: :ok
-  def sync_imap_move_and_update_uids(user_id, %Mail.MailAccount{} = account, source_mailbox, dest_mailbox, msgs)
+  def sync_imap_move_and_update_uids(
+        user_id,
+        %Mail.MailAccount{} = account,
+        source_mailbox,
+        dest_mailbox,
+        msgs
+      )
       when is_binary(user_id) and is_binary(source_mailbox) and is_binary(dest_mailbox) and
              is_list(msgs) do
-    uids = msgs |> Enum.map(& &1.uid) |> Enum.filter(&is_integer(&1) and &1 > 0) |> Enum.uniq()
+    uids = msgs |> Enum.map(& &1.uid) |> Enum.filter(&(is_integer(&1) and &1 > 0)) |> Enum.uniq()
 
     uid_map_info =
       if uids != [] and source_mailbox != dest_mailbox do
@@ -370,7 +376,15 @@ defmodule Cennad.Ingest do
         case Runtime.move_messages(user_id, account.id, found_box, [found_uid], dest_mailbox) do
           {:ok, %{uid_validity: dv, uid_map: uid_map}} ->
             new_uid = Map.get(uid_map, found_uid, found_uid)
-            _ = Mail.update_message_imap_location(user_id, msg.id, dest_mailbox, new_uid, dv || found_uv)
+
+            _ =
+              Mail.update_message_imap_location(
+                user_id,
+                msg.id,
+                dest_mailbox,
+                new_uid,
+                dv || found_uv
+              )
 
           _ ->
             :ok
@@ -1111,21 +1125,39 @@ defmodule Cennad.Ingest do
   end
 
   @doc """
-  Expunges all messages currently in the configured Trash (`Bin`) folder across
-  all active mail accounts for `user_id` over upstream IMAP.
+  Enqueues durable, verified expunge jobs across all active mail accounts for `user_id`
+  to empty every configured Trash (`Bin`) folder over upstream IMAP.
   """
   @spec empty_trash_mailboxes(Ecto.UUID.t()) :: :ok
   def empty_trash_mailboxes(user_id) when is_binary(user_id) do
     accounts = Mail.list_mail_accounts(user_id) |> Enum.filter(&(&1.status == "active"))
 
     Enum.each(accounts, fn account ->
-      empty_single_account_trash(account)
+      ImapExpungeWorker.dispatch_empty_trash(user_id, account.id)
     end)
 
     :ok
   end
 
-  defp empty_single_account_trash(account) do
+  @doc """
+  Expunges all non-protected UIDs currently in `account`'s configured Trash (`Bin`) folder
+  over upstream IMAP and verifies in-session (`NOOP` + `UID SEARCH UID`) that every targeted
+  UID was removed.
+
+  Messages currently active in Trash in Cennad's database (`deleted_at IS NULL`) are excluded
+  so delayed retries never wipe newly trashed items. Missing Trash folders return `{:ok, ...}`
+  with `expunged_uids: []`.
+  """
+  @spec empty_account_trash_verified(Ecto.UUID.t(), Mail.MailAccount.t()) ::
+          {:ok,
+           %{
+             mailbox: String.t(),
+             uid_validity: pos_integer() | nil,
+             expunged_uids: [pos_integer()]
+           }}
+          | {:error, term()}
+  def empty_account_trash_verified(user_id, %Mail.MailAccount{} = account)
+      when is_binary(user_id) do
     Process.flag(:sensitive, true)
     creds = account.encrypted_credentials || %{}
     transport = Application.get_env(:cennad, :imap_transport, Cennad.IMAP.Transport.SSL)
@@ -1140,27 +1172,264 @@ defmodule Cennad.Ingest do
            ) do
       try do
         with {:ok, client} <-
-               Cennad.IMAP.Client.login(client, creds["username"], creds["password"]),
-             {:ok, client, _info} <- Cennad.IMAP.Client.select(client, trash_mailbox),
-             {:ok, client, all_uids} <- Cennad.IMAP.Client.uid_search(client, "ALL") do
-          all_uids
-          |> Enum.chunk_every(200)
-          |> Enum.reduce_while(client, fn uid_chunk, cli ->
-            case Cennad.IMAP.Client.uid_expunge(cli, uid_chunk) do
-              {:ok, next_cli} -> {:cont, next_cli}
-              {:error, _reason} -> {:halt, cli}
-            end
-          end)
-        else
-          _ -> :ok
+               Cennad.IMAP.Client.login(client, creds["username"], creds["password"]) do
+          case Cennad.IMAP.Client.select(client, trash_mailbox) do
+            {:ok, client, info} ->
+              live_uv = info.uid_validity
+
+              case Cennad.IMAP.Client.uid_search(client, "ALL") do
+                {:ok, client, all_uids} ->
+                  protected_uids =
+                    active_mailbox_uids(user_id, account.id, trash_mailbox, live_uv)
+
+                  target_uids =
+                    all_uids
+                    |> Enum.filter(&(is_integer(&1) and &1 > 0))
+                    |> Enum.reject(&MapSet.member?(protected_uids, &1))
+                    |> Enum.uniq()
+                    |> Enum.sort()
+
+                  if target_uids == [] do
+                    {:ok, %{mailbox: trash_mailbox, uid_validity: live_uv, expunged_uids: []}}
+                  else
+                    expunge_and_verify_selected(
+                      client,
+                      target_uids,
+                      trash_mailbox,
+                      live_uv,
+                      account.id
+                    )
+                  end
+
+                {:error, reason} ->
+                  {:error, reason}
+              end
+
+            {:error, {:imap_command_failed, :no, text}} ->
+              if mailbox_nonexistent_error?(text) do
+                {:ok, %{mailbox: trash_mailbox, uid_validity: nil, expunged_uids: []}}
+              else
+                {:error, {:imap_command_failed, :no, text}}
+              end
+
+            {:error, reason} ->
+              {:error, reason}
+          end
         end
       after
         Cennad.IMAP.Client.close(client)
       end
-    else
-      _ -> :ok
     end
   end
+
+  @doc """
+  Expunges specific `uids` from `mailbox` over upstream IMAP and verifies in-session that none
+  of the targeted UIDs survive. Respects `UIDVALIDITY` checks, preserves any still-active
+  messages (`deleted_at IS NULL`), and optionally sweeps soft-deleted Trash UIDs matching
+  `live_uv` (`include_soft_deleted_trash: true`).
+  """
+  @spec expunge_account_uids_verified(
+          Ecto.UUID.t(),
+          Mail.MailAccount.t(),
+          String.t(),
+          [pos_integer()],
+          keyword()
+        ) ::
+          {:ok,
+           %{
+             mailbox: String.t(),
+             uid_validity: pos_integer() | nil,
+             expunged_uids: [pos_integer()]
+           }}
+          | {:error, term()}
+  def expunge_account_uids_verified(
+        user_id,
+        %Mail.MailAccount{} = account,
+        mailbox,
+        uids,
+        opts \\ []
+      )
+      when is_binary(user_id) and is_binary(mailbox) and is_list(uids) do
+    Process.flag(:sensitive, true)
+    expected_uv = Keyword.get(opts, :uid_validity)
+    include_soft_deleted_trash? = Keyword.get(opts, :include_soft_deleted_trash, false)
+    creds = account.encrypted_credentials || %{}
+    transport = Application.get_env(:cennad, :imap_transport, Cennad.IMAP.Transport.SSL)
+
+    with {:ok, client} <-
+           Cennad.IMAP.Client.connect(
+             host: account.imap_host,
+             port: account.imap_port,
+             transport: transport,
+             timeout: 20_000
+           ) do
+      try do
+        with {:ok, client} <-
+               Cennad.IMAP.Client.login(client, creds["username"], creds["password"]) do
+          case Cennad.IMAP.Client.select(client, mailbox) do
+            {:ok, client, info} ->
+              live_uv = info.uid_validity
+
+              if is_integer(expected_uv) and expected_uv > 0 and is_integer(live_uv) and
+                   live_uv > 0 and expected_uv != live_uv do
+                {:ok, %{mailbox: mailbox, uid_validity: live_uv, expunged_uids: []}}
+              else
+                protected_uids = active_mailbox_uids(user_id, account.id, mailbox, live_uv)
+
+                extra_trash_uids =
+                  if include_soft_deleted_trash? and is_integer(live_uv) and live_uv > 0 do
+                    soft_deleted_mailbox_uids(user_id, account.id, mailbox, live_uv)
+                  else
+                    MapSet.new()
+                  end
+
+                candidate_uids =
+                  uids
+                  |> Enum.filter(&(is_integer(&1) and &1 > 0))
+                  |> MapSet.new()
+                  |> MapSet.union(extra_trash_uids)
+                  |> MapSet.difference(protected_uids)
+                  |> MapSet.to_list()
+                  |> Enum.sort()
+
+                if candidate_uids == [] do
+                  {:ok, %{mailbox: mailbox, uid_validity: live_uv, expunged_uids: []}}
+                else
+                  case find_present_uids(client, candidate_uids) do
+                    {:ok, _client, []} ->
+                      {:ok, %{mailbox: mailbox, uid_validity: live_uv, expunged_uids: []}}
+
+                    {:ok, client, present_uids} ->
+                      expunge_and_verify_selected(
+                        client,
+                        present_uids,
+                        mailbox,
+                        live_uv,
+                        account.id
+                      )
+
+                    {:error, reason} ->
+                      {:error, reason}
+                  end
+                end
+              end
+
+            {:error, {:imap_command_failed, :no, text}} ->
+              if mailbox_nonexistent_error?(text) do
+                {:ok, %{mailbox: mailbox, uid_validity: nil, expunged_uids: []}}
+              else
+                {:error, {:imap_command_failed, :no, text}}
+              end
+
+            {:error, reason} ->
+              {:error, reason}
+          end
+        end
+      after
+        Cennad.IMAP.Client.close(client)
+      end
+    end
+  end
+
+  defp expunge_and_verify_selected(client, target_uids, mailbox, live_uv, account_id) do
+    expunge_res =
+      target_uids
+      |> Enum.chunk_every(200)
+      |> Enum.reduce_while({:ok, client}, fn uid_chunk, {:ok, cli} ->
+        case Cennad.IMAP.Client.uid_expunge(cli, uid_chunk) do
+          {:ok, next_cli} -> {:cont, {:ok, next_cli}}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+
+    with {:ok, client} <- expunge_res,
+         {:ok, client} <- Cennad.IMAP.Client.noop(client),
+         {:ok, _client, still_present} <- find_present_uids(client, target_uids) do
+      if still_present == [] do
+        {:ok, %{mailbox: mailbox, uid_validity: live_uv, expunged_uids: target_uids}}
+      else
+        Logger.warning(
+          "IMAP expunge verification found surviving UIDs account=#{account_id} mailbox=#{mailbox} remaining=#{length(still_present)}"
+        )
+
+        {:error, {:expunge_unverified, length(still_present)}}
+      end
+    end
+  end
+
+  defp find_present_uids(client, target_uids) do
+    wanted = MapSet.new(target_uids)
+
+    target_uids
+    |> Enum.chunk_every(200)
+    |> Enum.reduce_while({:ok, client, []}, fn chunk, {:ok, cli, acc} ->
+      uid_list = Enum.map_join(chunk, ",", &Integer.to_string/1)
+
+      case Cennad.IMAP.Client.uid_search(cli, "UID #{uid_list}") do
+        {:ok, next_cli, found} ->
+          matched = Enum.filter(found, &MapSet.member?(wanted, &1))
+          {:cont, {:ok, next_cli, acc ++ matched}}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, final_cli, found} -> {:ok, final_cli, found |> Enum.uniq() |> Enum.sort()}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp active_mailbox_uids(user_id, account_id, mailbox, live_uv) do
+    {:ok, uids} =
+      Repo.with_tenant(user_id, fn ->
+        base =
+          from(m in Message,
+            where:
+              m.account_id == ^account_id and m.mailbox == ^mailbox and
+                is_nil(m.deleted_at) and m.uid > 0,
+            select: m.uid
+          )
+
+        query =
+          if is_integer(live_uv) and live_uv > 0 do
+            from(m in base, where: m.uid_validity == ^live_uv or m.uid_validity == 0)
+          else
+            base
+          end
+
+        Repo.all(query, user_id: user_id)
+      end)
+
+    MapSet.new(uids)
+  end
+
+  defp soft_deleted_mailbox_uids(user_id, account_id, mailbox, live_uv)
+       when is_integer(live_uv) and live_uv > 0 do
+    {:ok, uids} =
+      Repo.with_tenant(user_id, fn ->
+        from(m in Message,
+          where:
+            m.account_id == ^account_id and m.mailbox == ^mailbox and
+              not is_nil(m.deleted_at) and m.uid > 0 and m.uid_validity == ^live_uv,
+          select: m.uid
+        )
+        |> Repo.all(user_id: user_id)
+      end)
+
+    MapSet.new(uids)
+  end
+
+  defp soft_deleted_mailbox_uids(_user_id, _account_id, _mailbox, _live_uv), do: MapSet.new()
+
+  defp mailbox_nonexistent_error?(text) when is_binary(text) do
+    Regex.match?(
+      ~r/nonexistent|doesn't exist|does not exist|no such mailbox|unknown mailbox|not found/i,
+      text
+    )
+  end
+
+  defp mailbox_nonexistent_error?(_), do: false
 
   defp sync_single_account_folder(user_id, account, mailbox_name, limit) do
     Process.flag(:sensitive, true)
@@ -1195,11 +1464,35 @@ defmodule Cennad.Ingest do
 
           existing_uids = existing_msgs |> Enum.map(& &1.uid) |> MapSet.new()
 
+          soft_deleted_uids =
+            soft_deleted_mailbox_uids(user_id, account.id, mailbox_name, uid_val)
+
           target_uids =
             all_uids
             |> Enum.sort(:desc)
             |> Enum.take(limit)
-            |> Enum.reject(&MapSet.member?(existing_uids, &1))
+            |> Enum.reject(
+              &(MapSet.member?(existing_uids, &1) or MapSet.member?(soft_deleted_uids, &1))
+            )
+
+          if mailbox_name == (account.trash_mailbox || "Trash") do
+            lingering =
+              soft_deleted_uids
+              |> Enum.filter(&MapSet.member?(all_uid_set, &1))
+              |> Enum.sort()
+
+            if lingering != [] do
+              _ =
+                ImapExpungeWorker.enqueue_expunge_uids(
+                  user_id,
+                  account.id,
+                  mailbox_name,
+                  lingering,
+                  uid_validity: uid_val,
+                  schedule_verify: false
+                )
+            end
+          end
 
           new_synced =
             Enum.reduce(Enum.chunk_every(target_uids, 25), 0, fn uid_batch, synced_acc ->
@@ -1254,7 +1547,10 @@ defmodule Cennad.Ingest do
                          msg when not is_nil(msg) <- Map.get(by_uid, uid),
                          flags when is_list(flags) <- f[:flags],
                          true <- MapSet.new(flags) != MapSet.new(msg.flags || []) do
-                      match?({:ok, _}, Mail.update_message_by_id(user_id, msg.id, %{flags: flags}))
+                      match?(
+                        {:ok, _},
+                        Mail.update_message_by_id(user_id, msg.id, %{flags: flags})
+                      )
                     else
                       _ -> false
                     end
@@ -1413,7 +1709,10 @@ defmodule Cennad.Ingest do
               msgs
 
             {:exit, :timeout} ->
-              Logger.warning("IMAP remote search timed out after 35s for mailbox_role=#{mailbox_role}")
+              Logger.warning(
+                "IMAP remote search timed out after 35s for mailbox_role=#{mailbox_role}"
+              )
+
               []
 
             _ ->
@@ -1589,7 +1888,10 @@ defmodule Cennad.Ingest do
         )
 
       {:error, reason} ->
-        Logger.debug("IMAP search skipping unavailable mailbox=#{mailbox_name} reason=#{inspect(reason)}")
+        Logger.debug(
+          "IMAP search skipping unavailable mailbox=#{mailbox_name} reason=#{inspect(reason)}"
+        )
+
         Cennad.IMAP.Client.close(client)
         {nil, acc}
     end
@@ -1865,7 +2167,9 @@ defmodule Cennad.Ingest do
     mime = MIME.parse(raw_hdr <> "\r\n\r\n")
     prov = Provenance.analyze(mime)
     manipulation_signals = Triage.detect_prompt_manipulation_signals(mime, prov)
-    prov = Map.merge(prov, %{disguised_links: [], prompt_manipulation_signals: manipulation_signals})
+
+    prov =
+      Map.merge(prov, %{disguised_links: [], prompt_manipulation_signals: manipulation_signals})
 
     true_date =
       MIME.parse_email_datetime(
