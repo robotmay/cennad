@@ -267,6 +267,48 @@ defmodule Cennad.PrivacyAndSsrfTest do
       assert is_list(opts_587[:tls_options][:cacerts]) and opts_587[:tls_options][:cacerts] != []
     end
 
+    test "build_smtp_options formats pinned IPv4/IPv6 addresses for gen_smtp_client without FunctionClauseError" do
+      acc_465 = %Cennad.Mail.MailAccount{
+        smtp_host: "smtp.migadu.com",
+        smtp_port: 465,
+        encrypted_credentials: %{"username" => "u", "password" => "p"}
+      }
+
+      opts_ipv4 = Cennad.SMTP.build_smtp_options(acc_465, {141, 94, 97, 118})
+      assert opts_ipv4[:relay] == ~c"141.94.97.118"
+      assert opts_ipv4[:sockopts][:server_name_indication] == ~c"smtp.migadu.com"
+
+      ipv6 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1}
+      opts_ipv6_465 = Cennad.SMTP.build_smtp_options(acc_465, ipv6)
+      assert opts_ipv6_465[:relay] == ~c"2001:db8::1"
+      assert :inet6 in opts_ipv6_465[:sockopts]
+      assert opts_ipv6_465[:sockopts][:server_name_indication] == ~c"smtp.migadu.com"
+
+      acc_587 = %{acc_465 | smtp_port: 587}
+      opts_ipv6_587 = Cennad.SMTP.build_smtp_options(acc_587, ipv6)
+      assert opts_ipv6_587[:relay] == ~c"2001:db8::1"
+      assert opts_ipv6_587[:sockopts] == [:inet6]
+      assert opts_ipv6_587[:tls_options][:server_name_indication] == ~c"smtp.migadu.com"
+
+      # Smoke-check against gen_smtp_client using a closed local port so connect fails cleanly
+      # without raising FunctionClauseError inside :gen_smtp_client.to_string/1
+      {:ok, sock} = :gen_tcp.listen(0, [:binary, {:ip, {127, 0, 0, 1}}, active: false])
+      {:ok, closed_port} = :inet.port(sock)
+      :ok = :gen_tcp.close(sock)
+
+      local_opts =
+        Cennad.SMTP.build_smtp_options(%{acc_587 | smtp_port: closed_port}, {127, 0, 0, 1})
+        |> Keyword.put(:retries, 0)
+
+      res =
+        :gen_smtp_client.send_blocking(
+          {"u@example.com", ["to@example.com"], "Subject: Test\r\n\r\nBody"},
+          local_opts
+        )
+
+      assert {:error, _, _} = res
+    end
+
     test "exempts legitimate ESP click-trackers and Google/shortener redirects when auth passes, while still catching failed-auth & phishing links" do
       user_id = Ecto.UUID.generate()
       passed_auth = %{auth: %{spf: "pass", dkim: "pass", dkim_aligned: true, dmarc: "pass"}}

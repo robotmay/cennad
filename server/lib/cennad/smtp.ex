@@ -52,7 +52,14 @@ defmodule Cennad.SMTP do
            }),
          all_rcpts = Enum.uniq(to_addrs ++ cc_addrs ++ bcc_addrs),
          :ok <-
-           invoke_smtp_sender(smtp_sender, account, sender.email, all_rcpts, raw_rfc5322, pinned_ip) do
+           invoke_smtp_sender(
+             smtp_sender,
+             account,
+             sender.email,
+             all_rcpts,
+             raw_rfc5322,
+             pinned_ip
+           ) do
       # Best-effort APPEND to upstream Sent folder if account runtime is active
       append_opts =
         case Runtime.append_message(
@@ -218,7 +225,15 @@ defmodule Cennad.SMTP do
     creds = account.encrypted_credentials || %{}
     ssl? = account.smtp_port == 465
     host_charlist = String.to_charlist(account.smtp_host)
-    relay_target = if(is_tuple(pinned_ip), do: pinned_ip, else: host_charlist)
+
+    relay_target =
+      if is_tuple(pinned_ip) do
+        :inet.ntoa(pinned_ip)
+      else
+        host_charlist
+      end
+
+    ip_family_opts = if is_tuple(pinned_ip) and tuple_size(pinned_ip) == 8, do: [:inet6], else: []
 
     tls_opts = [
       verify: :verify_peer,
@@ -242,8 +257,10 @@ defmodule Cennad.SMTP do
       tls_options: tls_opts
     ]
 
-    if ssl? do
-      Keyword.put(base_opts, :sockopts, tls_opts)
+    sockopts = if ssl?, do: ip_family_opts ++ tls_opts, else: ip_family_opts
+
+    if sockopts != [] do
+      Keyword.put(base_opts, :sockopts, sockopts)
     else
       base_opts
     end
