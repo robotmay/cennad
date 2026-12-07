@@ -285,7 +285,9 @@ struct MessageListView: View {
         .toolbarBackground(.automatic, for: .navigationBar)
         .refreshable {
             await Task { @MainActor in
-                if engine.selectedMailboxScope == .inbox {
+                if engine.selectedMailboxScope == .inbox && engine.selectedCategorySlug == "quarantine" {
+                    await engine.syncSpecialMailbox("junk")
+                } else if engine.selectedMailboxScope == .inbox {
                     try? await engine.performFullSync()
                 } else {
                     await engine.syncSpecialMailbox(engine.selectedMailboxScope.rawValue)

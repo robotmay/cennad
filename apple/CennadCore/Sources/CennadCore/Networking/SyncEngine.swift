@@ -155,6 +155,8 @@ public final class SyncEngine {
     @ObservationIgnored
     private var gapCatchUpTask: Task<Void, Never>?
     @ObservationIgnored
+    private var lastAllFoldersSyncAt: Date? = nil
+    @ObservationIgnored
     private var draftTasksById: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored
     private var pathMonitor: NWPathMonitor?
@@ -462,6 +464,7 @@ public final class SyncEngine {
         }
         draftTasksById.removeAll()
         pendingFollowUpSync = false
+        lastAllFoldersSyncAt = nil
         pendingWatermarkUpdates = [:]
         if let oldToken = authToken, let client = try? makeClient() {
             Task { try? await client.logoutRemote(token: oldToken) }
@@ -597,6 +600,13 @@ public final class SyncEngine {
            store.localSetting(forKey: "requeued_backfill_for_on_device_v3") != "1" {
             try? store.setLocalSetting("1", forKey: "requeued_backfill_for_on_device_v3")
             _ = try? await client.requeueDeviceTriage(token: token, scope: "heuristic_and_capped")
+        }
+
+        // 2.5 Pull server-side secondary folders (Sent, Archive, Trash, Junk) on manual sync
+        if !silent,
+           lastAllFoldersSyncAt == nil || Date().timeIntervalSince(lastAllFoldersSyncAt!) >= 60 {
+            lastAllFoldersSyncAt = Date()
+            _ = try? await client.syncMailboxFolder(token: token, folder: "all")
         }
 
         // 3. Page delta sync from last local cursor (windowed on fresh login unless full archive is selected)
@@ -1909,6 +1919,11 @@ public final class SyncEngine {
             lastServerSearchKey = ""
             handleSearchQueryChanged()
         }
+        if categorySlug == "quarantine" {
+            Task {
+                await syncSpecialMailbox("junk")
+            }
+        }
     }
 
     public func selectSpecialMailbox(_ scope: MailboxScope) {
@@ -2470,7 +2485,7 @@ public final class SyncEngine {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let mailboxParam: String = {
             switch selectedMailboxScope {
-            case .inbox: return "all"
+            case .inbox: return selectedCategorySlug == "quarantine" ? "junk" : "all"
             case .sent: return "sent"
             case .archive: return "archive"
             case .trash: return "trash"

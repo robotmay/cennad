@@ -1021,6 +1021,11 @@ defmodule Cennad.Ingest do
               end)
 
             _ = final_client
+
+            if Application.get_env(:cennad, :auto_sync_secondary_folders, true) do
+              _ = sync_account_secondary_folders(user_id, account, limit: 100, broadcast: false)
+            end
+
             _ = Mail.set_account_backfill_state(user_id, account.id, "completed", 0)
 
             Phoenix.PubSub.broadcast(
@@ -1093,24 +1098,43 @@ defmodule Cennad.Ingest do
   end
 
   @doc """
-  Synchronizes the latest messages (up to `limit`, default 40) from a non-INBOX folder
-  (`"sent"`, `"archive"`, or `"trash"`) across all active mail accounts for `user_id`.
+  Synchronizes the latest messages (up to `limit`, default 50) from non-INBOX folders
+  (`"sent"`, `"archive"`, `"trash"`, `"junk"`, or `"all"`) across all active mail accounts
+  for `user_id`.
   """
   @spec sync_mailbox_folder(Ecto.UUID.t(), String.t(), pos_integer()) :: {:ok, non_neg_integer()}
-  def sync_mailbox_folder(user_id, folder_role, limit \\ 40)
-      when folder_role in ["sent", "archive", "trash"] do
+  def sync_mailbox_folder(user_id, folder_role, limit \\ 50)
+
+  def sync_mailbox_folder(user_id, "all", limit) when is_binary(user_id) do
     accounts = Mail.list_mail_accounts(user_id) |> Enum.filter(&(&1.status == "active"))
 
     total =
       Enum.reduce(accounts, 0, fn account, acc ->
-        mailbox_name =
-          case folder_role do
-            "sent" -> account.sent_mailbox || "Sent"
-            "archive" -> account.archive_mailbox || "Archive"
-            "trash" -> account.trash_mailbox || "Trash"
-          end
+        {:ok, delta} =
+          sync_account_secondary_folders(user_id, account, limit: limit, broadcast: false)
 
-        acc + sync_single_account_folder(user_id, account, mailbox_name, limit)
+        acc + delta
+      end)
+
+    if total > 0 do
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Runtime.user_topic(user_id),
+        {:sync_required, %{user_id: user_id, reason: "folders_synced"}}
+      )
+    end
+
+    {:ok, total}
+  end
+
+  def sync_mailbox_folder(user_id, folder_role, limit)
+      when is_binary(user_id) and folder_role in ["sent", "archive", "trash", "junk"] do
+    accounts = Mail.list_mail_accounts(user_id) |> Enum.filter(&(&1.status == "active"))
+
+    total =
+      Enum.reduce(accounts, 0, fn account, acc ->
+        mailbox_name = folder_mailbox_name(account, folder_role)
+        acc + sync_single_account_folder(user_id, account, folder_role, mailbox_name, limit)
       end)
 
     if total > 0 do
@@ -1123,6 +1147,92 @@ defmodule Cennad.Ingest do
 
     {:ok, total}
   end
+
+  @doc """
+  Synchronizes recent messages, external expunges, and flag changes across `account`'s
+  secondary folders (`Sent`, `Archive`, `Trash`, and `Junk`) over a single read-only IMAP
+  connection (`EXAMINE`).
+  """
+  @spec sync_account_secondary_folders(Ecto.UUID.t(), Mail.MailAccount.t(), keyword()) ::
+          {:ok, non_neg_integer()}
+  def sync_account_secondary_folders(user_id, %Mail.MailAccount{} = account, opts \\ [])
+      when is_binary(user_id) do
+    Process.flag(:sensitive, true)
+    limit = Keyword.get(opts, :limit, 50)
+    broadcast? = Keyword.get(opts, :broadcast, true)
+    creds = account.encrypted_credentials || %{}
+    transport = Application.get_env(:cennad, :imap_transport, Cennad.IMAP.Transport.SSL)
+
+    folder_specs =
+      ["sent", "archive", "trash", "junk"]
+      |> Enum.map(fn role -> {role, folder_mailbox_name(account, role)} end)
+      |> Enum.filter(fn {_role, name} ->
+        is_binary(name) and String.trim(name) != "" and String.downcase(name) != "inbox"
+      end)
+      |> Enum.uniq_by(fn {_role, name} -> name end)
+
+    quarantine_cat = Mail.get_category_by_slug(user_id, "quarantine")
+
+    total =
+      with {:ok, client} <-
+             Cennad.IMAP.Client.connect(
+               host: account.imap_host,
+               port: account.imap_port,
+               transport: transport,
+               timeout: 20_000
+             ) do
+        try do
+          with {:ok, client} <-
+                 Cennad.IMAP.Client.login(client, creds["username"], creds["password"]) do
+            {_final_client, count} =
+              Enum.reduce_while(folder_specs, {client, 0}, fn {role, mailbox_name},
+                                                              {cur_cli, acc_cnt} ->
+                case sync_folder_on_client(
+                       cur_cli,
+                       user_id,
+                       account,
+                       role,
+                       mailbox_name,
+                       limit,
+                       quarantine_cat
+                     ) do
+                  {:ok, next_cli, delta} ->
+                    {:cont, {next_cli, acc_cnt + delta}}
+
+                  {:skip, next_cli} ->
+                    {:cont, {next_cli, acc_cnt}}
+
+                  {:error, _reason} ->
+                    {:halt, {cur_cli, acc_cnt}}
+                end
+              end)
+
+            count
+          else
+            _ -> 0
+          end
+        after
+          Cennad.IMAP.Client.close(client)
+        end
+      else
+        _ -> 0
+      end
+
+    if total > 0 and broadcast? do
+      Phoenix.PubSub.broadcast(
+        Cennad.PubSub,
+        Runtime.user_topic(user_id),
+        {:sync_required, %{user_id: user_id, reason: "folders_synced"}}
+      )
+    end
+
+    {:ok, total}
+  end
+
+  defp folder_mailbox_name(account, "sent"), do: account.sent_mailbox || "Sent"
+  defp folder_mailbox_name(account, "archive"), do: account.archive_mailbox || "Archive"
+  defp folder_mailbox_name(account, "trash"), do: account.trash_mailbox || "Trash"
+  defp folder_mailbox_name(account, "junk"), do: account.junk_mailbox || "Junk"
 
   @doc """
   Enqueues durable, verified expunge jobs across all active mail accounts for `user_id`
@@ -1431,10 +1541,13 @@ defmodule Cennad.Ingest do
 
   defp mailbox_nonexistent_error?(_), do: false
 
-  defp sync_single_account_folder(user_id, account, mailbox_name, limit) do
+  defp sync_single_account_folder(user_id, account, role, mailbox_name, limit) do
     Process.flag(:sensitive, true)
     creds = account.encrypted_credentials || %{}
     transport = Application.get_env(:cennad, :imap_transport, Cennad.IMAP.Transport.SSL)
+
+    quarantine_cat =
+      if role == "junk", do: Mail.get_category_by_slug(user_id, "quarantine"), else: nil
 
     with {:ok, client} <-
            Cennad.IMAP.Client.connect(
@@ -1445,125 +1558,19 @@ defmodule Cennad.Ingest do
            ) do
       try do
         with {:ok, client} <-
-               Cennad.IMAP.Client.login(client, creds["username"], creds["password"]),
-             {:ok, client, info} <- Cennad.IMAP.Client.examine(client, mailbox_name),
-             {:ok, client, all_uids} <- Cennad.IMAP.Client.uid_search(client, "ALL") do
-          uid_val = info.uid_validity || 1
-          all_uid_set = MapSet.new(all_uids)
-
-          {:ok, existing_msgs} =
-            Repo.with_tenant(user_id, fn ->
-              from(m in Message,
-                where:
-                  m.account_id == ^account.id and m.mailbox == ^mailbox_name and
-                    is_nil(m.deleted_at) and m.uid > 0,
-                order_by: [desc: m.uid]
-              )
-              |> Repo.all(user_id: user_id)
-            end)
-
-          existing_uids = existing_msgs |> Enum.map(& &1.uid) |> MapSet.new()
-
-          soft_deleted_uids =
-            soft_deleted_mailbox_uids(user_id, account.id, mailbox_name, uid_val)
-
-          target_uids =
-            all_uids
-            |> Enum.sort(:desc)
-            |> Enum.take(limit)
-            |> Enum.reject(
-              &(MapSet.member?(existing_uids, &1) or MapSet.member?(soft_deleted_uids, &1))
-            )
-
-          if mailbox_name == (account.trash_mailbox || "Trash") do
-            lingering =
-              soft_deleted_uids
-              |> Enum.filter(&MapSet.member?(all_uid_set, &1))
-              |> Enum.sort()
-
-            if lingering != [] do
-              _ =
-                ImapExpungeWorker.enqueue_expunge_uids(
-                  user_id,
-                  account.id,
-                  mailbox_name,
-                  lingering,
-                  uid_validity: uid_val,
-                  schedule_verify: false
-                )
-            end
+               Cennad.IMAP.Client.login(client, creds["username"], creds["password"]) do
+          case sync_folder_on_client(
+                 client,
+                 user_id,
+                 account,
+                 role,
+                 mailbox_name,
+                 limit,
+                 quarantine_cat
+               ) do
+            {:ok, _next_cli, count} -> count
+            _ -> 0
           end
-
-          new_synced =
-            Enum.reduce(Enum.chunk_every(target_uids, 25), 0, fn uid_batch, synced_acc ->
-              case Cennad.IMAP.Client.uid_fetch(
-                     client,
-                     uid_batch,
-                     ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[HEADER]"]
-                   ) do
-                {:ok, _client, fetched_list} ->
-                  synced_acc +
-                    Enum.count(fetched_list, fn fetched ->
-                      raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
-
-                      ingest_folder_message_without_ai(
-                        user_id,
-                        account,
-                        mailbox_name,
-                        uid_val,
-                        fetched,
-                        raw_hdr <> "\r\n\r\n"
-                      )
-                    end)
-
-                _ ->
-                  synced_acc
-              end
-            end)
-
-          # Reconcile disappeared UIDs and flag updates on newest cached messages in this folder
-          expunged_count =
-            existing_msgs
-            |> Enum.reject(&MapSet.member?(all_uid_set, &1.uid))
-            |> Enum.count(fn msg -> match?({:ok, _}, Mail.soft_delete_message(user_id, msg)) end)
-
-          recent_check_msgs =
-            existing_msgs
-            |> Enum.filter(&MapSet.member?(all_uid_set, &1.uid))
-            |> Enum.take(50)
-
-          flag_updates =
-            if recent_check_msgs != [] do
-              by_uid = Map.new(recent_check_msgs, &{&1.uid, &1})
-
-              case Cennad.IMAP.Client.uid_fetch(
-                     client,
-                     Enum.map(recent_check_msgs, & &1.uid),
-                     ["UID", "FLAGS"]
-                   ) do
-                {:ok, _client, fetched_flags} ->
-                  Enum.count(fetched_flags, fn f ->
-                    with uid when is_integer(uid) <- f[:uid],
-                         msg when not is_nil(msg) <- Map.get(by_uid, uid),
-                         flags when is_list(flags) <- f[:flags],
-                         true <- MapSet.new(flags) != MapSet.new(msg.flags || []) do
-                      match?(
-                        {:ok, _},
-                        Mail.update_message_by_id(user_id, msg.id, %{flags: flags})
-                      )
-                    else
-                      _ -> false
-                    end
-                  end)
-
-                _ ->
-                  0
-              end
-            else
-              0
-            end
-
-          new_synced + expunged_count + flag_updates
         else
           _ -> 0
         end
@@ -1575,12 +1582,175 @@ defmodule Cennad.Ingest do
     end
   end
 
-  defp ingest_folder_message_without_ai(user_id, account, mailbox_name, uid_val, fetched, raw) do
+  defp sync_folder_on_client(client, user_id, account, role, mailbox_name, limit, quarantine_cat) do
+    case Cennad.IMAP.Client.examine(client, mailbox_name) do
+      {:ok, client, info} ->
+        case Cennad.IMAP.Client.uid_search(client, "ALL") do
+          {:ok, client, all_uids} ->
+            uid_val = info.uid_validity || 1
+            all_uid_set = MapSet.new(all_uids)
+
+            {:ok, existing_msgs} =
+              Repo.with_tenant(user_id, fn ->
+                from(m in Message,
+                  where:
+                    m.account_id == ^account.id and m.mailbox == ^mailbox_name and
+                      is_nil(m.deleted_at) and m.uid > 0,
+                  order_by: [desc: m.uid]
+                )
+                |> Repo.all(user_id: user_id)
+              end)
+
+            existing_uids = existing_msgs |> Enum.map(& &1.uid) |> MapSet.new()
+
+            soft_deleted_uids =
+              soft_deleted_mailbox_uids(user_id, account.id, mailbox_name, uid_val)
+
+            target_uids =
+              all_uids
+              |> Enum.sort(:desc)
+              |> Enum.take(limit)
+              |> Enum.reject(
+                &(MapSet.member?(existing_uids, &1) or MapSet.member?(soft_deleted_uids, &1))
+              )
+
+            if role == "trash" do
+              lingering =
+                soft_deleted_uids
+                |> Enum.filter(&MapSet.member?(all_uid_set, &1))
+                |> Enum.sort()
+
+              if lingering != [] do
+                _ =
+                  ImapExpungeWorker.enqueue_expunge_uids(
+                    user_id,
+                    account.id,
+                    mailbox_name,
+                    lingering,
+                    uid_validity: uid_val,
+                    schedule_verify: false
+                  )
+              end
+            end
+
+            {client, new_synced} =
+              Enum.reduce(Enum.chunk_every(target_uids, 25), {client, 0}, fn uid_batch,
+                                                                             {cur_cli, synced_acc} ->
+                case Cennad.IMAP.Client.uid_fetch(
+                       cur_cli,
+                       uid_batch,
+                       ["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE", "BODY.PEEK[HEADER]"]
+                     ) do
+                  {:ok, next_cli, fetched_list} ->
+                    added =
+                      Enum.count(fetched_list, fn fetched ->
+                        raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
+
+                        ingest_folder_message_without_ai(
+                          user_id,
+                          account,
+                          role,
+                          mailbox_name,
+                          uid_val,
+                          fetched,
+                          raw_hdr <> "\r\n\r\n",
+                          quarantine_cat
+                        )
+                      end)
+
+                    {next_cli, synced_acc + added}
+
+                  _ ->
+                    {cur_cli, synced_acc}
+                end
+              end)
+
+            # Reconcile disappeared UIDs and flag updates on newest cached messages in this folder
+            expunged_count =
+              existing_msgs
+              |> Enum.reject(&MapSet.member?(all_uid_set, &1.uid))
+              |> Enum.count(fn msg ->
+                match?({:ok, _}, Mail.soft_delete_message(user_id, msg))
+              end)
+
+            recent_check_msgs =
+              existing_msgs
+              |> Enum.filter(&MapSet.member?(all_uid_set, &1.uid))
+              |> Enum.take(50)
+
+            {client, flag_updates} =
+              if recent_check_msgs != [] do
+                by_uid = Map.new(recent_check_msgs, &{&1.uid, &1})
+
+                case Cennad.IMAP.Client.uid_fetch(
+                       client,
+                       Enum.map(recent_check_msgs, & &1.uid),
+                       ["UID", "FLAGS"]
+                     ) do
+                  {:ok, next_cli, fetched_flags} ->
+                    updated =
+                      Enum.count(fetched_flags, fn f ->
+                        with uid when is_integer(uid) <- f[:uid],
+                             msg when not is_nil(msg) <- Map.get(by_uid, uid),
+                             flags when is_list(flags) <- f[:flags],
+                             true <- MapSet.new(flags) != MapSet.new(msg.flags || []) do
+                          match?(
+                            {:ok, _},
+                            Mail.update_message_by_id(user_id, msg.id, %{flags: flags})
+                          )
+                        else
+                          _ -> false
+                        end
+                      end)
+
+                    {next_cli, updated}
+
+                  _ ->
+                    {client, 0}
+                end
+              else
+                {client, 0}
+              end
+
+            {:ok, client, new_synced + expunged_count + flag_updates}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+
+      {:error, {:imap_command_failed, status, _text}} when status in [:no, :bad] ->
+        {:skip, client}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp ingest_folder_message_without_ai(
+         user_id,
+         account,
+         role,
+         mailbox_name,
+         uid_val,
+         fetched,
+         raw,
+         quarantine_cat
+       ) do
     uid = fetched.uid
     mime = MIME.parse(raw)
     prov = Provenance.analyze(mime)
     sent_box = account.sent_mailbox || "Sent"
-    is_sent_folder? = mailbox_name == sent_box or String.downcase(mailbox_name) == "sent"
+
+    is_sent_folder? =
+      role == "sent" or mailbox_name == sent_box or String.downcase(mailbox_name) == "sent"
+
+    if is_sent_folder? do
+      for entry <- (mime.envelope.to || []) ++ (mime.envelope.cc || []),
+          is_binary(entry.address) and entry.address != "" and
+            not Triage.automated_sender_address?(entry.address) do
+        _ = Mail.trust_contact(user_id, entry.address, "sent")
+      end
+    end
 
     prov =
       if is_sent_folder? and prov.trust_level == "caution" and prov.auth.spf == "none" and
@@ -1636,6 +1806,16 @@ defmodule Cennad.Ingest do
         })
       )
     else
+      junk_box = account.junk_mailbox || "Junk"
+      is_junk_folder? = role == "junk" or mailbox_name == junk_box
+
+      {cat_id, prio, spam_score, ai_model, ai_reason} =
+        if is_junk_folder? and quarantine_cat do
+          {quarantine_cat.id, "low", 1.0, "server_junk", "Filtered into server Junk folder"}
+        else
+          {nil, "normal", 0.0, "folder_sync", nil}
+        end
+
       attrs = %{
         account_id: account.id,
         mailbox: mailbox_name,
@@ -1643,7 +1823,7 @@ defmodule Cennad.Ingest do
         uid_validity: uid_val,
         message_id_header: msg_id_hdr,
         thread_key: mime.envelope.thread_key,
-        flags: Map.get(fetched, :flags, ["\\Seen"]),
+        flags: Map.get(fetched, :flags, if(is_sent_folder?, do: ["\\Seen"], else: [])),
         internal_date: true_date,
         size_bytes: Map.get(fetched, :size_bytes, byte_size(raw)),
         has_attachments: mime.has_attachments,
@@ -1651,10 +1831,12 @@ defmodule Cennad.Ingest do
         provenance: stringify_map(prov),
         tracker_count: length(privacy.detections),
         unsubscribe_info: stringify_map(prov.unsubscribe),
-        priority: "normal",
-        spam_score: 0.0,
+        category_id: cat_id,
+        priority: prio,
+        spam_score: spam_score,
         triage_status: "triaged",
-        ai_model: "folder_sync"
+        ai_model: ai_model,
+        ai_reasoning_encrypted: ai_reason
       }
 
       match?({:ok, _}, Mail.upsert_message_metadata(user_id, attrs))
@@ -1663,9 +1845,10 @@ defmodule Cennad.Ingest do
 
   @doc """
   Searches active IMAP accounts directly on the mail server (`UID SEARCH`) for messages
-  matching `query` across target mailboxes (`INBOX`, `Archive`, and `Sent` when `mailbox: "all"`),
-  falling back to header-index search if full-body `TEXT` search times out, and fetching headers-only
-  metadata for newly discovered UIDs so clients can immediately hydrate them on tap.
+  matching `query` across target mailboxes (`INBOX`, `Archive`, `Sent`, and `Junk` when
+  `mailbox: "all"`), falling back to header-index search if full-body `TEXT` search times out,
+  and fetching headers-only metadata for newly discovered UIDs so clients can immediately hydrate
+  them on tap.
   """
   @spec search_messages_remote(Ecto.UUID.t(), String.t(), keyword()) :: {:ok, [Message.t()]}
   def search_messages_remote(user_id, query, opts \\ []) when is_binary(user_id) do
@@ -1684,7 +1867,11 @@ defmodule Cennad.Ingest do
         accounts = Mail.list_mail_accounts(user_id) |> Enum.filter(&(&1.status == "active"))
         text_criteria = build_imap_text_search_criteria(clean_query)
         header_criteria = build_imap_header_search_criteria(clean_query)
-        personal_cat = Mail.get_category_by_slug(user_id, "personal")
+
+        cats = %{
+          personal: Mail.get_category_by_slug(user_id, "personal"),
+          quarantine: Mail.get_category_by_slug(user_id, "quarantine")
+        }
 
         results =
           accounts
@@ -1697,7 +1884,7 @@ defmodule Cennad.Ingest do
                 text_criteria,
                 header_criteria,
                 limit,
-                personal_cat
+                cats
               )
             end,
             max_concurrency: 4,
@@ -1754,7 +1941,12 @@ defmodule Cennad.Ingest do
   end
 
   defp target_search_mailboxes(account, "all") do
-    ["INBOX", account.archive_mailbox || "Archive", account.sent_mailbox || "Sent"]
+    [
+      "INBOX",
+      account.archive_mailbox || "Archive",
+      account.sent_mailbox || "Sent",
+      account.junk_mailbox || "Junk"
+    ]
     |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
     |> Enum.uniq()
   end
@@ -1762,6 +1954,7 @@ defmodule Cennad.Ingest do
   defp target_search_mailboxes(account, "sent"), do: [account.sent_mailbox || "Sent"]
   defp target_search_mailboxes(account, "archive"), do: [account.archive_mailbox || "Archive"]
   defp target_search_mailboxes(account, "trash"), do: [account.trash_mailbox || "Trash"]
+  defp target_search_mailboxes(account, "junk"), do: [account.junk_mailbox || "Junk"]
   defp target_search_mailboxes(_account, _), do: ["INBOX"]
 
   defp connect_search_client(account) do
@@ -2061,7 +2254,7 @@ defmodule Cennad.Ingest do
          account,
          mailbox_name,
          uid_val,
-         personal_cat,
+         cats,
          fetched
        ) do
     raw_hdr = get_in(fetched, [:bodies, "BODY[HEADER]"]) || ""
@@ -2073,6 +2266,16 @@ defmodule Cennad.Ingest do
         Map.get(fetched, :internal_date_raw),
         mime.envelope.date_raw
       )
+
+    junk_box = account.junk_mailbox || "Junk"
+    is_junk? = mailbox_name == junk_box
+
+    category_id =
+      cond do
+        is_junk? -> cats.quarantine && cats.quarantine.id
+        mailbox_name == "INBOX" -> cats.personal && cats.personal.id
+        true -> nil
+      end
 
     attrs = %{
       account_id: account.id,
@@ -2089,13 +2292,9 @@ defmodule Cennad.Ingest do
       provenance: stringify_map(prov),
       tracker_count: 0,
       unsubscribe_info: stringify_map(prov.unsubscribe),
-      category_id:
-        if(mailbox_name == "INBOX" and personal_cat,
-          do: personal_cat.id,
-          else: nil
-        ),
-      priority: "normal",
-      spam_score: 0.0,
+      category_id: category_id,
+      priority: if(is_junk?, do: "low", else: "normal"),
+      spam_score: if(is_junk?, do: 1.0, else: 0.0),
       triage_status: "search_discovered",
       ai_model: "imap_search"
     }

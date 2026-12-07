@@ -12,6 +12,8 @@ defmodule Cennad.Runtime.ImapIdleWorker do
   alias Cennad.Runtime
 
   @default_idle_refresh_ms :timer.minutes(3)
+  @default_secondary_sync_interval_ms :timer.minutes(5)
+  @external_expunge_sync_cooldown_ms :timer.seconds(30)
   @initial_backfill_limit 25
   @initial_backoff_ms 1_000
   @max_backoff_ms 60_000
@@ -44,6 +46,8 @@ defmodule Cennad.Runtime.ImapIdleWorker do
           Application.get_env(:cennad, :imap_transport, Transport.SSL),
       connect_opts: Map.get(config, :connect_opts, []),
       idle_refresh_ms: Map.get(config, :idle_refresh_ms, @default_idle_refresh_ms),
+      secondary_sync_interval_ms:
+        Map.get(config, :secondary_sync_interval_ms, @default_secondary_sync_interval_ms),
       check_now_throttle_ms: Map.get(config, :check_now_throttle_ms, @check_now_throttle_ms),
       on_new_uids: Map.get(config, :on_new_uids),
       last_uid: Map.get(config, :initial_last_uid, 0) || 0,
@@ -53,7 +57,8 @@ defmodule Cennad.Runtime.ImapIdleWorker do
       backoff_ms: @initial_backoff_ms,
       idle_timer_ref: nil,
       in_flight_uids: %{},
-      last_check_ms: nil
+      last_check_ms: nil,
+      last_folder_sync_ms: nil
     }
 
     if Map.get(config, :auto_connect, true) do
@@ -102,6 +107,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
         state =
           %{state | client: client, last_check_ms: now_ms}
           |> maybe_persist_cursor(prev_last_uid)
+          |> maybe_trigger_secondary_folder_sync(:periodic)
           |> schedule_idle_refresh()
 
         {:noreply, state, :hibernate}
@@ -129,6 +135,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
       state =
         %{state | client: client, last_check_ms: System.monotonic_time(:millisecond)}
         |> maybe_persist_cursor(prev_last_uid)
+        |> maybe_trigger_secondary_folder_sync(:periodic)
         |> schedule_idle_refresh()
 
       {:noreply, state, :hibernate}
@@ -216,6 +223,7 @@ defmodule Cennad.Runtime.ImapIdleWorker do
             backoff_ms: @initial_backoff_ms,
             last_check_ms: System.monotonic_time(:millisecond)
         }
+        |> maybe_trigger_secondary_folder_sync(:connect)
         |> schedule_idle_refresh()
 
       _ =
@@ -297,7 +305,11 @@ defmodule Cennad.Runtime.ImapIdleWorker do
   defp reconcile_recent_uid_gaps(client, state) do
     now_ms = System.monotonic_time(:millisecond)
     in_flight = prune_in_flight(state.in_flight_uids, now_ms)
-    since_str = format_imap_search_date(DateTime.add(DateTime.utc_now(), -@gap_reconcile_days * 86_400, :second))
+
+    since_str =
+      format_imap_search_date(
+        DateTime.add(DateTime.utc_now(), -@gap_reconcile_days * 86_400, :second)
+      )
 
     case Client.uid_search(client, "SINCE #{since_str}") do
       {:ok, client, recent_uids} when recent_uids != [] ->
@@ -335,8 +347,10 @@ defmodule Cennad.Runtime.ImapIdleWorker do
 
   defp reconcile_recent_flags_and_expunges(client, state, recent_uids) do
     recent_set = MapSet.new(recent_uids)
+
     # Use a 12-day DB cutoff for the 14-day IMAP SINCE search to avoid timezone boundary false-positives
-    safe_expunge_cutoff = DateTime.add(DateTime.utc_now(), -(@gap_reconcile_days - 2) * 86_400, :second)
+    safe_expunge_cutoff =
+      DateTime.add(DateTime.utc_now(), -(@gap_reconcile_days - 2) * 86_400, :second)
 
     db_recent =
       Cennad.Mail.list_recent_mailbox_messages(
@@ -382,6 +396,13 @@ defmodule Cennad.Runtime.ImapIdleWorker do
       end
     end)
 
+    state =
+      if expunged_candidates != [] do
+        maybe_trigger_secondary_folder_sync(state, :external_expunge)
+      else
+        state
+      end
+
     uids_to_check = present_on_imap |> Enum.take(100) |> Enum.map(& &1.uid)
 
     if uids_to_check != [] do
@@ -394,7 +415,9 @@ defmodule Cennad.Runtime.ImapIdleWorker do
                  msg when not is_nil(msg) <- Map.get(by_uid, uid),
                  remote_flags when is_list(remote_flags) <- fetched[:flags] do
               if MapSet.new(remote_flags) != MapSet.new(msg.flags || []) do
-                case Cennad.Mail.update_message_by_id(state.user_id, msg.id, %{flags: remote_flags}) do
+                case Cennad.Mail.update_message_by_id(state.user_id, msg.id, %{
+                       flags: remote_flags
+                     }) do
                   {:ok, updated} ->
                     serialized = Cennad.Ingest.serialize_message_metadata(updated, categories_map)
 
@@ -449,6 +472,53 @@ defmodule Cennad.Runtime.ImapIdleWorker do
     end
 
     state
+  end
+
+  defp maybe_trigger_secondary_folder_sync(state, reason) do
+    if Application.get_env(:cennad, :auto_sync_secondary_folders, true) do
+      now_ms = System.monotonic_time(:millisecond)
+      last_ms = state.last_folder_sync_ms
+
+      should_sync? =
+        case reason do
+          :connect ->
+            true
+
+          :external_expunge ->
+            is_nil(last_ms) or now_ms - last_ms >= @external_expunge_sync_cooldown_ms
+
+          :periodic ->
+            is_nil(last_ms) or now_ms - last_ms >= state.secondary_sync_interval_ms
+        end
+
+      if should_sync? do
+        user_id = state.user_id
+        account_id = state.account_id
+
+        _ =
+          Runtime.async_in_user_tree(user_id, fn ->
+            case Cennad.Mail.get_mail_account(user_id, account_id) do
+              %Cennad.Mail.MailAccount{status: "active"} = acct ->
+                _ =
+                  Cennad.Ingest.sync_account_secondary_folders(user_id, acct,
+                    limit: 50,
+                    broadcast: true
+                  )
+
+                :ok
+
+              _ ->
+                :ok
+            end
+          end)
+
+        %{state | last_folder_sync_ms: now_ms}
+      else
+        state
+      end
+    else
+      state
+    end
   end
 
   @imap_months %{

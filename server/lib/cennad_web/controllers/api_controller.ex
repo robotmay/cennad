@@ -308,7 +308,7 @@ defmodule CennadWeb.ApiController do
 
     mailbox =
       case params["mailbox"] do
-        m when m in ["all", "inbox", "sent", "archive", "trash"] -> m
+        m when m in ["all", "inbox", "sent", "archive", "trash", "junk"] -> m
         _ -> "all"
       end
 
@@ -1570,7 +1570,7 @@ defmodule CennadWeb.ApiController do
   end
 
   def sync_mailbox_folder(conn, %{"folder" => folder})
-      when folder in ["sent", "archive", "trash"] do
+      when folder in ["sent", "archive", "trash", "junk", "all"] do
     {:ok, synced} = Ingest.sync_mailbox_folder(conn.assigns.user_id, folder)
     json(conn, %{synced: synced})
   end

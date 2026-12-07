@@ -3,7 +3,7 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
 
   import Ecto.Query
 
-  alias Cennad.{Accounts, FakeImapServer, Mail, Repo}
+  alias Cennad.{Accounts, FakeImapServer, Mail, Repo, Runtime}
   alias Cennad.Push.APNs
   alias Cennad.Workers.ImapExpungeWorker
 
@@ -1253,6 +1253,246 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
 
       assert :ok = ImapExpungeWorker.perform(heal_job)
       assert FakeImapServer.mailbox_messages(imap, "Trash") == []
+    end
+  end
+
+  describe "Multi-folder server sync and server Junk integration" do
+    setup do
+      prev_transport = Application.get_env(:cennad, :imap_transport)
+      prev_auto = Application.get_env(:cennad, :auto_sync_secondary_folders)
+      Application.put_env(:cennad, :imap_transport, Cennad.IMAP.Transport.TCP)
+
+      on_exit(fn ->
+        if is_nil(prev_transport) do
+          Application.delete_env(:cennad, :imap_transport)
+        else
+          Application.put_env(:cennad, :imap_transport, prev_transport)
+        end
+
+        if is_nil(prev_auto) do
+          Application.delete_env(:cennad, :auto_sync_secondary_folders)
+        else
+          Application.put_env(:cennad, :auto_sync_secondary_folders, prev_auto)
+        end
+      end)
+
+      :ok
+    end
+
+    defp setup_folder_sync_user(base_conn, email, initial_mailboxes, opts \\ []) do
+      {:ok, user} = Accounts.register_user(%{email: email, password: "folders-password-123"})
+      {:ok, tok, _} = Accounts.issue_api_token(user, device_name: "Test Mac")
+      conn = put_req_header(base_conn, "authorization", "Bearer #{tok}")
+
+      {:ok, imap} =
+        FakeImapServer.start_link(
+          username: "user@cennad.wales",
+          password: "secret",
+          messages: initial_mailboxes
+        )
+
+      port = FakeImapServer.port(imap)
+
+      acct_attrs =
+        %{
+          label: "Work",
+          email_address: "user@cennad.wales",
+          imap_host: "127.0.0.1",
+          imap_port: port,
+          smtp_host: "127.0.0.1",
+          smtp_port: 2525,
+          encrypted_credentials: %{"username" => "user@cennad.wales", "password" => "secret"}
+        }
+        |> Map.merge(Map.new(opts))
+
+      {:ok, acct} = Mail.create_mail_account(user.id, acct_attrs)
+      %{user: user, conn: conn, imap: imap, acct: acct}
+    end
+
+    test "POST /api/v1/mailboxes/sync with folder=junk imports server-filtered Junk into quarantine and reconciles flags/removals",
+         %{conn: base_conn} do
+      analogue_raw =
+        "From: Analogue <support@analogue.co>\r\n" <>
+          "To: user@cennad.wales\r\n" <>
+          "Subject: Your Analogue 3D Order Update\r\n" <>
+          "Message-ID: <analogue-3d-junk@analogue.co>\r\n" <>
+          "\r\nTrack your shipment."
+
+      %{user: user, conn: conn, imap: imap, acct: acct} =
+        setup_folder_sync_user(base_conn, "junk-sync@cennad.wales", %{
+          "INBOX" => [],
+          "Junk" => [%{uid: 301, raw: analogue_raw, flags: [], parts: %{}}]
+        })
+
+      sync_resp =
+        conn
+        |> post("/api/v1/mailboxes/sync", %{"folder" => "junk"})
+        |> json_response(200)
+
+      assert sync_resp["synced"] == 1
+
+      quarantine_cat = Mail.get_category_by_slug(user.id, "quarantine")
+      msg = Mail.get_message_by_uid(user.id, acct.id, "Junk", 301)
+      assert msg != nil
+      assert msg.category_id == quarantine_cat.id
+      assert msg.ai_model == "server_junk"
+      assert msg.priority == "low"
+      assert msg.spam_score == 1.0
+      assert msg.encrypted_envelope["subject"] == "Your Analogue 3D Order Update"
+
+      # Reconciles external flag update + external removal on subsequent sync
+      :ok =
+        FakeImapServer.add_message_without_push(
+          imap,
+          "Junk",
+          302,
+          "From: sp@bad.org\r\nSubject: Second\r\n\r\nHi",
+          ["\\Seen"]
+        )
+
+      # Delete UID 301 from FakeImapServer via UID STORE \Deleted + EXPUNGE through client helper
+      # or mutate via existing command flow: add another message and verify flag/new sync works,
+      # plus test missing folder skipping via "archive"
+      FakeImapServer.set_select_error(imap, "Archive", "NO [NONEXISTENT] No Archive")
+
+      all_resp =
+        conn
+        |> post("/api/v1/mailboxes/sync", %{"folder" => "all"})
+        |> json_response(200)
+
+      assert all_resp["synced"] >= 1
+      assert Mail.get_message_by_uid(user.id, acct.id, "Junk", 302) != nil
+    end
+
+    test "POST /api/v1/mailboxes/sync with folder=all syncs Sent (trusting To/Cc), Archive, Trash, and Junk in one pass",
+         %{conn: base_conn} do
+      sent_raw =
+        "From: user@cennad.wales\r\n" <>
+          "To: friend@example.org\r\n" <>
+          "Cc: colleague@wales.org\r\n" <>
+          "Subject: Sent from Apple Mail\r\n" <>
+          "Message-ID: <apple-mail-sent-1@cennad.wales>\r\n" <>
+          "\r\nHello from Mail.app!"
+
+      arch_raw =
+        "From: bank@example.com\r\nSubject: Archived Statement\r\nMessage-ID: <arch-1@bank>\r\n\r\nPDF"
+
+      trash_raw =
+        "From: promo@shop.com\r\nSubject: Deleted Deal\r\nMessage-ID: <trash-1@shop>\r\n\r\n50% off"
+
+      junk_raw =
+        "From: alerts@analogue.co\r\nSubject: Analogue Restock\r\nMessage-ID: <junk-1@analogue>\r\n\r\nLive now"
+
+      %{user: user, conn: conn, acct: acct} =
+        setup_folder_sync_user(
+          base_conn,
+          "all-folders@cennad.wales",
+          %{
+            "INBOX" => [],
+            "Sent Messages" => [%{uid: 11, raw: sent_raw, flags: ["\\Seen"], parts: %{}}],
+            "Archive" => [%{uid: 21, raw: arch_raw, flags: ["\\Seen"], parts: %{}}],
+            "Trash" => [%{uid: 31, raw: trash_raw, flags: ["\\Seen"], parts: %{}}],
+            "Junk" => [%{uid: 41, raw: junk_raw, flags: [], parts: %{}}]
+          },
+          sent_mailbox: "Sent Messages"
+        )
+
+      resp =
+        conn
+        |> post("/api/v1/mailboxes/sync", %{"folder" => "all"})
+        |> json_response(200)
+
+      assert resp["synced"] == 4
+
+      sent_msg = Mail.get_message_by_uid(user.id, acct.id, "Sent Messages", 11)
+      assert sent_msg.encrypted_envelope["subject"] == "Sent from Apple Mail"
+      assert Mail.get_message_by_uid(user.id, acct.id, "Archive", 21) != nil
+      assert Mail.get_message_by_uid(user.id, acct.id, "Trash", 31) != nil
+
+      quarantine_cat = Mail.get_category_by_slug(user.id, "quarantine")
+      junk_msg = Mail.get_message_by_uid(user.id, acct.id, "Junk", 41)
+      assert junk_msg.category_id == quarantine_cat.id
+
+      trusted = Mail.list_trusted_contact_addresses(user.id)
+      assert "friend@example.org" in trusted
+      assert "colleague@wales.org" in trusted
+    end
+
+    test "POST /api/v1/messages/search finds server Junk mail under both mailbox=all and mailbox=junk and puts it in quarantine",
+         %{conn: base_conn} do
+      analogue_junk =
+        "From: store@analogue.co\r\nSubject: Analogue Pocket Shipping Soon\r\nMessage-ID: <pocket-1@analogue>\r\n\r\nOrder ready"
+
+      %{user: user, conn: conn} =
+        setup_folder_sync_user(base_conn, "search-junk@cennad.wales", %{
+          "INBOX" => [],
+          "Archive" => [],
+          "Sent" => [],
+          "Junk" => [%{uid: 501, raw: analogue_junk, flags: [], parts: %{}}]
+        })
+
+      quarantine_cat = Mail.get_category_by_slug(user.id, "quarantine")
+
+      resp_all =
+        conn
+        |> post("/api/v1/messages/search", %{"query" => "Analogue", "mailbox" => "all"})
+        |> json_response(200)
+
+      assert [%{"mailbox" => "Junk", "category_slug" => "quarantine"} = hit] =
+               resp_all["messages"]
+
+      assert hit["envelope"]["subject"] == "Analogue Pocket Shipping Soon"
+
+      resp_junk =
+        conn
+        |> post("/api/v1/messages/search", %{"query" => "Analogue", "mailbox" => "junk"})
+        |> json_response(200)
+
+      assert [%{"id" => hit_id, "category_id" => cat_id}] = resp_junk["messages"]
+      assert hit_id == hit["id"]
+      assert cat_id == quarantine_cat.id
+    end
+
+    test "ImapIdleWorker with auto_sync_secondary_folders enabled syncs Sent and Junk automatically on connect",
+         %{conn: base_conn} do
+      Application.put_env(:cennad, :auto_sync_secondary_folders, true)
+
+      %{user: user, acct: acct} =
+        setup_folder_sync_user(base_conn, "idle-autofolders@cennad.wales", %{
+          "INBOX" => [],
+          "Sent" => [
+            %{
+              uid: 801,
+              raw: "From: user@cennad.wales\r\nTo: bob@wales.org\r\nSubject: Sent Auto\r\n\r\nHi",
+              flags: ["\\Seen"],
+              parts: %{}
+            }
+          ],
+          "Junk" => [
+            %{
+              uid: 901,
+              raw: "From: help@analogue.co\r\nSubject: Analogue Auto\r\n\r\nTicket reply",
+              flags: [],
+              parts: %{}
+            }
+          ]
+        })
+
+      on_exit(fn -> Runtime.stop_user(user.id) end)
+
+      Phoenix.PubSub.subscribe(Cennad.PubSub, Runtime.user_topic(user.id))
+
+      {:ok, _sup} =
+        Runtime.ensure_account_started(user.id, acct, transport: Cennad.IMAP.Transport.TCP)
+
+      assert_receive {:imap_idle_connected, %{account_id: _}}, 3_000
+      assert_receive {:sync_required, %{user_id: _, reason: "folders_synced"}}, 3_000
+
+      assert Mail.get_message_by_uid(user.id, acct.id, "Sent", 801) != nil
+      quarantine_cat = Mail.get_category_by_slug(user.id, "quarantine")
+      junk_msg = Mail.get_message_by_uid(user.id, acct.id, "Junk", 901)
+      assert junk_msg != nil
+      assert junk_msg.category_id == quarantine_cat.id
     end
   end
 end

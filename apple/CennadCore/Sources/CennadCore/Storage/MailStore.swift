@@ -943,9 +943,27 @@ public final class MailStore: Sendable {
 
     // MARK: - Messages & Hydration
 
+    private static func canonicalMailboxName(_ raw: String, account: MailAccountRecord?) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return raw }
+        if trimmed.caseInsensitiveCompare("INBOX") == .orderedSame {
+            return "INBOX"
+        }
+        if let account {
+            if trimmed == account.sentMailbox { return "Sent" }
+            if let archive = account.archiveMailbox, !archive.isEmpty, trimmed == archive { return "Archive" }
+            if let trash = account.trashMailbox, !trash.isEmpty, trimmed == trash { return "Trash" }
+            if trimmed == account.junkMailbox { return "Junk" }
+        }
+        return trimmed
+    }
+
     public func upsertMessagesFromWire(_ wireItems: [MessageWireDTO], newSyncSeq: Int64? = nil) throws {
         var diskFilesToRemove: [String] = []
         try dbWriter.write { db in
+            let accountsById = Dictionary(
+                uniqueKeysWithValues: (try MailAccountRecord.fetchAll(db)).map { ($0.id, $0) }
+            )
             for dto in wireItems {
                 if dto.deletedAt != nil {
                     try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [dto.id])
@@ -956,16 +974,19 @@ public final class MailStore: Sendable {
                     _ = try StoredMessage.deleteOne(db, key: dto.id)
                     continue
                 }
+                let acct = accountsById[dto.accountId]
                 let existing = try StoredMessage.fetchOne(db, key: dto.id)
                 var merged = try StoredMessage.fromWire(dto, existingBody: existing)
+                merged.mailbox = Self.canonicalMailboxName(merged.mailbox, account: acct)
                 merged.textPlain = nil
                 merged.htmlSanitized = nil
                 try merged.save(db)
                 try Self.syncRowCacheColumns(db: db, message: merged)
-                if dto.previousMailbox != nil || dto.mailbox != "Trash" {
+                let canonPrev = dto.previousMailbox.map { Self.canonicalMailboxName($0, account: acct) }
+                if canonPrev != nil || merged.mailbox != "Trash" {
                     try db.execute(
                         sql: "UPDATE messages SET previousMailbox = ? WHERE id = ?",
-                        arguments: [dto.previousMailbox, dto.id]
+                        arguments: [canonPrev, dto.id]
                     )
                 }
                 try Self.reindexFTS(db: db, message: merged)
@@ -1307,8 +1328,10 @@ public final class MailStore: Sendable {
                 }
                 return
             }
+            let acct = try MailAccountRecord.fetchOne(db, key: dto.accountId)
             let existing = try StoredMessage.fetchOne(db, key: dto.id)
             var merged = try StoredMessage.fromWire(dto, existingBody: existing)
+            merged.mailbox = Self.canonicalMailboxName(merged.mailbox, account: acct)
 
             if let item = hydrated {
                 merged.isHydrated = true
@@ -1326,10 +1349,11 @@ public final class MailStore: Sendable {
 
             try merged.save(db)
             try Self.syncRowCacheColumns(db: db, message: merged)
-            if dto.previousMailbox != nil || dto.mailbox != "Trash" {
+            let canonPrev = dto.previousMailbox.map { Self.canonicalMailboxName($0, account: acct) }
+            if canonPrev != nil || merged.mailbox != "Trash" {
                 try db.execute(
                     sql: "UPDATE messages SET previousMailbox = ? WHERE id = ?",
-                    arguments: [dto.previousMailbox, dto.id]
+                    arguments: [canonPrev, dto.id]
                 )
             }
             try Self.reindexFTS(db: db, message: merged, overrideTextPlain: hydrated?.textPlain)

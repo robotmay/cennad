@@ -1044,4 +1044,118 @@ struct SyncAndSecurityIntegrationTests {
 
         await MainActor.run { try? engine.logout() }
     }
+
+    @Test("Quarantine selection syncs server Junk, manual full sync pulls all folders, Quarantine search scopes to junk, and custom folders canonicalize")
+    func testMultiFolderSyncQuarantineAndCanonicalization() async throws {
+        final class State: @unchecked Sendable {
+            var syncedFolders: [String] = []
+            var searchMailboxes: [String] = []
+        }
+        let state = State()
+        let session = makeMockSession()
+        defer { SyncFlowMockURLProtocol.handler = nil }
+
+        SyncFlowMockURLProtocol.handler = { req in
+            let customAccountJSON: [String: Any] = [
+                "id": "acc-gmail",
+                "label": "Gmail",
+                "email_address": "me@gmail.com",
+                "imap_host": "imap.gmail.com",
+                "imap_port": 993,
+                "smtp_host": "smtp.gmail.com",
+                "smtp_port": 465,
+                "status": "active",
+                "backfill_status": "completed",
+                "backfill_pending_count": 0,
+                "junk_mailbox": "[Gmail]/Spam",
+                "sent_mailbox": "[Gmail]/Sent Mail",
+                "archive_mailbox": "[Gmail]/All Mail",
+                "trash_mailbox": "Deleted Messages"
+            ]
+            let url = req.url!
+            let path = url.path
+            let rawBody: Data = {
+                if let d = req.httpBody { return d }
+                guard let stream = req.httpBodyStream else { return Data() }
+                stream.open()
+                defer { stream.close() }
+                var d = Data()
+                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 1024)
+                defer { buf.deallocate() }
+                while stream.hasBytesAvailable {
+                    let read = stream.read(buf, maxLength: 1024)
+                    if read > 0 { d.append(buf, count: read) } else { break }
+                }
+                return d
+            }()
+
+            if path == "/api/v1/mailboxes/sync" && req.httpMethod == "POST" {
+                let obj = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
+                if let f = obj["folder"] as? String { state.syncedFolders.append(f) }
+                return jsonResponse(url: url, json: ["synced": 1])
+            } else if path == "/api/v1/messages/search" {
+                let obj = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
+                if let mb = obj["mailbox"] as? String { state.searchMailboxes.append(mb) }
+                return jsonResponse(url: url, json: ["messages": []])
+            } else if path == "/api/v1/bootstrap" {
+                return jsonResponse(url: url, json: bootstrapJSON(userId: "user-folders-1", accounts: [customAccountJSON]))
+            } else if path == "/api/v1/sync" {
+                return jsonResponse(url: url, json: [
+                    "sync_seq": 10,
+                    "has_more": false,
+                    "has_older_on_server": false,
+                    "messages": [],
+                    "categories": bootstrapJSON()["categories"]!,
+                    "accounts": [customAccountJSON]
+                ])
+            } else if path == "/api/v1/messages/hydrate" {
+                return jsonResponse(url: url, json: ["hydrated": []])
+            }
+            return jsonResponse(url: url, json: [:])
+        }
+
+        let store = try MailStore(path: nil)
+        try store.bindToUser("user-folders-1")
+        let creds = InMemoryCredentialStore()
+        try creds.saveToken("tok-folders", forServer: "https://cennad.wales")
+
+        let engine = await MainActor.run {
+            let e = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales", urlSession: session)
+            e.currentUser = CennadUser(id: "user-folders-1", email: "alice@cennad.wales", syncSeq: 1)
+            return e
+        }
+
+        // 1. Manual full sync triggers POST /api/v1/mailboxes/sync with folder: "all" (and saves custom account)
+        try await engine.performFullSync(silent: false)
+        #expect(state.syncedFolders.contains("all"))
+
+        // 2. Non-standard server folder names canonicalize cleanly into Sent / Archive / Trash / Junk
+        try store.upsertMessagesFromWire([
+            decodeWire(wireDict(id: "g-sent", accountId: "acc-gmail", mailbox: "[Gmail]/Sent Mail", uid: 1, subject: "Sent Copy", syncSeq: 11)),
+            decodeWire(wireDict(id: "g-arch", accountId: "acc-gmail", mailbox: "[Gmail]/All Mail", uid: 2, subject: "Archived Item", syncSeq: 12)),
+            decodeWire(wireDict(id: "g-trash", accountId: "acc-gmail", mailbox: "Deleted Messages", uid: 3, subject: "Trashed Item", syncSeq: 13)),
+            decodeWire(wireDict(id: "g-junk", accountId: "acc-gmail", mailbox: "[Gmail]/Spam", uid: 4, subject: "Analogue Spam", categorySlug: "quarantine", syncSeq: 14))
+        ], newSyncSeq: 14)
+
+        let sentRows = try store.listMessageRowsPage(mailboxScope: .sent, limit: 20).rows
+        #expect(sentRows.map(\.id) == ["g-sent"])
+        let archiveRows = try store.listMessageRowsPage(mailboxScope: .archive, limit: 20).rows
+        #expect(archiveRows.map(\.id) == ["g-arch"])
+        let trashRows = try store.listMessageRowsPage(mailboxScope: .trash, limit: 20).rows
+        #expect(trashRows.map(\.id) == ["g-trash"])
+        let quarantineRows = try store.listMessageRowsPage(mailboxScope: .inbox, categorySlug: "quarantine", limit: 20).rows
+        #expect(quarantineRows.map(\.id) == ["g-junk"])
+
+        // 3. Selecting Quarantine syncs "junk" and searching inside Quarantine passes mailbox: "junk"
+        await MainActor.run {
+            engine.selectMailboxFilter(categorySlug: "quarantine", priorityOnly: false)
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(state.syncedFolders.contains("junk"))
+
+        await engine.executeServerSearch("analogue", force: true)
+        #expect(state.searchMailboxes == ["junk"])
+
+        await MainActor.run { try? engine.logout() }
+    }
 }
