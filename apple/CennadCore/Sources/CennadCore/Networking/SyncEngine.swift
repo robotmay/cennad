@@ -113,6 +113,23 @@ public final class SyncEngine {
     public var generalPreferences: [String: String] = [:]
     /// Synced Vault-encrypted LLM provider configuration (`server_default` | `custom` | `disabled`).
     public var llmSettings = SyncedLLMSettingsDTO()
+    public var mcpSettings = MCPSettings() {
+        didSet {
+            guard oldValue != mcpSettings, isAuthenticated else { return }
+            try? store.saveMCPSettings(mcpSettings)
+            #if os(macOS)
+            if mcpSettings.enabled {
+                startMCPBridgeIfEnabled()
+            } else {
+                stopMCPBridge()
+            }
+            #endif
+        }
+    }
+    public var mcpAuditEntries: [MCPAuditEntry] = []
+    public var mcpPendingApproval: MCPApprovalRequest? = nil
+    public var mcpActiveGrantCount: Int = 0
+    public var mcpServerRunning: Bool = false
 
     /// Off-main-thread attachment byte cache (`@ObservationIgnored` so background attachment downloads
     /// never trigger global `@Observable` UI re-renders or block `@MainActor`).
@@ -169,6 +186,16 @@ public final class SyncEngine {
     private var pathMonitorWasUnsatisfied: Bool = false
     @ObservationIgnored
     private var lastForegroundSyncAt: Date = .distantPast
+    @ObservationIgnored
+    private let mcpPolicyEngine = MCPPolicyEngine()
+    @ObservationIgnored
+    private var mcpApprovalQueue: [(request: MCPApprovalRequest, continuation: CheckedContinuation<MCPApprovalDecision, Never>)] = []
+    @ObservationIgnored
+    private var mcpCustomSocketPath: String? = nil
+    #if os(macOS)
+    @ObservationIgnored
+    private var mcpSocketServer: MCPSocketServer? = nil
+    #endif
 
     public typealias OnDeviceClassifierHandler = @Sendable (StoredMessage, [CategoryRecord], String?) async throws -> OnDeviceTriageResult
     @ObservationIgnored
@@ -310,6 +337,8 @@ public final class SyncEngine {
             self.playbook = try? store.loadPlaybook()
             self.blockingRules = (try? store.loadBlockingRules()) ?? []
             self.hasOlderMessagesOnServer = store.localSetting(forKey: "has_older_on_server") == "1"
+            self.mcpSettings = (try? store.loadMCPSettings()) ?? MCPSettings()
+            self.mcpAuditEntries = (try? store.listMCPAuditEntries(limit: 100)) ?? []
         }
         self.contactsAuthorizationState = contactsBridge.authorizationState
         try? store.resetSendingOutboxMessagesToQueued()
@@ -370,6 +399,7 @@ public final class SyncEngine {
                 registerAPNsDeviceToken(apnsHex)
             }
             startLiveSocket()
+            startMCPBridgeIfEnabled()
             triggerOutboxDrain()
             try await performFullSync()
         } catch CennadAPIError.unauthorized {
@@ -380,6 +410,7 @@ public final class SyncEngine {
             lastErrorMessage = error.localizedDescription
             if currentUser != nil {
                 startLiveSocket()
+                startMCPBridgeIfEnabled()
                 triggerOutboxDrain()
             }
         }
@@ -413,12 +444,15 @@ public final class SyncEngine {
         self.authToken = auth.token
         self.currentUser = auth.user
         self.lastErrorMessage = nil
+        self.mcpSettings = (try? store.loadMCPSettings()) ?? MCPSettings()
+        self.mcpAuditEntries = (try? store.listMCPAuditEntries(limit: 100)) ?? []
 
         if let apnsHex = pendingAPNsTokenHex {
             registerAPNsDeviceToken(apnsHex, deviceName: deviceName)
         }
         try await performFullSync()
         startLiveSocket()
+        startMCPBridgeIfEnabled()
     }
 
     public func logoutAndRevoke() async throws {
@@ -439,6 +473,16 @@ public final class SyncEngine {
     }
 
     public func logout() throws {
+        stopMCPBridge()
+        let pending = mcpApprovalQueue
+        mcpApprovalQueue.removeAll()
+        mcpPendingApproval = nil
+        for item in pending {
+            item.continuation.resume(returning: .deny)
+        }
+        mcpPolicyEngine.revokeAllGrants()
+        mcpActiveGrantCount = 0
+        mcpAuditEntries = []
         wsTask?.cancel()
         wsTask = nil
         serverSearchTask?.cancel()
@@ -3197,5 +3241,230 @@ actor AttachmentMemoryCache {
     func clear() {
         entries.removeAll()
         order.removeAll()
+    }
+}
+
+// MARK: - Local MCP Bridge Integration
+
+public extension SyncEngine {
+    func startMCPBridgeIfEnabled(socketPath: String? = nil) {
+        if let socketPath {
+            mcpCustomSocketPath = socketPath
+        }
+        #if os(macOS)
+        guard isAuthenticated, mcpSettings.enabled else {
+            stopMCPBridge()
+            return
+        }
+        let targetPath = socketPath ?? mcpCustomSocketPath ?? MCPConfigInstaller.defaultSocketURL.path
+        if let existing = mcpSocketServer, existing.isRunning, existing.socketPath == targetPath {
+            mcpServerRunning = true
+            return
+        }
+        mcpSocketServer?.stop()
+        let server = MCPSocketServer(
+            socketPath: targetPath,
+            backend: SyncEngineMCPBackend(engine: self),
+            policy: mcpPolicyEngine
+        )
+        do {
+            try server.start()
+            mcpSocketServer = server
+            mcpServerRunning = true
+        } catch {
+            mcpSocketServer = nil
+            mcpServerRunning = false
+            lastErrorMessage = error.localizedDescription
+        }
+        #else
+        mcpServerRunning = false
+        #endif
+    }
+
+    func stopMCPBridge() {
+        #if os(macOS)
+        mcpSocketServer?.stop()
+        mcpSocketServer = nil
+        #endif
+        mcpServerRunning = false
+    }
+
+    func resolveMCPApproval(requestId: UUID, decision: MCPApprovalDecision) {
+        guard let idx = mcpApprovalQueue.firstIndex(where: { $0.request.id == requestId }) else {
+            return
+        }
+        let item = mcpApprovalQueue.remove(at: idx)
+        if decision != .deny {
+            mcpPolicyEngine.recordGrant(decision, for: item.request)
+        }
+        mcpActiveGrantCount = mcpPolicyEngine.activeGrantCount
+        mcpPendingApproval = mcpApprovalQueue.first?.request
+        item.continuation.resume(returning: decision)
+    }
+
+    func revokeAllMCPGrants() {
+        mcpPolicyEngine.revokeAllGrants()
+        mcpActiveGrantCount = 0
+    }
+
+    func clearMCPAuditLog() {
+        try? store.clearMCPAuditLog()
+        mcpAuditEntries = []
+    }
+
+    func refreshMCPAuditLog() {
+        mcpAuditEntries = (try? store.listMCPAuditEntries(limit: 100)) ?? []
+        mcpActiveGrantCount = mcpPolicyEngine.activeGrantCount
+    }
+
+    internal func enqueueMCPApproval(_ request: MCPApprovalRequest) async -> MCPApprovalDecision {
+        if mcpPolicyEngine.checkGrant(for: request) {
+            return .approveOnce
+        }
+        return await withCheckedContinuation { cont in
+            mcpApprovalQueue.append((request, cont))
+            if mcpPendingApproval == nil {
+                mcpPendingApproval = request
+            }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(120))
+                self?.resolveMCPApproval(requestId: request.id, decision: .deny)
+            }
+        }
+    }
+
+    internal func recordMCPAuditEntry(_ entry: MCPAuditEntry) {
+        try? store.appendMCPAuditEntry(entry)
+        mcpAuditEntries = (try? store.listMCPAuditEntries(limit: 100)) ?? []
+        mcpActiveGrantCount = mcpPolicyEngine.activeGrantCount
+    }
+
+    internal func mcpRemoteSearch(
+        query: String,
+        mailbox: String,
+        limit: Int,
+        excludedCategories: Set<String>
+    ) async throws -> [StoredMessage] {
+        guard let token = currentToken else { return [] }
+        let client = try makeClient()
+        let found = try await client.searchMessages(
+            token: token,
+            query: query,
+            mailbox: mailbox,
+            limit: limit
+        )
+        let storeRef = self.store
+        try await Task.detached(priority: .utility) {
+            try storeRef.upsertSearchDiscoveredMessages(found)
+        }.value
+        var out: [StoredMessage] = []
+        for dto in found {
+            if let slug = dto.categorySlug?.lowercased(), excludedCategories.contains(slug) {
+                continue
+            }
+            if let local = try? store.getMessage(id: dto.id) {
+                if !excludedCategories.contains(local.categorySlug.lowercased()) {
+                    out.append(local)
+                }
+            }
+        }
+        return out
+    }
+}
+
+private final class SyncEngineMCPBackend: MCPBackend, @unchecked Sendable {
+    private weak var engine: SyncEngine?
+
+    init(engine: SyncEngine) {
+        self.engine = engine
+    }
+
+    func currentSettings() async -> MCPSettings {
+        await MainActor.run { engine?.mcpSettings ?? MCPSettings() }
+    }
+
+    func listCategories() async throws -> [CategoryRecord] {
+        try await MainActor.run {
+            guard let engine else { return [] }
+            return try engine.store.listCategories()
+        }
+    }
+
+    func searchLocal(
+        query: String?,
+        mailbox: String?,
+        categorySlug: String?,
+        after: Date?,
+        before: Date?,
+        excludedCategories: Set<String>,
+        limit: Int
+    ) async throws -> [StoredMessage] {
+        try await MainActor.run {
+            guard let engine else { return [] }
+            return try engine.store.searchMessagesForMCP(
+                query: query,
+                mailbox: mailbox,
+                categorySlug: categorySlug,
+                after: after,
+                before: before,
+                excludedCategories: excludedCategories,
+                limit: limit
+            )
+        }
+    }
+
+    func searchRemote(
+        query: String,
+        mailbox: String,
+        limit: Int,
+        excludedCategories: Set<String>
+    ) async throws -> [StoredMessage] {
+        guard let engine = await MainActor.run(body: { self.engine }) else { return [] }
+        return try await engine.mcpRemoteSearch(
+            query: query,
+            mailbox: mailbox,
+            limit: limit,
+            excludedCategories: excludedCategories
+        )
+    }
+
+    func threadOutline(threadKey: String, excludedCategories: Set<String>) async throws -> [StoredMessage] {
+        try await MainActor.run {
+            guard let engine else { return [] }
+            return try engine.store.threadOutlineForMCP(threadKey: threadKey, excludedCategories: excludedCategories)
+        }
+    }
+
+    func getMessageMetadata(id: String) async throws -> StoredMessage? {
+        try await MainActor.run {
+            guard let engine else { return nil }
+            return try engine.store.getMessage(id: id)
+        }
+    }
+
+    func hydrateAndLoadMessage(id: String) async throws -> StoredMessage? {
+        guard let engine = await MainActor.run(body: { self.engine }) else { return nil }
+        await engine.ensureMessageHydrated(id)
+        return try await MainActor.run {
+            try engine.store.getMessage(id: id)
+        }
+    }
+
+    func downloadAttachment(messageId: String, partId: String, filename: String) async throws -> Data {
+        guard let engine = await MainActor.run(body: { self.engine }) else {
+            throw CennadAPIError.unauthorized
+        }
+        return try await engine.downloadAttachment(messageId: messageId, partId: partId, filename: filename)
+    }
+
+    func requestApproval(_ request: MCPApprovalRequest) async -> MCPApprovalDecision {
+        guard let engine = await MainActor.run(body: { self.engine }) else { return .deny }
+        return await engine.enqueueMCPApproval(request)
+    }
+
+    func recordAudit(_ entry: MCPAuditEntry) async {
+        await MainActor.run {
+            engine?.recordMCPAuditEntry(entry)
+        }
     }
 }

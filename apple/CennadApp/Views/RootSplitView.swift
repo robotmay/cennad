@@ -224,6 +224,16 @@ public struct RootSplitView: View {
                 .sheet(item: $correctingMessage) { msg in
                     ReclassifyMessageSheet(engine: engine, message: msg)
                 }
+                #if os(macOS)
+                .sheet(item: $engine.mcpPendingApproval) { req in
+                    MCPApprovalSheetView(engine: engine, request: req)
+                }
+                .onChange(of: engine.mcpPendingApproval?.id) { _, newId in
+                    guard newId != nil else { return }
+                    NSApplication.shared.requestUserAttention(.informationalRequest)
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                }
+                #endif
                 .task {
                     if engine.contactsAuthorizationState == .notDetermined {
                         _ = await engine.requestContactsAccess()
@@ -257,6 +267,149 @@ public struct RootSplitView: View {
         #endif
     }
 }
+
+#if os(macOS)
+private struct MCPApprovalSheetView: View {
+    @Bindable var engine: SyncEngine
+    let request: MCPApprovalRequest
+
+    private var kindTitle: String {
+        switch request.kind {
+        case .readEmail: return "Read Email Content"
+        case .readAttachment: return "Read Attachment Content"
+        case .searchEmails: return "Search Email Metadata"
+        }
+    }
+
+    private var senderSummary: String {
+        let name = (request.senderName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let addr = (request.senderAddress ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty || name.lowercased() == addr.lowercased() {
+            return addr
+        }
+        return "\(name) <\(addr)>"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: request.trustLevel == "suspicious" ? "exclamationmark.triangle.fill" : "shield.lefthalf.filled")
+                    .font(.system(size: 22))
+                    .foregroundStyle(request.trustLevel == "suspicious" ? .red : Color.accentColor)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(request.clientName) requests permission")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(kindTitle)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("STATED REASON")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(request.reason)
+                    .font(.system(size: 13.5))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+
+            VStack(alignment: .leading, spacing: 6) {
+                if let subject = request.subject, !subject.isEmpty {
+                    LabeledContent("Subject") {
+                        Text(subject).fontWeight(.medium).lineLimit(2)
+                    }
+                }
+                if !senderSummary.isEmpty {
+                    LabeledContent("From") {
+                        Text(senderSummary)
+                    }
+                }
+                if let receivedAt = request.receivedAt {
+                    LabeledContent("Date") {
+                        Text(receivedAt.formatted(date: .abbreviated, time: .shortened))
+                    }
+                }
+                if let cat = request.categorySlug, !cat.isEmpty {
+                    LabeledContent("Category") {
+                        Text(cat.capitalized)
+                    }
+                }
+                if let filename = request.attachmentFilename, !filename.isEmpty {
+                    let sizeStr = request.attachmentSizeBytes.map {
+                        " (" + ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) + ")"
+                    } ?? ""
+                    LabeledContent("Attachment") {
+                        Text(filename + sizeStr).fontWeight(.medium)
+                    }
+                }
+                if let q = request.searchQuery, !q.isEmpty {
+                    LabeledContent("Query") {
+                        Text(q)
+                    }
+                }
+            }
+            .font(.system(size: 12.5))
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+
+            if !request.warnings.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Security Warnings")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    ForEach(request.warnings, id: \.self) { warning in
+                        Text("• \(warning)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            HStack(spacing: 8) {
+                Button("Deny", role: .cancel) {
+                    engine.resolveMCPApproval(requestId: request.id, decision: .deny)
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                if request.kind != .searchEmails,
+                   let sender = request.senderAddress, !sender.isEmpty {
+                    Button("Sender (15m)") {
+                        engine.resolveMCPApproval(requestId: request.id, decision: .approveSender15m)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if request.kind != .searchEmails,
+                   let tk = request.threadKey, !tk.isEmpty {
+                    Button("Thread (15m)") {
+                        engine.resolveMCPApproval(requestId: request.id, decision: .approveThread)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Button("Approve Once") {
+                    engine.resolveMCPApproval(requestId: request.id, decision: .approveOnce)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
+    }
+}
+#endif
 
 // MARK: - Saved Drafts List & Multi-Select Bulk Actions Inspector
 

@@ -411,6 +411,7 @@ public struct MessageProvenance: Codable, Sendable, Equatable {
     public var isBulkOrAutomated: Bool?
     public var coldOutreachSignals: [String]?
     public var disguisedLinks: [DisguisedLinkWarning]?
+    public var promptManipulationSignals: [String]?
 
     enum CodingKeys: String, CodingKey {
         case fromName = "from_name"
@@ -430,6 +431,7 @@ public struct MessageProvenance: Codable, Sendable, Equatable {
         case isBulkOrAutomated = "is_bulk_or_automated"
         case coldOutreachSignals = "cold_outreach_signals"
         case disguisedLinks = "disguised_links"
+        case promptManipulationSignals = "prompt_manipulation_signals"
     }
 
     public init(

@@ -38,8 +38,13 @@ public struct AppSettingsView: View {
                 .tabItem {
                     Label("Composing", systemImage: "square.and.pencil")
                 }
+
+            MCPAccessSettingsPane(engine: engine)
+                .tabItem {
+                    Label("AI Access", systemImage: "cpu")
+                }
         }
-        .frame(width: 600, height: 560)
+        .frame(width: 640, height: 580)
         #else
         NavigationStack {
             Form {
@@ -969,3 +974,188 @@ private struct SecuritySettingsSections: View {
         }
     }
 }
+
+#if os(macOS)
+private struct MCPAccessSettingsPane: View {
+    @Bindable var engine: SyncEngine
+    @State private var isAntigravityConfigured: Bool = MCPConfigInstaller.isInstalled()
+    @State private var hasMCPBinary: Bool = FileManager.default.isExecutableFile(atPath: MCPConfigInstaller.defaultBinaryURL.path)
+    @State private var configStatusMessage: String? = nil
+
+    private static let outcomeColorMap: [String: Color] = [
+        "allowed": .green,
+        "approved_once": .blue,
+        "approved_by_grant": .teal,
+        "approved_approveThread": .teal,
+        "approved_approveSender15m": .teal,
+        "denied": .red,
+        "excluded": .orange,
+        "disabled": .secondary
+    ]
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Enable Local MCP Server for AI Assistants", isOn: $engine.mcpSettings.enabled)
+
+                HStack {
+                    Text("Socket Status")
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(engine.mcpServerRunning ? Color.green : Color.secondary.opacity(0.4))
+                            .frame(width: 8, height: 8)
+                        Text(engine.mcpServerRunning ? "Listening on mcp.sock" : "Stopped")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(engine.mcpServerRunning ? .primary : .secondary)
+                    }
+                }
+
+                Picker("Approval Policy", selection: $engine.mcpSettings.mode) {
+                    Text("Search Metadata Automatically, Ask Before Reading Bodies").tag(MCPAccessMode.searchAutoReadAsks)
+                    Text("Always Ask Before Searching or Reading").tag(MCPAccessMode.alwaysAsk)
+                }
+
+                Toggle("Exclude Quarantine (Junk & Phishing)", isOn: $engine.mcpSettings.excludeQuarantine)
+                Toggle("Exclude Security & 2FA Emails", isOn: $engine.mcpSettings.excludeSecurity)
+                Toggle("Allow Live Server IMAP Search Fallback", isOn: $engine.mcpSettings.allowServerSearchFallback)
+
+                HStack {
+                    Text("Active 15-Minute Approvals")
+                    Spacer()
+                    Text("\(engine.mcpActiveGrantCount)")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    if engine.mcpActiveGrantCount > 0 {
+                        Button("Revoke All") {
+                            engine.revokeAllMCPGrants()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            } header: {
+                Text("Read-Only Agent Access")
+            } footer: {
+                Text("MCP tools are strictly read-only (no sending, deleting, or moving mail). Email bodies stay locked until you approve in Cennad.")
+            }
+
+            Section {
+                HStack {
+                    Text("Antigravity Config (~/.gemini/config/mcp_config.json)")
+                    Spacer()
+                    Text(isAntigravityConfigured ? "Connected" : "Not Connected")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isAntigravityConfigured ? .green : .secondary)
+                }
+
+                HStack {
+                    Text("cennad-mcp Helper Binary")
+                    Spacer()
+                    Text(hasMCPBinary ? "Installed" : "Missing")
+                        .font(.system(size: 12))
+                        .foregroundStyle(hasMCPBinary ? .secondary : .orange)
+                }
+
+                HStack {
+                    if isAntigravityConfigured {
+                        Button("Disconnect Google Antigravity", role: .destructive) {
+                            do {
+                                try MCPConfigInstaller.uninstall()
+                                isAntigravityConfigured = false
+                                configStatusMessage = "Removed Cennad from Antigravity's mcp_config.json."
+                            } catch {
+                                configStatusMessage = error.localizedDescription
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("Connect Google Antigravity") {
+                            do {
+                                try MCPConfigInstaller.install()
+                                isAntigravityConfigured = true
+                                configStatusMessage = "Added Cennad to Antigravity's mcp_config.json."
+                            } catch {
+                                configStatusMessage = error.localizedDescription
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    Spacer()
+                }
+
+                if !hasMCPBinary {
+                    Text("Helper binary not found at \(MCPConfigInstaller.defaultBinaryURL.path). Build `cennad-mcp` from CennadCore and copy it there.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
+                        .textSelection(.enabled)
+                }
+
+                if let msg = configStatusMessage {
+                    Text(msg)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Google Antigravity")
+            }
+
+            Section {
+                if engine.mcpAuditEntries.isEmpty {
+                    Text("No AI search or read activity recorded yet.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(engine.mcpAuditEntries.prefix(30)) { entry in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(entry.toolName)
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                Text(entry.outcome)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Self.outcomeColorMap[entry.outcome] ?? .secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background((Self.outcomeColorMap[entry.outcome] ?? .secondary).opacity(0.12), in: Capsule())
+                                Spacer()
+                                Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(entry.summary)
+                                .font(.system(size: 12))
+                                .lineLimit(2)
+                            if let reason = entry.reason, !reason.isEmpty {
+                                Text("Reason: \(reason)")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Recent Access Log")
+                    Spacer()
+                    if !engine.mcpAuditEntries.isEmpty {
+                        Button("Clear Log") {
+                            engine.clearMCPAuditLog()
+                        }
+                        .font(.system(size: 12))
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            isAntigravityConfigured = MCPConfigInstaller.isInstalled()
+            hasMCPBinary = FileManager.default.isExecutableFile(atPath: MCPConfigInstaller.defaultBinaryURL.path)
+            engine.refreshMCPAuditLog()
+        }
+    }
+}
+#endif

@@ -11,6 +11,10 @@ let package = Package(
         .library(
             name: "CennadCore",
             targets: ["CennadCore"]
+        ),
+        .executable(
+            name: "cennad-mcp",
+            targets: ["cennad-mcp"]
         )
     ],
     dependencies: [
@@ -22,6 +26,14 @@ let package = Package(
             dependencies: [
                 .product(name: "GRDB", package: "GRDB.swift")
             ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
+        .executableTarget(
+            name: "cennad-mcp",
+            dependencies: ["CennadCore"],
+            path: "Sources/CennadMCP",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]

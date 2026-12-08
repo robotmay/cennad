@@ -351,6 +351,21 @@ public final class MailStore: Sendable {
             }
         }
 
+        migrator.registerMigration("v15_mcp_audit_log") { db in
+            try db.create(table: "mcp_audit_log") { t in
+                t.primaryKey("id", .text)
+                t.column("timestamp", .datetime).notNull()
+                t.column("clientName", .text).notNull()
+                t.column("toolName", .text).notNull()
+                t.column("summary", .text).notNull()
+                t.column("outcome", .text).notNull()
+                t.column("reason", .text)
+            }
+            try db.execute(
+                sql: "CREATE INDEX IF NOT EXISTS idx_mcp_audit_log_timestamp ON mcp_audit_log(timestamp DESC)"
+            )
+        }
+
         return migrator
     }
 
@@ -416,6 +431,7 @@ public final class MailStore: Sendable {
             try db.execute(sql: "DELETE FROM messages")
             try db.execute(sql: "DELETE FROM categories")
             try db.execute(sql: "DELETE FROM mail_accounts")
+            try db.execute(sql: "DELETE FROM mcp_audit_log")
             try db.execute(sql: "DELETE FROM kv_meta")
         }
         try dbWriter.vacuum()
@@ -3137,5 +3153,184 @@ public final class MailStore: Sendable {
             .filter { !$0.isEmpty }
 
         return tokens.map { "\"\($0)\"*" }.joined(separator: " AND ")
+    }
+
+    // MARK: - MCP Settings, Audit Log & Metadata-Only Queries
+
+    public func loadMCPSettings() throws -> MCPSettings {
+        try dbWriter.read { db in
+            guard let json = try String.fetchOne(db, sql: "SELECT value FROM kv_meta WHERE key = 'local:mcp_settings_json'"),
+                  let data = json.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(MCPSettings.self, from: data) else {
+                return MCPSettings()
+            }
+            return decoded
+        }
+    }
+
+    public func saveMCPSettings(_ settings: MCPSettings) throws {
+        let json = String(data: try JSONEncoder().encode(settings), encoding: .utf8) ?? "{}"
+        try setLocalSetting(json, forKey: "mcp_settings_json")
+    }
+
+    public func appendMCPAuditEntry(_ entry: MCPAuditEntry) throws {
+        try dbWriter.write { db in
+            try entry.insert(db)
+        }
+    }
+
+    public func listMCPAuditEntries(limit: Int = 100) throws -> [MCPAuditEntry] {
+        let safeLimit = max(1, min(limit, 500))
+        return try dbWriter.read { db in
+            try MCPAuditEntry.fetchAll(
+                db,
+                sql: "SELECT * FROM mcp_audit_log ORDER BY timestamp DESC LIMIT ?",
+                arguments: [safeLimit]
+            )
+        }
+    }
+
+    public func clearMCPAuditLog() throws {
+        try dbWriter.write { db in
+            try db.execute(sql: "DELETE FROM mcp_audit_log")
+        }
+    }
+
+    /// Returns metadata-only `StoredMessage` records for MCP `search_emails` without touching or
+    /// decompressing `message_bodies`, enforcing excluded categories, mailbox, and date bounds.
+    public func searchMessagesForMCP(
+        query: String?,
+        mailbox: String? = nil,
+        categorySlug: String? = nil,
+        after: Date? = nil,
+        before: Date? = nil,
+        excludedCategories: Set<String> = [],
+        limit: Int = 20
+    ) throws -> [StoredMessage] {
+        let safeLimit = max(1, min(limit, 50))
+        let trimmedQuery = (query ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ftsQuery = trimmedQuery.isEmpty ? "" : Self.buildSafeFTSQuery(trimmedQuery)
+        if !trimmedQuery.isEmpty && ftsQuery.isEmpty {
+            return []
+        }
+
+        let canonicalBox: String? = {
+            guard let box = mailbox?.trimmingCharacters(in: .whitespacesAndNewlines), !box.isEmpty else {
+                return nil
+            }
+            switch box.lowercased() {
+            case "inbox": return "INBOX"
+            case "sent": return "Sent"
+            case "archive": return "Archive"
+            case "trash": return "Trash"
+            case "junk": return "Junk"
+            default: return box
+            }
+        }()
+
+        let cleanCat = categorySlug?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let cleanCat, !cleanCat.isEmpty, excludedCategories.contains(cleanCat) {
+            return []
+        }
+
+        return try dbWriter.read { db in
+            var clauses: [String] = []
+            var args: [DatabaseValueConvertible] = []
+
+            let cols = """
+                m.id, m.accountId, m.mailbox, m.uid, m.uidValidity, m.threadKey, m.subject, m.fromName, m.fromAddress,
+                m.fromDomain, m.preview, m.flagsJSON, m.envelopeJSON, m.provenanceJSON, m.unsubscribeJSON,
+                m.categoryId, m.categorySlug, m.priority, m.spamScore, m.triageStatus, m.aiModel, m.aiReasoning,
+                m.trackerCount, m.hasAttachments, m.syncSeq, m.receivedAt, m.isHydrated,
+                NULL AS textPlain, NULL AS htmlSanitized, m.remoteImageCount, m.blockedBeaconCount,
+                m.unwrappedLinkCount, m.attachmentsJSON
+                """
+
+            var fromClause = "FROM messages m"
+            if !ftsQuery.isEmpty {
+                fromClause += " JOIN messages_fts fts ON fts.message_id = m.id"
+                clauses.append("messages_fts MATCH ?")
+                args.append(ftsQuery)
+            }
+
+            if let box = canonicalBox {
+                clauses.append("m.mailbox = ?")
+                args.append(box)
+            } else if cleanCat != "quarantine" {
+                clauses.append("m.mailbox != 'Trash'")
+            }
+
+            if let cleanCat, !cleanCat.isEmpty {
+                clauses.append("lower(m.categorySlug) = ?")
+                args.append(cleanCat)
+            }
+
+            if !excludedCategories.isEmpty {
+                let sortedExcl = excludedCategories.map { $0.lowercased() }.sorted()
+                let placeholders = Array(repeating: "?", count: sortedExcl.count).joined(separator: ",")
+                clauses.append("lower(m.categorySlug) NOT IN (\(placeholders))")
+                args.append(contentsOf: sortedExcl)
+            }
+
+            if let after {
+                clauses.append("m.receivedAt >= ?")
+                args.append(after)
+            }
+            if let before {
+                clauses.append("m.receivedAt <= ?")
+                args.append(before)
+            }
+
+            let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
+            let orderSQL = ftsQuery.isEmpty
+                ? "ORDER BY m.receivedAt DESC, m.syncSeq DESC"
+                : "ORDER BY bm25(messages_fts), m.receivedAt DESC"
+            args.append(safeLimit)
+
+            let sql = """
+                SELECT \(cols)
+                \(fromClause)
+                \(whereSQL)
+                \(orderSQL)
+                LIMIT ?
+                """
+            return try StoredMessage.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+        }
+    }
+
+    /// Returns chronological metadata-only `StoredMessage` items sharing `threadKey` while filtering excluded categories.
+    public func threadOutlineForMCP(
+        threadKey rawKey: String,
+        excludedCategories: Set<String> = []
+    ) throws -> [StoredMessage] {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return [] }
+
+        return try dbWriter.read { db in
+            var clauses = ["threadKey = ?"]
+            var args: [DatabaseValueConvertible] = [key]
+
+            if !excludedCategories.isEmpty {
+                let sortedExcl = excludedCategories.map { $0.lowercased() }.sorted()
+                let placeholders = Array(repeating: "?", count: sortedExcl.count).joined(separator: ",")
+                clauses.append("lower(categorySlug) NOT IN (\(placeholders))")
+                args.append(contentsOf: sortedExcl)
+            }
+
+            let cols = """
+                id, accountId, mailbox, uid, uidValidity, threadKey, subject, fromName, fromAddress,
+                fromDomain, preview, flagsJSON, envelopeJSON, provenanceJSON, unsubscribeJSON,
+                categoryId, categorySlug, priority, spamScore, triageStatus, aiModel, aiReasoning,
+                trackerCount, hasAttachments, syncSeq, receivedAt, isHydrated,
+                NULL AS textPlain, NULL AS htmlSanitized, remoteImageCount, blockedBeaconCount,
+                unwrappedLinkCount, attachmentsJSON
+                """
+            let sql = """
+                SELECT \(cols) FROM messages
+                WHERE \(clauses.joined(separator: " AND "))
+                ORDER BY receivedAt ASC, syncSeq ASC
+                """
+            return try StoredMessage.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+        }
     }
 }

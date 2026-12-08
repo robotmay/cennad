@@ -1,0 +1,133 @@
+import Foundation
+import GRDB
+
+public enum MCPAccessMode: String, Codable, Sendable, Equatable, CaseIterable {
+    case searchAutoReadAsks = "search_auto_read_asks"
+    case alwaysAsk = "always_ask"
+}
+
+public struct MCPSettings: Codable, Sendable, Equatable {
+    public var enabled: Bool
+    public var mode: MCPAccessMode
+    public var excludeQuarantine: Bool
+    public var excludeSecurity: Bool
+    public var allowServerSearchFallback: Bool
+
+    public init(
+        enabled: Bool = true,
+        mode: MCPAccessMode = .searchAutoReadAsks,
+        excludeQuarantine: Bool = true,
+        excludeSecurity: Bool = true,
+        allowServerSearchFallback: Bool = true
+    ) {
+        self.enabled = enabled
+        self.mode = mode
+        self.excludeQuarantine = excludeQuarantine
+        self.excludeSecurity = excludeSecurity
+        self.allowServerSearchFallback = allowServerSearchFallback
+    }
+}
+
+public enum MCPApprovalKind: String, Codable, Sendable, Equatable {
+    case readEmail = "read_email"
+    case readAttachment = "read_attachment"
+    case searchEmails = "search_emails"
+}
+
+public struct MCPApprovalRequest: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let kind: MCPApprovalKind
+    public let clientName: String
+    public let reason: String
+    public let messageId: String?
+    public let threadKey: String?
+    public let senderAddress: String?
+    public let senderName: String?
+    public let subject: String?
+    public let receivedAt: Date?
+    public let categorySlug: String?
+    public let trustLevel: String?
+    public let warnings: [String]
+    public let attachmentFilename: String?
+    public let attachmentPartId: String?
+    public let attachmentSizeBytes: Int?
+    public let searchQuery: String?
+    public let requestedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        kind: MCPApprovalKind,
+        clientName: String,
+        reason: String,
+        messageId: String? = nil,
+        threadKey: String? = nil,
+        senderAddress: String? = nil,
+        senderName: String? = nil,
+        subject: String? = nil,
+        receivedAt: Date? = nil,
+        categorySlug: String? = nil,
+        trustLevel: String? = nil,
+        warnings: [String] = [],
+        attachmentFilename: String? = nil,
+        attachmentPartId: String? = nil,
+        attachmentSizeBytes: Int? = nil,
+        searchQuery: String? = nil,
+        requestedAt: Date = Date()
+    ) {
+        self.id = id
+        self.kind = kind
+        self.clientName = clientName
+        self.reason = reason
+        self.messageId = messageId
+        self.threadKey = threadKey
+        self.senderAddress = senderAddress
+        self.senderName = senderName
+        self.subject = subject
+        self.receivedAt = receivedAt
+        self.categorySlug = categorySlug
+        self.trustLevel = trustLevel
+        self.warnings = warnings
+        self.attachmentFilename = attachmentFilename
+        self.attachmentPartId = attachmentPartId
+        self.attachmentSizeBytes = attachmentSizeBytes
+        self.searchQuery = searchQuery
+        self.requestedAt = requestedAt
+    }
+}
+
+public enum MCPApprovalDecision: String, Codable, Sendable, Equatable {
+    case approveOnce
+    case approveThread
+    case approveSender15m
+    case deny
+}
+
+public struct MCPAuditEntry: Codable, Sendable, Equatable, Identifiable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "mcp_audit_log"
+
+    public let id: String
+    public let timestamp: Date
+    public let clientName: String
+    public let toolName: String
+    public let summary: String
+    public let outcome: String
+    public let reason: String?
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        timestamp: Date = Date(),
+        clientName: String,
+        toolName: String,
+        summary: String,
+        outcome: String,
+        reason: String? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.clientName = clientName
+        self.toolName = toolName
+        self.summary = summary
+        self.outcome = outcome
+        self.reason = reason
+    }
+}
