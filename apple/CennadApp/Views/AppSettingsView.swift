@@ -1046,7 +1046,7 @@ private struct MCPAccessSettingsPane: View {
                     Spacer()
                     Text(isAntigravityConfigured ? "Connected" : "Not Connected")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isAntigravityConfigured ? .green : .secondary)
+                        .foregroundStyle(isAntigravityConfigured ? Color.green : Color.secondary)
                 }
 
                 HStack {
@@ -1054,7 +1054,7 @@ private struct MCPAccessSettingsPane: View {
                     Spacer()
                     Text(hasMCPBinary ? "Installed" : "Missing")
                         .font(.system(size: 12))
-                        .foregroundStyle(hasMCPBinary ? .secondary : .orange)
+                        .foregroundStyle(hasMCPBinary ? Color.secondary : Color.orange)
                 }
 
                 HStack {
