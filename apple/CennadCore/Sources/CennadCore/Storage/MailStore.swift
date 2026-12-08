@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import GRDB
+import UniformTypeIdentifiers
 
 /// Local SQLite + FTS5 cache and offline mutation outbox powered by `GRDB.swift`.
 ///
@@ -2587,6 +2588,51 @@ public final class MailStore: Sendable {
         }
     }
 
+    public var draftAttachmentsRootDirectory: URL {
+        attachmentCacheDirectory.appendingPathComponent("Drafts", isDirectory: true)
+    }
+
+    public func stageDraftAttachment(draftId: UUID, sourceURL: URL) throws -> DraftAttachment {
+        let scoped = sourceURL.startAccessingSecurityScopedResource()
+        defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+
+        let resolvedURL = sourceURL.resolvingSymlinksInPath()
+        let data = try Data(contentsOf: resolvedURL)
+        let rawName = resolvedURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = (rawName.isEmpty ? "attachment" : rawName)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "\0", with: "_")
+        let contentType = UTType(filenameExtension: resolvedURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+
+        let draftDir = draftAttachmentsRootDirectory.appendingPathComponent(draftId.uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: draftDir, withIntermediateDirectories: true)
+        #if os(macOS)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: draftAttachmentsRootDirectory.path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: draftDir.path)
+        #endif
+
+        let attId = UUID()
+        let destURL = draftDir.appendingPathComponent("\(attId.uuidString.lowercased())_\(safeName)", isDirectory: false)
+        try data.write(to: destURL, options: .atomic)
+        #if os(macOS)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destURL.path)
+        #endif
+
+        return DraftAttachment(
+            id: attId,
+            filename: safeName,
+            contentType: contentType,
+            localPath: destURL.path,
+            sizeBytes: data.count
+        )
+    }
+
+    public func cleanupDraftAttachments(draftId: UUID) {
+        let draftDir = draftAttachmentsRootDirectory.appendingPathComponent(draftId.uuidString.lowercased(), isDirectory: true)
+        try? FileManager.default.removeItem(at: draftDir)
+    }
+
     public func saveLocalDraft(_ draft: ComposeDraft, queueOffline: Bool = false) throws {
         let now = Date()
         var stamped = draft
@@ -2627,6 +2673,7 @@ public final class MailStore: Sendable {
                 try mut.insert(db)
             }
         }
+        cleanupDraftAttachments(draftId: id)
     }
 
     public func listLocalDrafts() throws -> [ComposeDraft] {
@@ -2674,12 +2721,27 @@ public final class MailStore: Sendable {
                 }
             }
 
+            let existingRows = try Row.fetchAll(db, sql: "SELECT id, draftJSON FROM compose_drafts_local")
+            var existingAttachmentsById: [String: [DraftAttachment]] = [:]
+            for row in existingRows {
+                let rowId: String = row["id"]
+                let raw: String = row["draftJSON"]
+                if let data = raw.data(using: .utf8),
+                   let prev = try? decoder.decode(ComposeDraft.self, from: data),
+                   !prev.attachments.isEmpty {
+                    existingAttachmentsById[rowId.lowercased()] = prev.attachments
+                }
+            }
+
             try db.execute(sql: "DELETE FROM compose_drafts_local")
             for item in serverDrafts {
-                guard let draft = item.toComposeDraft() else { continue }
+                guard var draft = item.toComposeDraft() else { continue }
                 let draftId = draft.id.uuidString.lowercased()
                 if pendingDeletedIds.contains(draftId) || pendingUpserts[draftId] != nil {
                     continue
+                }
+                if draft.attachments.isEmpty, let localAtts = existingAttachmentsById[draftId] {
+                    draft.attachments = localAtts
                 }
                 guard let data = try? encoder.encode(draft),
                       let json = String(data: data, encoding: .utf8) else { continue }
@@ -2715,18 +2777,29 @@ public final class MailStore: Sendable {
 
             if event.action == "delete" || event.action == "deleted" {
                 try db.execute(sql: "DELETE FROM compose_drafts_local WHERE id = ?", arguments: [rawId])
-            } else if let draft = event.draft?.toComposeDraft(),
-                      let data = try? encoder.encode(draft),
-                      let json = String(data: data, encoding: .utf8) {
-                try db.execute(
-                    sql: """
-                        INSERT INTO compose_drafts_local (id, draftJSON, updatedAt)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET draftJSON = excluded.draftJSON, updatedAt = excluded.updatedAt
-                        """,
-                    arguments: [draft.id.uuidString.lowercased(), json, draft.updatedAt ?? Date()]
-                )
+            } else if var draft = event.draft?.toComposeDraft() {
+                if draft.attachments.isEmpty,
+                   let existingRaw = try String.fetchOne(db, sql: "SELECT draftJSON FROM compose_drafts_local WHERE id = ?", arguments: [draft.id.uuidString.lowercased()]),
+                   let existingData = existingRaw.data(using: .utf8),
+                   let prev = try? JSONDecoder().decode(ComposeDraft.self, from: existingData),
+                   !prev.attachments.isEmpty {
+                    draft.attachments = prev.attachments
+                }
+                if let data = try? encoder.encode(draft),
+                   let json = String(data: data, encoding: .utf8) {
+                    try db.execute(
+                        sql: """
+                            INSERT INTO compose_drafts_local (id, draftJSON, updatedAt)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(id) DO UPDATE SET draftJSON = excluded.draftJSON, updatedAt = excluded.updatedAt
+                            """,
+                        arguments: [draft.id.uuidString.lowercased(), json, draft.updatedAt ?? Date()]
+                    )
+                }
             }
+        }
+        if event.action == "delete" || event.action == "deleted", let uuid = UUID(uuidString: rawId) {
+            cleanupDraftAttachments(draftId: uuid)
         }
     }
 
@@ -3143,16 +3216,51 @@ public final class MailStore: Sendable {
         )
     }
 
-    public static func buildSafeFTSQuery(_ input: String) -> String {
-        let tokens = input
+    public static func splitSearchORClauses(_ input: String, maxClauses: Int = 5) -> [String] {
+        let rawTokens = input
             .components(separatedBy: .whitespacesAndNewlines)
-            .map { tok in
-                tok.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "@" || $0 == "." }
-            }
-            .map { String(String.UnicodeScalarView($0)) }
             .filter { !$0.isEmpty }
+        guard !rawTokens.isEmpty else { return [] }
 
-        return tokens.map { "\"\($0)\"*" }.joined(separator: " AND ")
+        var clauses: [String] = []
+        var current: [String] = []
+        for token in rawTokens {
+            if token == "OR" || token == "|" {
+                if !current.isEmpty {
+                    clauses.append(current.joined(separator: " "))
+                    current.removeAll()
+                }
+            } else {
+                current.append(token)
+            }
+        }
+        if !current.isEmpty {
+            clauses.append(current.joined(separator: " "))
+        }
+        if clauses.count > maxClauses {
+            return Array(clauses.prefix(maxClauses))
+        }
+        return clauses
+    }
+
+    public static func buildSafeFTSQuery(_ input: String) -> String {
+        let clauses = splitSearchORClauses(input, maxClauses: 8)
+        let ftsClauses: [String] = clauses.compactMap { clause in
+            let tokens = clause
+                .components(separatedBy: .whitespacesAndNewlines)
+                .map { tok in
+                    tok.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "@" || $0 == "." }
+                }
+                .map { String(String.UnicodeScalarView($0)) }
+                .filter { !$0.isEmpty }
+            guard !tokens.isEmpty else { return nil }
+            return tokens.map { "\"\($0)\"*" }.joined(separator: " AND ")
+        }
+        guard !ftsClauses.isEmpty else { return "" }
+        if ftsClauses.count == 1 {
+            return ftsClauses[0]
+        }
+        return ftsClauses.map { "(\($0))" }.joined(separator: " OR ")
     }
 
     // MARK: - MCP Settings, Audit Log & Metadata-Only Queries

@@ -233,6 +233,12 @@ public struct RootSplitView: View {
                     NSApplication.shared.requestUserAttention(.informationalRequest)
                     NSApplication.shared.activate(ignoringOtherApps: true)
                 }
+                .onChange(of: engine.mcpDraftToOpen?.id) { _, _ in
+                    guard let draft = engine.mcpDraftToOpen else { return }
+                    engine.mcpDraftToOpen = nil
+                    triggerCompose(draft)
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                }
                 #endif
                 .task {
                     if engine.contactsAuthorizationState == .notDetermined {
@@ -278,6 +284,7 @@ private struct MCPApprovalSheetView: View {
         case .readEmail: return "Read Email Content"
         case .readAttachment: return "Read Attachment Content"
         case .searchEmails: return "Search Email Metadata"
+        case .createDraft: return "Create Draft Email (Will Not Send)"
         }
     }
 
@@ -319,12 +326,37 @@ private struct MCPApprovalSheetView: View {
             .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
 
             VStack(alignment: .leading, spacing: 6) {
+                if request.kind == .createDraft {
+                    if let from = request.draftFromAddress, !from.isEmpty {
+                        LabeledContent("From") {
+                            Text(from)
+                        }
+                    }
+                    if !request.draftToRecipients.isEmpty {
+                        LabeledContent("To") {
+                            Text(request.draftToRecipients.joined(separator: ", "))
+                                .lineLimit(2)
+                        }
+                    }
+                    if !request.draftCcRecipients.isEmpty {
+                        LabeledContent("Cc") {
+                            Text(request.draftCcRecipients.joined(separator: ", "))
+                                .lineLimit(2)
+                        }
+                    }
+                    if !request.draftBccRecipients.isEmpty {
+                        LabeledContent("Bcc") {
+                            Text(request.draftBccRecipients.joined(separator: ", "))
+                                .lineLimit(2)
+                        }
+                    }
+                }
                 if let subject = request.subject, !subject.isEmpty {
                     LabeledContent("Subject") {
                         Text(subject).fontWeight(.medium).lineLimit(2)
                     }
                 }
-                if !senderSummary.isEmpty {
+                if request.kind != .createDraft, !senderSummary.isEmpty {
                     LabeledContent("From") {
                         Text(senderSummary)
                     }
@@ -352,11 +384,66 @@ private struct MCPApprovalSheetView: View {
                         Text(q)
                     }
                 }
+                if request.kind == .createDraft, let preview = request.draftBodyPreview, !preview.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Body Preview")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        ScrollView {
+                            Text(preview)
+                                .font(.system(size: 12))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 120)
+                    }
+                }
+                if request.kind == .createDraft, !request.draftAttachments.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Attachments (\(request.draftAttachments.count))")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(request.draftAttachments) { att in
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "paperclip")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                    Text(att.filename)
+                                        .fontWeight(.medium)
+                                    Text("(\(ByteCountFormatter.string(fromByteCount: Int64(att.sizeBytes), countStyle: .file)))")
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(att.path)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
+                }
             }
             .font(.system(size: 12.5))
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+
+            if request.kind == .createDraft {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text("Saves a draft in Cennad only — AI cannot send emails.")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
 
             if !request.warnings.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
@@ -382,7 +469,7 @@ private struct MCPApprovalSheetView: View {
 
                 Spacer()
 
-                if request.kind != .searchEmails,
+                if request.kind != .searchEmails && request.kind != .createDraft,
                    let sender = request.senderAddress, !sender.isEmpty {
                     Button("Sender (15m)") {
                         engine.resolveMCPApproval(requestId: request.id, decision: .approveSender15m)
@@ -390,7 +477,7 @@ private struct MCPApprovalSheetView: View {
                     .buttonStyle(.bordered)
                 }
 
-                if request.kind != .searchEmails,
+                if request.kind != .searchEmails && request.kind != .createDraft,
                    let tk = request.threadKey, !tk.isEmpty {
                     Button("Thread (15m)") {
                         engine.resolveMCPApproval(requestId: request.id, decision: .approveThread)
@@ -398,7 +485,7 @@ private struct MCPApprovalSheetView: View {
                     .buttonStyle(.bordered)
                 }
 
-                Button("Approve Once") {
+                Button(request.kind == .createDraft ? "Create Draft" : "Approve Once") {
                     engine.resolveMCPApproval(requestId: request.id, decision: .approveOnce)
                 }
                 .buttonStyle(.borderedProminent)
@@ -566,6 +653,12 @@ private struct DraftRowView: View {
                         .lineLimit(1)
 
                     Spacer(minLength: 6)
+
+                    if !draft.attachments.isEmpty {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: badgeIconSize))
+                            .foregroundStyle(.secondary)
+                    }
 
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: badgeIconSize))

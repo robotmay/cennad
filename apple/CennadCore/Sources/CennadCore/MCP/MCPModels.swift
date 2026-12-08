@@ -32,6 +32,94 @@ public enum MCPApprovalKind: String, Codable, Sendable, Equatable {
     case readEmail = "read_email"
     case readAttachment = "read_attachment"
     case searchEmails = "search_emails"
+    case createDraft = "create_draft"
+}
+
+public struct MCPDraftAttachmentPreview: Sendable, Equatable, Hashable, Identifiable {
+    public let id: UUID
+    public let filename: String
+    public let path: String
+    public let contentType: String
+    public let sizeBytes: Int
+
+    public init(
+        id: UUID = UUID(),
+        filename: String,
+        path: String,
+        contentType: String,
+        sizeBytes: Int
+    ) {
+        self.id = id
+        self.filename = filename
+        self.path = path
+        self.contentType = contentType
+        self.sizeBytes = sizeBytes
+    }
+}
+
+public struct MCPDraftInput: Sendable, Equatable {
+    public let to: [String]
+    public let cc: [String]
+    public let bcc: [String]
+    public let subject: String
+    public let bodyText: String
+    public let fromAddress: String?
+    public let replyToMessageId: String?
+    public let attachmentPaths: [String]
+    public let openInComposer: Bool
+
+    public init(
+        to: [String],
+        cc: [String] = [],
+        bcc: [String] = [],
+        subject: String,
+        bodyText: String,
+        fromAddress: String? = nil,
+        replyToMessageId: String? = nil,
+        attachmentPaths: [String] = [],
+        openInComposer: Bool = true
+    ) {
+        self.to = to
+        self.cc = cc
+        self.bcc = bcc
+        self.subject = subject
+        self.bodyText = bodyText
+        self.fromAddress = fromAddress
+        self.replyToMessageId = replyToMessageId
+        self.attachmentPaths = attachmentPaths
+        self.openInComposer = openInComposer
+    }
+}
+
+public struct MCPCreatedDraftResult: Sendable, Equatable {
+    public let draftId: String
+    public let fromAddress: String?
+    public let to: [String]
+    public let cc: [String]
+    public let bcc: [String]
+    public let subject: String
+    public let attachments: [DraftAttachment]
+    public let openedInComposer: Bool
+
+    public init(
+        draftId: String,
+        fromAddress: String?,
+        to: [String],
+        cc: [String],
+        bcc: [String],
+        subject: String,
+        attachments: [DraftAttachment],
+        openedInComposer: Bool
+    ) {
+        self.draftId = draftId
+        self.fromAddress = fromAddress
+        self.to = to
+        self.cc = cc
+        self.bcc = bcc
+        self.subject = subject
+        self.attachments = attachments
+        self.openedInComposer = openedInComposer
+    }
 }
 
 public struct MCPApprovalRequest: Identifiable, Sendable, Equatable {
@@ -52,6 +140,12 @@ public struct MCPApprovalRequest: Identifiable, Sendable, Equatable {
     public let attachmentPartId: String?
     public let attachmentSizeBytes: Int?
     public let searchQuery: String?
+    public let draftFromAddress: String?
+    public let draftToRecipients: [String]
+    public let draftCcRecipients: [String]
+    public let draftBccRecipients: [String]
+    public let draftBodyPreview: String?
+    public let draftAttachments: [MCPDraftAttachmentPreview]
     public let requestedAt: Date
 
     public init(
@@ -72,6 +166,12 @@ public struct MCPApprovalRequest: Identifiable, Sendable, Equatable {
         attachmentPartId: String? = nil,
         attachmentSizeBytes: Int? = nil,
         searchQuery: String? = nil,
+        draftFromAddress: String? = nil,
+        draftToRecipients: [String] = [],
+        draftCcRecipients: [String] = [],
+        draftBccRecipients: [String] = [],
+        draftBodyPreview: String? = nil,
+        draftAttachments: [MCPDraftAttachmentPreview] = [],
         requestedAt: Date = Date()
     ) {
         self.id = id
@@ -91,6 +191,12 @@ public struct MCPApprovalRequest: Identifiable, Sendable, Equatable {
         self.attachmentPartId = attachmentPartId
         self.attachmentSizeBytes = attachmentSizeBytes
         self.searchQuery = searchQuery
+        self.draftFromAddress = draftFromAddress
+        self.draftToRecipients = draftToRecipients
+        self.draftCcRecipients = draftCcRecipients
+        self.draftBccRecipients = draftBccRecipients
+        self.draftBodyPreview = draftBodyPreview
+        self.draftAttachments = draftAttachments
         self.requestedAt = requestedAt
     }
 }

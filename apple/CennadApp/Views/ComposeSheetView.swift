@@ -19,6 +19,7 @@ private struct AttachedFileItem: Identifiable, Sendable {
     let filename: String
     let sizeBytes: Int
     let payload: CennadAPIClient.OutboundAttachmentPayload
+    let draftAttachment: DraftAttachment?
 }
 
 /// Apple Mail-style borderless message composer.
@@ -299,6 +300,7 @@ public struct ComposeMessageView: View {
                                     .foregroundStyle(.secondary)
                                 Button {
                                     attachedFiles.removeAll { $0.id == file.id }
+                                    scheduleAutoSaveDraft()
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.system(size: 12))
@@ -486,10 +488,32 @@ public struct ComposeMessageView: View {
             bodyText = initialDraft.bodyText
         } else if initialDraft.bodyText.isEmpty {
             bodyText = "\n\n\(rawSig)"
-        } else {
+        } else if initialDraft.bodyText.hasPrefix("\n") {
             bodyText = "\n\n\(rawSig)\(initialDraft.bodyText)"
+        } else {
+            bodyText = "\(initialDraft.bodyText)\n\n\(rawSig)"
         }
         activeSignatureApplied = rawSig
+
+        var hydratedAttachments: [AttachedFileItem] = []
+        for att in initialDraft.attachments {
+            let url = URL(fileURLWithPath: att.localPath)
+            guard let data = try? Data(contentsOf: url) else { continue }
+            let payload = CennadAPIClient.OutboundAttachmentPayload(
+                filename: att.filename,
+                contentType: att.contentType,
+                data: data
+            )
+            hydratedAttachments.append(
+                AttachedFileItem(
+                    filename: att.filename,
+                    sizeBytes: data.count,
+                    payload: payload,
+                    draftAttachment: att
+                )
+            )
+        }
+        attachedFiles = hydratedAttachments
 
         DispatchQueue.main.async {
             if initialDraft.isReply && !initialDraft.toRecipients.isEmpty {
@@ -540,7 +564,8 @@ public struct ComposeMessageView: View {
             bodyText: bodyText,
             inReplyTo: initialDraft.inReplyTo,
             references: initialDraft.references,
-            isReply: initialDraft.isReply
+            isReply: initialDraft.isReply,
+            attachments: attachedFiles.compactMap(\.draftAttachment)
         )
     }
 
@@ -570,18 +595,34 @@ public struct ComposeMessageView: View {
     }
 
     private func attachURLs(_ urls: [URL]) {
+        var didAttach = false
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             if let data = try? Data(contentsOf: url) {
-                let name = url.lastPathComponent
+                let staged = try? engine.stageDraftAttachment(draftId: initialDraft.id, sourceURL: url)
+                let name = staged?.filename ?? url.lastPathComponent
+                let mime = staged?.contentType
+                    ?? UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+                    ?? "application/octet-stream"
                 let payload = CennadAPIClient.OutboundAttachmentPayload(
                     filename: name,
-                    contentType: "application/octet-stream",
+                    contentType: mime,
                     data: data
                 )
-                attachedFiles.append(AttachedFileItem(filename: name, sizeBytes: data.count, payload: payload))
+                attachedFiles.append(
+                    AttachedFileItem(
+                        filename: name,
+                        sizeBytes: data.count,
+                        payload: payload,
+                        draftAttachment: staged
+                    )
+                )
+                didAttach = true
             }
+        }
+        if didAttach {
+            scheduleAutoSaveDraft()
         }
     }
 

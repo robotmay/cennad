@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 #if canImport(PDFKit)
 import PDFKit
 #endif
@@ -25,17 +26,21 @@ public protocol MCPBackend: Sendable {
     func getMessageMetadata(id: String) async throws -> StoredMessage?
     func hydrateAndLoadMessage(id: String) async throws -> StoredMessage?
     func downloadAttachment(messageId: String, partId: String, filename: String) async throws -> Data
+    func createDraft(_ input: MCPDraftInput) async throws -> MCPCreatedDraftResult
     func requestApproval(_ request: MCPApprovalRequest) async -> MCPApprovalDecision
     func recordAudit(_ entry: MCPAuditEntry) async
 }
 
-/// Strictly read-only JSON-RPC 2.0 router exposing Cennad's 5 email search/read MCP tools.
+/// Read-only email search/reading + approval-gated draft creation JSON-RPC 2.0 router for Cennad MCP.
 public actor MCPRequestRouter {
     private let backend: any MCPBackend
     private let policy: MCPPolicyEngine
     private var clientName: String = "MCP Client"
 
     private static let maxExtractedAttachmentBytes = 102_400
+    private static let maxDraftAttachmentCount = 10
+    private static let maxDraftAttachmentFileBytes = 20 * 1024 * 1024
+    private static let maxDraftAttachmentTotalBytes = 25 * 1024 * 1024
 
     private static func formatISO(_ date: Date) -> String {
         let f = ISO8601DateFormatter()
@@ -55,7 +60,7 @@ public actor MCPRequestRouter {
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "query": ["type": "string", "description": "Optional search keywords, sender, or subject phrase."],
+                    "query": ["type": "string", "description": "Optional search keywords, sender, or subject phrase. Supports uppercase OR between terms (e.g. 'DHL OR FedEx')."],
                     "mailbox": ["type": "string", "description": "Optional mailbox filter (inbox, sent, archive, trash)."],
                     "category": ["type": "string", "description": "Optional category slug (e.g. personal, transactional, newsletters)."],
                     "after": ["type": "string", "description": "Optional ISO-8601 start date filter (inclusive)."],
@@ -141,6 +146,33 @@ public actor MCPRequestRouter {
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
+                "openWorldHint": false
+            ]
+        ],
+        [
+            "name": "create_draft",
+            "description": "Create a new draft email in Cennad with recipients, subject, plain-text body, and optional local file attachments. Saves a draft only and NEVER sends the email. Always requires explicit user approval in Cennad.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "to": ["type": "array", "items": ["type": "string"], "description": "Primary recipient email addresses (required, at least one)."],
+                    "cc": ["type": "array", "items": ["type": "string"], "description": "Optional CC recipient email addresses."],
+                    "bcc": ["type": "array", "items": ["type": "string"], "description": "Optional BCC recipient email addresses."],
+                    "subject": ["type": "string", "description": "Email subject line."],
+                    "body_text": ["type": "string", "description": "Plain-text email body."],
+                    "reply_to_message_id": ["type": "string", "description": "Optional Cennad message ID to thread this draft as a reply to."],
+                    "from_address": ["type": "string", "description": "Optional sender email/alias from your Cennad accounts."],
+                    "attachment_paths": ["type": "array", "items": ["type": "string"], "description": "Optional absolute or ~-prefixed local file paths to attach (max 10 files, 20 MB each, 25 MB total). Sensitive credential files are blocked."],
+                    "open_in_composer": ["type": "boolean", "description": "Open the saved draft in Cennad's Compose window after approval (default true)."],
+                    "reason": ["type": "string", "description": "Clear user-facing explanation of why this draft is being created."]
+                ],
+                "required": ["to", "subject", "body_text", "reason"],
+                "additionalProperties": false
+            ],
+            "annotations": [
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
                 "openWorldHint": false
             ]
         ]
@@ -234,10 +266,12 @@ public actor MCPRequestRouter {
             return await handleReadEmail(args: args, settings: settings)
         case "read_attachment":
             return await handleReadAttachment(args: args, settings: settings)
+        case "create_draft":
+            return await handleCreateDraft(args: args, settings: settings)
         default:
             await recordAudit(tool: name, summary: "Unknown tool", outcome: "error", reason: nil)
             return mcpTextResult(
-                payload: ["error": "Unknown tool: \(name). Cennad MCP is strictly read-only."],
+                payload: ["error": "Unknown tool: \(name). Sending, deleting, and moving mail are disabled in Cennad MCP."],
                 isError: true
             )
         }
@@ -326,21 +360,28 @@ public actor MCPRequestRouter {
                q.count >= 2,
                results.count < limit {
                 let remoteMailbox = mailbox?.isEmpty == false ? mailbox! : "all"
-                if let remoteHits = try? await backend.searchRemote(
-                    query: q,
-                    mailbox: remoteMailbox,
-                    limit: limit,
-                    excludedCategories: excluded
-                ) {
-                    var seen = Set(results.map(\.id))
-                    for item in remoteHits where seen.insert(item.id).inserted {
-                        if let category, !category.isEmpty, item.categorySlug.lowercased() != category {
-                            continue
+                let clauses = MailStore.splitSearchORClauses(q, maxClauses: 5)
+                var seen = Set(results.map(\.id))
+                var addedRemote = false
+                for clause in clauses where clause.count >= 2 && results.count < limit {
+                    if let remoteHits = try? await backend.searchRemote(
+                        query: clause,
+                        mailbox: remoteMailbox,
+                        limit: limit,
+                        excludedCategories: excluded
+                    ) {
+                        for item in remoteHits where seen.insert(item.id).inserted {
+                            if let category, !category.isEmpty, item.categorySlug.lowercased() != category {
+                                continue
+                            }
+                            if let afterDate, item.receivedAt < afterDate { continue }
+                            if let beforeDate, item.receivedAt > beforeDate { continue }
+                            results.append(item)
+                            addedRemote = true
                         }
-                        if let afterDate, item.receivedAt < afterDate { continue }
-                        if let beforeDate, item.receivedAt > beforeDate { continue }
-                        results.append(item)
                     }
+                }
+                if addedRemote {
                     results.sort { $0.receivedAt > $1.receivedAt }
                     if results.count > limit {
                         results = Array(results.prefix(limit))
@@ -483,7 +524,7 @@ public actor MCPRequestRouter {
                 )
             }
             policy.recordGrant(decision, for: req)
-            outcomeLabel = decision == .approveOnce ? "approved_once" : "approved_\(decision.rawValue)"
+            outcomeLabel = Self.outcomeLabel(for: decision)
         }
 
         do {
@@ -612,7 +653,7 @@ public actor MCPRequestRouter {
                 return mcpTextResult(payload: ["error": "User denied reading this attachment in Cennad."], isError: true)
             }
             policy.recordGrant(decision, for: req)
-            outcomeLabel = decision == .approveOnce ? "approved_once" : "approved_\(decision.rawValue)"
+            outcomeLabel = Self.outcomeLabel(for: decision)
         }
 
         do {
@@ -645,6 +686,286 @@ public actor MCPRequestRouter {
             await recordAudit(tool: "read_attachment", summary: "Attachment read failed: \(error.localizedDescription)", outcome: "error", reason: reason)
             return mcpTextResult(payload: ["error": error.localizedDescription], isError: true)
         }
+    }
+
+    private func handleCreateDraft(args: [String: Any], settings: MCPSettings) async -> [String: Any] {
+        _ = settings
+        let reason = (args["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !reason.isEmpty else {
+            return mcpTextResult(payload: ["error": "reason is required"], isError: true)
+        }
+
+        guard let rawSubject = args["subject"] as? String else {
+            return mcpTextResult(payload: ["error": "subject is required"], isError: true)
+        }
+        guard !rawSubject.contains("\r") && !rawSubject.contains("\n") else {
+            return mcpTextResult(payload: ["error": "subject must not contain newline characters"], isError: true)
+        }
+        let subject = rawSubject.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard let bodyText = args["body_text"] as? String else {
+            return mcpTextResult(payload: ["error": "body_text is required"], isError: true)
+        }
+
+        let to: [String]
+        let cc: [String]
+        let bcc: [String]
+        do {
+            to = try Self.validateEmailList(args["to"], fieldName: "to", required: true)
+            cc = try Self.validateEmailList(args["cc"], fieldName: "cc", required: false)
+            bcc = try Self.validateEmailList(args["bcc"], fieldName: "bcc", required: false)
+        } catch {
+            return mcpTextResult(payload: ["error": error.localizedDescription], isError: true)
+        }
+
+        let fromAddressRaw = (args["from_address"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fromAddress: String?
+        if let raw = fromAddressRaw, !raw.isEmpty {
+            guard Self.isValidEmailAddress(raw) else {
+                return mcpTextResult(payload: ["error": "Invalid from_address '\(raw)'"], isError: true)
+            }
+            fromAddress = raw
+        } else {
+            fromAddress = nil
+        }
+
+        let replyToRaw = (args["reply_to_message_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replyToMessageId = (replyToRaw?.isEmpty == false) ? replyToRaw : nil
+        let openInComposer = (args["open_in_composer"] as? Bool) ?? true
+
+        let attachmentPreviews: [MCPDraftAttachmentPreview]
+        let resolvedPaths: [String]
+        do {
+            let rawPaths: [String]
+            if let rawAny = args["attachment_paths"] {
+                guard let arr = rawAny as? [String] else {
+                    return mcpTextResult(payload: ["error": "attachment_paths must be an array of file paths"], isError: true)
+                }
+                rawPaths = arr
+            } else {
+                rawPaths = []
+            }
+            let validated = try Self.validateAttachmentPaths(rawPaths)
+            attachmentPreviews = validated.previews
+            resolvedPaths = validated.resolvedPaths
+        } catch {
+            await recordAudit(
+                tool: "create_draft",
+                summary: "Blocked draft \"\(subject)\": \(error.localizedDescription)",
+                outcome: "error",
+                reason: reason
+            )
+            return mcpTextResult(payload: ["error": error.localizedDescription], isError: true)
+        }
+
+        let trimmedBodyPreview = String(bodyText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(600))
+        let req = MCPApprovalRequest(
+            kind: .createDraft,
+            clientName: clientName,
+            reason: reason,
+            messageId: replyToMessageId,
+            subject: subject,
+            draftFromAddress: fromAddress,
+            draftToRecipients: to,
+            draftCcRecipients: cc,
+            draftBccRecipients: bcc,
+            draftBodyPreview: trimmedBodyPreview,
+            draftAttachments: attachmentPreviews
+        )
+
+        // Draft creation always prompts explicitly — never cached under temporary grants.
+        let decision = await backend.requestApproval(req)
+        if decision == .deny {
+            await recordAudit(
+                tool: "create_draft",
+                summary: "Denied draft \"\(subject)\" to \(to.joined(separator: ", "))",
+                outcome: "denied",
+                reason: reason
+            )
+            return mcpTextResult(
+                payload: ["error": "User denied creating this draft in Cennad."],
+                isError: true
+            )
+        }
+
+        let input = MCPDraftInput(
+            to: to,
+            cc: cc,
+            bcc: bcc,
+            subject: subject,
+            bodyText: bodyText,
+            fromAddress: fromAddress,
+            replyToMessageId: replyToMessageId,
+            attachmentPaths: resolvedPaths,
+            openInComposer: openInComposer
+        )
+
+        do {
+            let created = try await backend.createDraft(input)
+            await recordAudit(
+                tool: "create_draft",
+                summary: "Created draft \"\(created.subject)\" to \(created.to.joined(separator: ", ")) (\(created.attachments.count) attachment(s))",
+                outcome: "draft_created",
+                reason: reason
+            )
+            let attPayload: [[String: Any]] = created.attachments.map { att in
+                [
+                    "filename": att.filename,
+                    "content_type": att.contentType,
+                    "size_bytes": att.sizeBytes
+                ]
+            }
+            return mcpTextResult(
+                payload: [
+                    "draft_id": created.draftId,
+                    "status": "draft_saved",
+                    "sent": false,
+                    "opened_in_composer": created.openedInComposer,
+                    "from_address": created.fromAddress ?? "",
+                    "to": created.to,
+                    "cc": created.cc,
+                    "bcc": created.bcc,
+                    "subject": created.subject,
+                    "attachments": attPayload
+                ],
+                isError: false
+            )
+        } catch {
+            await recordAudit(
+                tool: "create_draft",
+                summary: "Draft creation failed: \(error.localizedDescription)",
+                outcome: "error",
+                reason: reason
+            )
+            return mcpTextResult(payload: ["error": error.localizedDescription], isError: true)
+        }
+    }
+
+    private static func outcomeLabel(for decision: MCPApprovalDecision) -> String {
+        switch decision {
+        case .approveOnce: return "approved_once"
+        case .approveThread: return "approved_thread"
+        case .approveSender15m: return "approved_sender_15m"
+        case .deny: return "denied"
+        }
+    }
+
+    private static func isValidEmailAddress(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("\r"),
+              !trimmed.contains("\n"),
+              let atIdx = trimmed.firstIndex(of: "@") else {
+            return false
+        }
+        let local = trimmed[..<atIdx]
+        let domain = trimmed[trimmed.index(after: atIdx)...]
+        return !local.isEmpty && !domain.isEmpty && domain.contains(".")
+    }
+
+    private static func validateEmailList(_ raw: Any?, fieldName: String, required: Bool) throws -> [String] {
+        guard let raw else {
+            if required {
+                throw NSError(domain: "CennadMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "\(fieldName) is required and must be a non-empty array of email addresses."])
+            }
+            return []
+        }
+        guard let arr = raw as? [String] else {
+            throw NSError(domain: "CennadMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "\(fieldName) must be an array of email addresses."])
+        }
+        var cleaned: [String] = []
+        for item in arr {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isValidEmailAddress(trimmed) else {
+                throw NSError(domain: "CennadMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid email address in '\(fieldName)': \(item)"])
+            }
+            cleaned.append(trimmed)
+        }
+        if required && cleaned.isEmpty {
+            throw NSError(domain: "CennadMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "\(fieldName) must contain at least one recipient email address."])
+        }
+        return cleaned
+    }
+
+    private static func validateAttachmentPaths(_ rawPaths: [String]) throws -> (previews: [MCPDraftAttachmentPreview], resolvedPaths: [String]) {
+        guard rawPaths.count <= maxDraftAttachmentCount else {
+            throw NSError(domain: "CennadMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "Too many attachments (maximum \(maxDraftAttachmentCount) files)."])
+        }
+
+        let blockedDirRoots: [String] = [
+            "~/.ssh", "~/.gnupg", "~/.aws", "~/.gemini", "~/.kube", "~/Library/Keychains",
+            "/etc", "/private/etc", "/System"
+        ].map { raw in
+            let expanded = (raw as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
+        }
+
+        let blockedFilenames: Set<String> = [
+            ".env", ".netrc", ".npmrc",
+            "id_rsa", "id_ed25519", "id_ecdsa",
+            "cennad_cache.sqlite", "cennad_cache.sqlite-wal", "cennad_cache.sqlite-shm"
+        ]
+
+        let fm = FileManager.default
+        var previews: [MCPDraftAttachmentPreview] = []
+        var resolvedPaths: [String] = []
+        var totalBytes = 0
+
+        for rawPath in rawPaths {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.contains("\0") else {
+                throw NSError(domain: "CennadMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "Attachment path must be non-empty."])
+            }
+
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            let resolvedURL = URL(fileURLWithPath: expanded).resolvingSymlinksInPath()
+            let resolved = resolvedURL.path
+
+            for root in blockedDirRoots {
+                if resolved == root || resolved.hasPrefix(root + "/") {
+                    throw NSError(domain: "CennadMCP", code: 403, userInfo: [NSLocalizedDescriptionKey: "Refusing to attach sensitive path: \(trimmed)"])
+                }
+            }
+
+            let filename = resolvedURL.lastPathComponent
+            let lowerFilename = filename.lowercased()
+            if blockedFilenames.contains(lowerFilename) || lowerFilename.hasPrefix(".env.") {
+                throw NSError(domain: "CennadMCP", code: 403, userInfo: [NSLocalizedDescriptionKey: "Refusing to attach sensitive file '\(filename)'."])
+            }
+
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: resolved, isDirectory: &isDir), !isDir.boolValue else {
+                throw NSError(domain: "CennadMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "Attachment file not found or is a directory: \(trimmed)"])
+            }
+
+            let values = try resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true else {
+                throw NSError(domain: "CennadMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "Attachment must be a regular file: \(trimmed)"])
+            }
+            guard fm.isReadableFile(atPath: resolved) else {
+                throw NSError(domain: "CennadMCP", code: 403, userInfo: [NSLocalizedDescriptionKey: "Attachment file is not readable: \(trimmed)"])
+            }
+
+            let size = values.fileSize ?? 0
+            guard size <= maxDraftAttachmentFileBytes else {
+                throw NSError(domain: "CennadMCP", code: 413, userInfo: [NSLocalizedDescriptionKey: "Attachment '\(filename)' exceeds the 20 MB per-file limit."])
+            }
+            totalBytes += size
+            guard totalBytes <= maxDraftAttachmentTotalBytes else {
+                throw NSError(domain: "CennadMCP", code: 413, userInfo: [NSLocalizedDescriptionKey: "Total attachment size exceeds the 25 MB draft limit."])
+            }
+
+            let contentType = UTType(filenameExtension: resolvedURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            previews.append(MCPDraftAttachmentPreview(
+                filename: filename,
+                path: resolved,
+                contentType: contentType,
+                sizeBytes: size
+            ))
+            resolvedPaths.append(resolved)
+        }
+
+        return (previews, resolvedPaths)
     }
 
     private func recordAudit(tool: String, summary: String, outcome: String, reason: String?) async {

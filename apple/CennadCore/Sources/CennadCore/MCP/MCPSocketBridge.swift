@@ -231,6 +231,9 @@ private final class OfflineMCPLocalStubBackend: MCPBackend, @unchecked Sendable 
     func getMessageMetadata(id: String) async throws -> StoredMessage? { nil }
     func hydrateAndLoadMessage(id: String) async throws -> StoredMessage? { nil }
     func downloadAttachment(messageId: String, partId: String, filename: String) async throws -> Data { Data() }
+    func createDraft(_ input: MCPDraftInput) async throws -> MCPCreatedDraftResult {
+        throw NSError(domain: "CennadMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "Cennad is not currently running."])
+    }
     func requestApproval(_ request: MCPApprovalRequest) async -> MCPApprovalDecision { .deny }
     func recordAudit(_ entry: MCPAuditEntry) async {}
 }

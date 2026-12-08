@@ -130,6 +130,7 @@ public final class SyncEngine {
     public var mcpPendingApproval: MCPApprovalRequest? = nil
     public var mcpActiveGrantCount: Int = 0
     public var mcpServerRunning: Bool = false
+    public var mcpDraftToOpen: ComposeDraft? = nil
 
     /// Off-main-thread attachment byte cache (`@ObservationIgnored` so background attachment downloads
     /// never trigger global `@Observable` UI re-renders or block `@MainActor`).
@@ -2462,6 +2463,10 @@ public final class SyncEngine {
         }
     }
 
+    public func stageDraftAttachment(draftId: UUID, sourceURL: URL) throws -> DraftAttachment {
+        try store.stageDraftAttachment(draftId: draftId, sourceURL: sourceURL)
+    }
+
     public func saveDraft(_ draft: ComposeDraft) {
         guard let token = currentToken, let client = try? makeClient() else {
             try? store.saveLocalDraft(draft, queueOffline: true)
@@ -3370,6 +3375,80 @@ public extension SyncEngine {
         }
         return out
     }
+
+    internal func mcpCreateDraft(_ input: MCPDraftInput) throws -> MCPCreatedDraftResult {
+        let replyMsg: StoredMessage? = input.replyToMessageId.flatMap { try? store.getMessage(id: $0) }
+
+        let resolvedAccountId: String?
+        let resolvedIdentity: MailIdentity?
+        if let rawFrom = input.fromAddress?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawFrom.isEmpty,
+           let match = accounts.lazy.compactMap({ acc in
+               acc.effectiveIdentities.first(where: { $0.email.lowercased() == rawFrom }).map { (acc.id, $0) }
+           }).first {
+            resolvedAccountId = match.0
+            resolvedIdentity = match.1
+        } else if let replyMsg, let replyResolved = ComposeDraft.resolveReplySender(for: replyMsg, accounts: accounts) {
+            resolvedAccountId = replyResolved.accountId
+            resolvedIdentity = replyResolved.identity
+        } else if let def = defaultSenderAccountAndIdentity {
+            resolvedAccountId = def.account.id
+            resolvedIdentity = def.identity
+        } else {
+            resolvedAccountId = replyMsg?.accountId
+            resolvedIdentity = nil
+        }
+
+        let draftId = UUID()
+        var stagedAttachments: [DraftAttachment] = []
+        do {
+            for path in input.attachmentPaths {
+                let att = try store.stageDraftAttachment(draftId: draftId, sourceURL: URL(fileURLWithPath: path))
+                stagedAttachments.append(att)
+            }
+        } catch {
+            store.cleanupDraftAttachments(draftId: draftId)
+            throw error
+        }
+
+        let effectiveIdentityId: String? = {
+            guard let id = resolvedIdentity?.id else { return nil }
+            return id.hasPrefix("login-") ? nil : id
+        }()
+
+        let draft = ComposeDraft(
+            id: draftId,
+            accountId: resolvedAccountId,
+            identityId: effectiveIdentityId,
+            fromAddress: resolvedIdentity?.email ?? input.fromAddress,
+            fromName: resolvedIdentity?.displayName,
+            toRecipients: input.to,
+            ccRecipients: input.cc,
+            bccRecipients: input.bcc,
+            subject: input.subject,
+            bodyText: input.bodyText,
+            inReplyTo: replyMsg?.threadKey,
+            references: replyMsg?.threadKey.map { [$0] } ?? [],
+            isReply: replyMsg != nil,
+            attachments: stagedAttachments
+        )
+
+        saveDraft(draft)
+        if input.openInComposer {
+            mcpDraftToOpen = draft
+        }
+
+        return MCPCreatedDraftResult(
+            draftId: draftId.uuidString.lowercased(),
+            fromAddress: draft.fromAddress,
+            to: draft.toRecipients,
+            cc: draft.ccRecipients,
+            bcc: draft.bccRecipients,
+            subject: draft.subject,
+            attachments: stagedAttachments,
+            openedInComposer: input.openInComposer
+        )
+    }
 }
 
 private final class SyncEngineMCPBackend: MCPBackend, @unchecked Sendable {
@@ -3455,6 +3534,13 @@ private final class SyncEngineMCPBackend: MCPBackend, @unchecked Sendable {
             throw CennadAPIError.unauthorized
         }
         return try await engine.downloadAttachment(messageId: messageId, partId: partId, filename: filename)
+    }
+
+    func createDraft(_ input: MCPDraftInput) async throws -> MCPCreatedDraftResult {
+        try await MainActor.run {
+            guard let engine else { throw CennadAPIError.unauthorized }
+            return try engine.mcpCreateDraft(input)
+        }
     }
 
     func requestApproval(_ request: MCPApprovalRequest) async -> MCPApprovalDecision {

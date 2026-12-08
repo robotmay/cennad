@@ -1370,6 +1370,28 @@ public struct ResolvedSenderIdentity: Sendable, Equatable {
     }
 }
 
+public struct DraftAttachment: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var filename: String
+    public var contentType: String
+    public var localPath: String
+    public var sizeBytes: Int
+
+    public init(
+        id: UUID = UUID(),
+        filename: String,
+        contentType: String,
+        localPath: String,
+        sizeBytes: Int
+    ) {
+        self.id = id
+        self.filename = filename
+        self.contentType = contentType
+        self.localPath = localPath
+        self.sizeBytes = sizeBytes
+    }
+}
+
 public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
     public var id: UUID
     public var accountId: String?
@@ -1384,7 +1406,15 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
     public var inReplyTo: String?
     public var references: [String]
     public var isReply: Bool
+    public var attachments: [DraftAttachment]
     public var updatedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id, accountId, identityId, fromAddress, fromName
+        case toRecipients, ccRecipients, bccRecipients
+        case subject, bodyText, inReplyTo, references, isReply
+        case attachments, updatedAt
+    }
 
     public init(
         id: UUID = UUID(),
@@ -1400,6 +1430,7 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
         inReplyTo: String? = nil,
         references: [String] = [],
         isReply: Bool = false,
+        attachments: [DraftAttachment] = [],
         updatedAt: Date? = nil
     ) {
         self.id = id
@@ -1415,7 +1446,27 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
         self.inReplyTo = inReplyTo
         self.references = references
         self.isReply = isReply
+        self.attachments = attachments
         self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.accountId = try c.decodeIfPresent(String.self, forKey: .accountId)
+        self.identityId = try c.decodeIfPresent(String.self, forKey: .identityId)
+        self.fromAddress = try c.decodeIfPresent(String.self, forKey: .fromAddress)
+        self.fromName = try c.decodeIfPresent(String.self, forKey: .fromName)
+        self.toRecipients = (try c.decodeIfPresent([String].self, forKey: .toRecipients)) ?? []
+        self.ccRecipients = (try c.decodeIfPresent([String].self, forKey: .ccRecipients)) ?? []
+        self.bccRecipients = (try c.decodeIfPresent([String].self, forKey: .bccRecipients)) ?? []
+        self.subject = (try c.decodeIfPresent(String.self, forKey: .subject)) ?? ""
+        self.bodyText = (try c.decodeIfPresent(String.self, forKey: .bodyText)) ?? ""
+        self.inReplyTo = try c.decodeIfPresent(String.self, forKey: .inReplyTo)
+        self.references = (try c.decodeIfPresent([String].self, forKey: .references)) ?? []
+        self.isReply = (try c.decodeIfPresent(Bool.self, forKey: .isReply)) ?? false
+        self.attachments = (try c.decodeIfPresent([DraftAttachment].self, forKey: .attachments)) ?? []
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
     public static func stripSubaddress(_ email: String) -> String {
@@ -1653,7 +1704,7 @@ public struct ComposeDraft: Codable, Hashable, Sendable, Identifiable {
         let trimmedBody = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSig = signature.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasBody = !trimmedBody.isEmpty && (trimmedSig.isEmpty || trimmedBody != trimmedSig)
-        return hasRcpts || hasSubj || hasBody
+        return hasRcpts || hasSubj || hasBody || !attachments.isEmpty
     }
 
     public var isMeaningfullyNonEmpty: Bool {

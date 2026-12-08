@@ -1022,11 +1022,30 @@ private struct MCPAccessSettingsPane: View {
         "allowed": .green,
         "approved_once": .blue,
         "approved_by_grant": .teal,
+        "approved_thread": .teal,
         "approved_approveThread": .teal,
+        "approved_sender_15m": .teal,
         "approved_approveSender15m": .teal,
+        "draft_created": .indigo,
         "denied": .red,
         "excluded": .orange,
-        "disabled": .secondary
+        "disabled": .secondary,
+        "error": .red
+    ]
+
+    private static let outcomeLabelMap: [String: String] = [
+        "allowed": "Allowed",
+        "approved_once": "Approved Once",
+        "approved_by_grant": "Approved (Grant)",
+        "approved_thread": "Approved (Thread)",
+        "approved_approveThread": "Approved (Thread)",
+        "approved_sender_15m": "Approved (Sender 15m)",
+        "approved_approveSender15m": "Approved (Sender 15m)",
+        "draft_created": "Draft Created",
+        "denied": "Denied",
+        "excluded": "Excluded",
+        "disabled": "Disabled",
+        "error": "Error"
     ]
 
     var body: some View {
@@ -1071,9 +1090,9 @@ private struct MCPAccessSettingsPane: View {
                     }
                 }
             } header: {
-                Text("Read-Only Agent Access")
+                Text("AI Assistant Access")
             } footer: {
-                Text("MCP tools are strictly read-only (no sending, deleting, or moving mail). Email bodies stay locked until you approve in Cennad.")
+                Text("MCP tools can search metadata, read approved emails/attachments, and create approved drafts. Sending, deleting, or moving mail is strictly disabled.")
             }
 
             Section {
@@ -1148,7 +1167,7 @@ private struct MCPAccessSettingsPane: View {
                             HStack(spacing: 6) {
                                 Text(entry.toolName)
                                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                Text(entry.outcome)
+                                Text(Self.outcomeLabelMap[entry.outcome] ?? entry.outcome)
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(Self.outcomeColorMap[entry.outcome] ?? .secondary)
                                     .padding(.horizontal, 6)

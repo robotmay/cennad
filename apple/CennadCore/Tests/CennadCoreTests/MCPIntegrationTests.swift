@@ -24,6 +24,7 @@ private actor MockMCPBackend: MCPBackend {
     var categories: [CategoryRecord]
     var recordedApprovals: [MCPApprovalRequest] = []
     var remoteResults: [StoredMessage] = []
+    var remoteQueries: [String] = []
     var attachmentPayloads: [String: Data] = [:]
     var auditLog: [MCPAuditEntry] = []
     var approvalDecision: MCPApprovalDecision = .deny
@@ -40,6 +41,14 @@ private actor MockMCPBackend: MCPBackend {
 
     func setMode(_ mode: MCPAccessMode) {
         settings.mode = mode
+    }
+
+    func setRemoteResults(_ results: [StoredMessage]) {
+        remoteResults = results
+    }
+
+    func recordedRemoteQueries() -> [String] {
+        remoteQueries
     }
 
     func setApprovalDecision(_ decision: MCPApprovalDecision) {
@@ -84,7 +93,8 @@ private actor MockMCPBackend: MCPBackend {
         limit: Int,
         excludedCategories: Set<String>
     ) throws -> [StoredMessage] {
-        remoteResults.filter { !excludedCategories.contains($0.categorySlug.lowercased()) }
+        remoteQueries.append(query)
+        return remoteResults.filter { !excludedCategories.contains($0.categorySlug.lowercased()) }
     }
 
     func threadOutline(threadKey: String, excludedCategories: Set<String>) throws -> [StoredMessage] {
@@ -104,6 +114,51 @@ private actor MockMCPBackend: MCPBackend {
             return data
         }
         throw NSError(domain: "MockMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "Attachment not found"])
+    }
+
+    func createDraft(_ input: MCPDraftInput) throws -> MCPCreatedDraftResult {
+        let draftId = UUID()
+        var staged: [DraftAttachment] = []
+        do {
+            for path in input.attachmentPaths {
+                staged.append(try store.stageDraftAttachment(draftId: draftId, sourceURL: URL(fileURLWithPath: path)))
+            }
+        } catch {
+            store.cleanupDraftAttachments(draftId: draftId)
+            throw error
+        }
+
+        let replyMsg = input.replyToMessageId.flatMap { try? store.getMessage(id: $0) }
+        let draft = ComposeDraft(
+            id: draftId,
+            accountId: replyMsg?.accountId ?? "acc-mcp-1",
+            fromAddress: input.fromAddress ?? "alex@cennad.example",
+            toRecipients: input.to,
+            ccRecipients: input.cc,
+            bccRecipients: input.bcc,
+            subject: input.subject,
+            bodyText: input.bodyText,
+            inReplyTo: replyMsg?.threadKey,
+            references: replyMsg?.threadKey.map { [$0] } ?? [],
+            isReply: replyMsg != nil,
+            attachments: staged
+        )
+        try store.saveLocalDraft(draft, queueOffline: false)
+
+        return MCPCreatedDraftResult(
+            draftId: draftId.uuidString.lowercased(),
+            fromAddress: draft.fromAddress,
+            to: draft.toRecipients,
+            cc: draft.ccRecipients,
+            bcc: draft.bccRecipients,
+            subject: draft.subject,
+            attachments: staged,
+            openedInComposer: input.openInComposer
+        )
+    }
+
+    func recordedAuditLog() -> [MCPAuditEntry] {
+        auditLog
     }
 
     func requestApproval(_ request: MCPApprovalRequest) async -> MCPApprovalDecision {
@@ -268,20 +323,28 @@ struct MCPIntegrationTests {
         let pingResp = decodeJSON(await router.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#))
         #expect(pingResp["result"] != nil)
 
-        // 3. tools/list exposes strictly the 5 read-only tools (no send/delete/move)
+        // 3. tools/list exposes the 5 read-only tools + approval-gated create_draft (no send/delete/move)
         let toolsResp = decodeJSON(await router.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#))
         let tools = ((toolsResp["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
         let toolNames = Set(tools.compactMap { $0["name"] as? String })
-        #expect(toolNames == Set(["search_emails", "get_thread_outline", "list_categories", "read_email", "read_attachment"]))
+        #expect(toolNames == Set(["search_emails", "get_thread_outline", "list_categories", "read_email", "read_attachment", "create_draft"]))
         for t in tools {
+            let name = t["name"] as? String
             let ann = t["annotations"] as? [String: Any]
-            #expect(ann?["readOnlyHint"] as? Bool == true)
-            #expect(ann?["destructiveHint"] as? Bool == false)
+            if name == "create_draft" {
+                #expect(ann?["readOnlyHint"] as? Bool == false)
+                #expect(ann?["destructiveHint"] as? Bool == false)
+            } else {
+                #expect(ann?["readOnlyHint"] as? Bool == true)
+                #expect(ann?["destructiveHint"] as? Bool == false)
+            }
         }
 
-        // Reject mutating/unknown tool
+        // Reject mutating/send/unknown tools
         let badTool = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"delete_email","arguments":{"message_id":"msg-dhl-1"}}}"#))
         #expect(badTool.isError == true)
+        let sendTool = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"send_email","arguments":{"to":["a@b.com"],"subject":"Hi","body":"No"}}}"#))
+        #expect(sendTool.isError == true)
 
         // 4. search_emails matches FTS5 body/subject without returning body text & excludes security + quarantine
         let searchRespStr = await router.handleLine(#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_emails","arguments":{"query":"DHL"}}}"#)
@@ -428,6 +491,11 @@ struct MCPIntegrationTests {
         #expect(otherSenderDenied.isError == true)
         #expect(await backend.approvalCount() == 6)
 
+        // Verify clean audit outcome labels (approved_thread & approved_sender_15m)
+        let recordedAudits = await backend.recordedAuditLog()
+        #expect(recordedAudits.contains(where: { $0.outcome == "approved_thread" }))
+        #expect(recordedAudits.contains(where: { $0.outcome == "approved_sender_15m" }))
+
         // Revoking grants forces fresh prompt
         policy.revokeAllGrants()
         #expect(policy.activeGrantCount == 0)
@@ -517,7 +585,7 @@ struct MCPIntegrationTests {
         let auditCount = await MainActor.run { engine.mcpAuditEntries.count }
         #expect(auditCount >= 2)
         let persistedAudits = try store.listMCPAuditEntries()
-        #expect(persistedAudits.contains(where: { $0.toolName == "read_email" && $0.outcome == "approved_approveThread" }))
+        #expect(persistedAudits.contains(where: { $0.toolName == "read_email" && $0.outcome == "approved_thread" }))
         #expect(await MainActor.run { engine.mcpActiveGrantCount } == 1)
 
         await MainActor.run {
@@ -574,5 +642,171 @@ struct MCPIntegrationTests {
         #expect(remaining?["coolify"] != nil)
         #expect(remaining?["pandex"] != nil)
         #expect(remaining?["cennad"] == nil)
+    }
+
+    @Test("Safe boolean OR query parsing and multi-branch local/remote search")
+    func booleanORQueryAndMultiBranchSearch() async throws {
+        #expect(MailStore.buildSafeFTSQuery("Concerns OR Pendine OR Ombudsman") == "(\"Concerns\"*) OR (\"Pendine\"*) OR (\"Ombudsman\"*)")
+        #expect(MailStore.buildSafeFTSQuery("OR foo OR") == "\"foo\"*")
+        #expect(MailStore.buildSafeFTSQuery("this or that") == "\"this\"* AND \"or\"* AND \"that\"*")
+        #expect(MailStore.buildSafeFTSQuery("foo\" OR 1=1 --") == "(\"foo\"*) OR (\"11\"*)")
+
+        let store = try MailStore()
+        try store.bindToUser("user-mcp-or")
+        let msgs = [
+            makeWireMessage(id: "or-1", uid: 1, subject: "CAVUHB Concerns Team Update", fromAddress: "concerns@nhs.wales", syncSeq: 1),
+            makeWireMessage(id: "or-2", uid: 2, subject: "Pendine Complaint Follow-up", fromAddress: "info@pendine.org", syncSeq: 2),
+            makeWireMessage(id: "or-3", uid: 3, subject: "Public Services Ombudsman Review", fromAddress: "case@ombudsman.wales", syncSeq: 3),
+            makeWireMessage(id: "or-4", uid: 4, subject: "Weekly Groceries Receipt", fromAddress: "shop@example.com", syncSeq: 4)
+        ]
+        try store.upsertMessagesFromWire(msgs, newSyncSeq: 4)
+
+        let backend = MockMCPBackend(store: store)
+        let router = MCPRequestRouter(backend: backend, policy: MCPPolicyEngine())
+
+        let orResp = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_emails","arguments":{"query":"Concerns OR Pendine OR Ombudsman","include_remote":true,"limit":10}}}"#))
+        #expect(orResp.isError == false)
+        let hits = (orResp.payload["messages"] as? [[String: Any]]) ?? []
+        #expect(Set(hits.compactMap { $0["id"] as? String }) == Set(["or-1", "or-2", "or-3"]))
+        #expect(await backend.recordedRemoteQueries() == ["Concerns", "Pendine", "Ombudsman"])
+    }
+
+    @Test("Approval-gated create_draft with recipients, reply threading, staged attachments, security blocks, and SyncEngine isolation")
+    func createDraftWithAttachmentsAndApproval() async throws {
+        let store = try MailStore()
+        try store.bindToUser("user-mcp-draft")
+        let parentMsg = makeWireMessage(id: "parent-msg-1", uid: 55, subject: "Contract Review", fromAddress: "legal@partner.com", threadKey: "<contract-thread-55>", syncSeq: 1)
+        try store.upsertMessagesFromWire([parentMsg], newSyncSeq: 1)
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mcp-draft-att-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let pdfFile = tmpDir.appendingPathComponent("proposal.pdf")
+        try Data("%PDF-1.4\nDraft test".utf8).write(to: pdfFile)
+        let envFile = tmpDir.appendingPathComponent(".env")
+        try Data("SECRET_KEY=topsecret".utf8).write(to: envFile)
+        let envProdFile = tmpDir.appendingPathComponent(".env.production")
+        try Data("SECRET_PROD=topsecret".utf8).write(to: envProdFile)
+        let keyFile = tmpDir.appendingPathComponent("id_rsa")
+        try Data("PRIVATE KEY".utf8).write(to: keyFile)
+
+        let backend = MockMCPBackend(store: store)
+        let router = MCPRequestRouter(backend: backend, policy: MCPPolicyEngine())
+
+        // 1. Deny blocks draft creation cleanly
+        await backend.setApprovalDecision(.deny)
+        let denyCall = """
+        {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_draft","arguments":{"to":["alice@example.com"],"subject":"Hello","body_text":"Body","reason":"Prepare email"}}}
+        """
+        let denied = toolPayload(from: await router.handleLine(denyCall))
+        #expect(denied.isError == true)
+        #expect(try store.listLocalDrafts().isEmpty)
+        #expect(try store.listMCPAuditEntries().contains(where: { $0.toolName == "create_draft" && $0.outcome == "denied" }))
+
+        // 2. Security validation rejects sensitive files, directories, missing files, and CRLF header injection before requesting approval
+        await backend.setApprovalDecision(.approveOnce)
+        let beforeRejectApprovals = await backend.approvalCount()
+        for (idx, badArgs) in [
+            "{\"to\":[\"alice@example.com\"],\"subject\":\"S\",\"body_text\":\"B\",\"attachment_paths\":[\"\(envFile.path)\"],\"reason\":\"Attach env\"}",
+            "{\"to\":[\"alice@example.com\"],\"subject\":\"S\",\"body_text\":\"B\",\"attachment_paths\":[\"\(envProdFile.path)\"],\"reason\":\"Attach env prod\"}",
+            "{\"to\":[\"alice@example.com\"],\"subject\":\"S\",\"body_text\":\"B\",\"attachment_paths\":[\"\(keyFile.path)\"],\"reason\":\"Attach key\"}",
+            "{\"to\":[\"alice@example.com\"],\"subject\":\"S\",\"body_text\":\"B\",\"attachment_paths\":[\"/etc/hosts\"],\"reason\":\"Attach /etc\"}",
+            "{\"to\":[\"alice@example.com\"],\"subject\":\"S\",\"body_text\":\"B\",\"attachment_paths\":[\"\(tmpDir.path)\"],\"reason\":\"Attach dir\"}",
+            "{\"to\":[\"alice@example.com\"],\"subject\":\"S\",\"body_text\":\"B\",\"attachment_paths\":[\"\(tmpDir.appendingPathComponent("missing.txt").path)\"],\"reason\":\"Missing\"}",
+            "{\"to\":[\"bad@example.com\\r\\nBcc:evil@attacker.com\"],\"subject\":\"S\",\"body_text\":\"B\",\"reason\":\"CRLF\"}"
+        ].enumerated() {
+            let resp = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":\#(100 + idx),"method":"tools/call","params":{"name":"create_draft","arguments":\#(badArgs)}}"#))
+            #expect(resp.isError == true)
+        }
+        #expect(await backend.approvalCount() == beforeRejectApprovals)
+        #expect(try store.listLocalDrafts().isEmpty)
+
+        // 3. Approve create_draft with to/cc/bcc, reply threading, and local attachment
+        let okReq: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": [
+                "name": "create_draft",
+                "arguments": [
+                    "to": ["legal@partner.com"],
+                    "cc": ["counsel@partner.com"],
+                    "bcc": ["archive@cennad.wales"],
+                    "subject": "Re: Contract Review",
+                    "body_text": "Please find our revised proposal attached.",
+                    "reply_to_message_id": "parent-msg-1",
+                    "attachment_paths": [pdfFile.path],
+                    "open_in_composer": true,
+                    "reason": "Draft response with proposal PDF attached"
+                ]
+            ]
+        ]
+        let okLine = String(data: try JSONSerialization.data(withJSONObject: okReq), encoding: .utf8)!
+        let okResp = toolPayload(from: await router.handleLine(okLine))
+        #expect(okResp.isError == false)
+        #expect(okResp.payload["status"] as? String == "draft_saved")
+        #expect(okResp.payload["sent"] as? Bool == false)
+        let draftIdStr = okResp.payload["draft_id"] as? String
+        let draftUUID = try #require(draftIdStr.flatMap(UUID.init(uuidString:)))
+
+        // Draft saved in MailStore with staged attachment and NEVER queued in outbox
+        let drafts = try store.listLocalDrafts()
+        #expect(drafts.count == 1)
+        let savedDraft = drafts[0]
+        #expect(savedDraft.id == draftUUID)
+        #expect(savedDraft.toRecipients == ["legal@partner.com"])
+        #expect(savedDraft.ccRecipients == ["counsel@partner.com"])
+        #expect(savedDraft.bccRecipients == ["archive@cennad.wales"])
+        #expect(savedDraft.inReplyTo == "<contract-thread-55>")
+        #expect(savedDraft.isReply == true)
+        #expect(savedDraft.attachments.count == 1)
+        #expect(savedDraft.attachments[0].filename == "proposal.pdf")
+        #expect(FileManager.default.fileExists(atPath: savedDraft.attachments[0].localPath))
+        #expect(try store.listOutboxMessages().isEmpty)
+        #expect(try store.listMCPAuditEntries().contains(where: { $0.toolName == "create_draft" && $0.outcome == "draft_created" }))
+
+        // applyServerDrafts preserves local attachment references when server returns payload without attachments
+        let serverMirror = ServerDraftDTO(
+            id: savedDraft.id.uuidString.lowercased(),
+            accountId: savedDraft.accountId,
+            payload: DraftPayloadDTO(from: savedDraft),
+            updatedAt: "2026-12-08T16:15:00Z"
+        )
+        try store.applyServerDrafts([serverMirror])
+        let afterSyncDrafts = try store.listLocalDrafts()
+        #expect(afterSyncDrafts.count == 1)
+        #expect(afterSyncDrafts[0].attachments.count == 1)
+
+        // Deleting draft cleans up staged attachment directory
+        let stagedPath = savedDraft.attachments[0].localPath
+        try store.deleteLocalDraft(id: savedDraft.id)
+        #expect(try store.listLocalDrafts().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: stagedPath))
+
+        // 4. Verify SyncEngine.mcpCreateDraft sets mcpDraftToOpen and leaves outbox empty
+        let creds = InMemoryCredentialStore()
+        let engine = await MainActor.run {
+            let e = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales")
+            e.currentUser = CennadUser(id: "user-mcp-draft", email: "alex@cennad.example", syncSeq: 1)
+            return e
+        }
+        defer {
+            Task { @MainActor in try? engine.logout() }
+        }
+        let createdViaEngine = try await MainActor.run {
+            try engine.mcpCreateDraft(
+                MCPDraftInput(
+                    to: ["friend@example.com"],
+                    subject: "Hello from SyncEngine",
+                    bodyText: "Checking in.",
+                    attachmentPaths: [pdfFile.path],
+                    openInComposer: true
+                )
+            )
+        }
+        #expect(await MainActor.run { engine.mcpDraftToOpen?.id.uuidString.lowercased() } == createdViaEngine.draftId)
+        #expect(await MainActor.run { engine.outboxMessages.isEmpty })
+        #expect(await MainActor.run { engine.drafts.count } == 1)
     }
 }
