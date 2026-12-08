@@ -859,7 +859,7 @@ public struct MessageListRow: Equatable, Identifiable, Sendable {
     public let domainSubtitle: String?
     public let fromAddress: String
     public let fromDomain: String
-    public let cleanPreview: String
+    public var cleanPreview: String
     public var isUnread: Bool
     public var isFlagged: Bool
     public let priority: String

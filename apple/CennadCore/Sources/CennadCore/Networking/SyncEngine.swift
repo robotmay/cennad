@@ -54,6 +54,9 @@ public final class SyncEngine {
             } else if selectedMessageIds.isEmpty {
                 _singleSelectedId = nil
             }
+            if unreadPriorityRows.contains(where: { !$0.isUnread && !selectedMessageIds.contains($0.id) }) {
+                unreadPriorityRows.removeAll { !$0.isUnread && !selectedMessageIds.contains($0.id) }
+            }
         }
     }
     private var _singleSelectedId: String?
@@ -1964,11 +1967,14 @@ public final class SyncEngine {
 
     public func selectMailboxFilter(categorySlug: String?, priorityOnly: Bool) {
         let prevScope = selectedMailboxScope
+        let filterChanged = (selectedMailboxScope != .inbox || selectedCategorySlug != categorySlug || showPriorityOnly != priorityOnly)
         currentListLimit = listPageSize
         selectedMailboxScope = .inbox
         showPriorityOnly = priorityOnly
         selectedCategorySlug = categorySlug
-        selectedMessageIds = []
+        if filterChanged {
+            selectedMessageIds = []
+        }
         #if os(iOS)
         reloadMessageWindowOnly(refreshOtherSummaries: false)
         scheduleDeferredBucketWatermarkRefresh(markCurrentAsViewed: isMessageListVisible)
@@ -1992,11 +1998,14 @@ public final class SyncEngine {
 
     public func selectSpecialMailbox(_ scope: MailboxScope) {
         let prevScope = selectedMailboxScope
+        let scopeChanged = (selectedMailboxScope != scope)
         currentListLimit = listPageSize
         selectedMailboxScope = scope
         showPriorityOnly = false
         selectedCategorySlug = nil
-        selectedMessageIds = []
+        if scopeChanged {
+            selectedMessageIds = []
+        }
         reloadMessageWindowOnly()
 
         if scope != prevScope && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2922,13 +2931,33 @@ public final class SyncEngine {
         refreshOtherCategoriesNewSummaries(latestTimestamps: latestUnread)
     }
 
+    private static func sortSearchRows(_ rows: inout [MessageListRow]) {
+        rows.sort { lhs, rhs in
+            if lhs.receivedAt != rhs.receivedAt {
+                return lhs.receivedAt > rhs.receivedAt
+            }
+            if lhs.cleanPreview.isEmpty != rhs.cleanPreview.isEmpty {
+                return !lhs.cleanPreview.isEmpty
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
     private func reloadMessageWindowOnly(refreshOtherSummaries: Bool = true) {
         let limit = max(listPageSize, currentListLimit)
         let threaded = groupByThread
         let scope = selectedMailboxScope
         let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let newPriorityRows: [MessageListRow]
+        let newMessageRows: [MessageListRow]
+        let newHasMore: Bool
+
         if !trimmedSearch.isEmpty {
-            unreadPriorityRows = []
+            newPriorityRows = []
+            let freshRemoteRows: [MessageListRow] = serverSearchMatchedRows.isEmpty
+                ? []
+                : ((try? store.listMessageRows(matchingIds: serverSearchMatchedRows.map(\.id))) ?? serverSearchMatchedRows)
             if let page = try? store.searchMessageRowsPage(
                 query: trimmedSearch,
                 mailboxScope: scope,
@@ -2937,27 +2966,26 @@ public final class SyncEngine {
                 limit: limit
             ) {
                 var combined = page.rows
-                var seenIds = Set(combined.map(\.id))
-                for remoteRow in serverSearchMatchedRows where seenIds.insert(remoteRow.id).inserted {
+                var seenIds = Set(combined.flatMap(\.threadMessageIds))
+                for remoteRow in freshRemoteRows where seenIds.insert(remoteRow.id).inserted {
                     combined.append(remoteRow)
                 }
-                combined.sort { $0.receivedAt > $1.receivedAt }
-                messageRows = combined
-                hasMoreMessages = page.hasMore
+                Self.sortSearchRows(&combined)
+                if threaded {
+                    combined = MailStore.collapseIntoThreads(combined)
+                }
+                newMessageRows = combined
+                newHasMore = page.hasMore
             } else {
-                messageRows = serverSearchMatchedRows.sorted { $0.receivedAt > $1.receivedAt }
-                hasMoreMessages = false
+                var fallbackRows = freshRemoteRows
+                Self.sortSearchRows(&fallbackRows)
+                if threaded {
+                    fallbackRows = MailStore.collapseIntoThreads(fallbackRows)
+                }
+                newMessageRows = fallbackRows
+                newHasMore = false
             }
         } else {
-            if scope == .inbox && !showPriorityOnly && selectedCategorySlug != "quarantine" {
-                unreadPriorityRows = (try? store.listUnreadPriorityRows(
-                    categorySlug: selectedCategorySlug,
-                    groupByThread: threaded
-                )) ?? []
-            } else {
-                unreadPriorityRows = []
-            }
-
             if let page = try? store.listMessageRowsPage(
                 mailboxScope: scope,
                 categorySlug: selectedCategorySlug,
@@ -2965,12 +2993,62 @@ public final class SyncEngine {
                 groupByThread: threaded,
                 limit: limit
             ) {
-                messageRows = page.rows
-                hasMoreMessages = page.hasMore
+                newMessageRows = page.rows
+                newHasMore = page.hasMore
             } else {
-                messageRows = []
-                hasMoreMessages = false
+                newMessageRows = []
+                newHasMore = false
             }
+
+            if scope == .inbox && !showPriorityOnly && selectedCategorySlug != "quarantine" {
+                var freshPriority = (try? store.listUnreadPriorityRows(
+                    categorySlug: selectedCategorySlug,
+                    groupByThread: threaded
+                )) ?? []
+                let freshIds = Set(freshPriority.map(\.id))
+                let newMessageRowsById = Dictionary(
+                    newMessageRows.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                for prevRow in unreadPriorityRows where selectedMessageIds.contains(prevRow.id) && !freshIds.contains(prevRow.id) {
+                    if let updatedRow = newMessageRowsById[prevRow.id] {
+                        freshPriority.append(updatedRow)
+                    }
+                }
+                newPriorityRows = freshPriority
+            } else {
+                newPriorityRows = []
+            }
+        }
+
+        if !selectedMessageIds.isEmpty {
+            let visibleRows = newPriorityRows + newMessageRows
+            let topLevelIds = Set(visibleRows.map(\.id))
+            var reconciled: Set<String> = []
+            var remapped = false
+            for id in selectedMessageIds {
+                if topLevelIds.contains(id) {
+                    reconciled.insert(id)
+                } else if let head = visibleRows.first(where: { $0.threadMessageIds.contains(id) }) {
+                    reconciled.insert(head.id)
+                    remapped = true
+                } else {
+                    reconciled.insert(id)
+                }
+            }
+            if remapped && reconciled != selectedMessageIds {
+                selectedMessageIds = reconciled
+            }
+        }
+
+        if unreadPriorityRows != newPriorityRows {
+            unreadPriorityRows = newPriorityRows
+        }
+        if messageRows != newMessageRows {
+            messageRows = newMessageRows
+        }
+        if hasMoreMessages != newHasMore {
+            hasMoreMessages = newHasMore
         }
         if refreshOtherSummaries {
             refreshOtherCategoriesNewSummaries()

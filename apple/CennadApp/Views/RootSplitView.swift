@@ -39,16 +39,6 @@ public struct RootSplitView: View {
         self.engine = engine
     }
 
-    private var destinationBinding: Binding<SidebarDestination?> {
-        Binding(
-            get: { destination },
-            set: { newDest in
-                destination = newDest
-                applyDestinationFilter(newDest)
-            }
-        )
-    }
-
     private func applyDestinationFilter(_ newDest: SidebarDestination?) {
         switch newDest {
         case .priority:
@@ -87,12 +77,12 @@ public struct RootSplitView: View {
                 NavigationSplitView {
                     SidebarView(
                         engine: engine,
-                        selection: destinationBinding,
+                        selection: $destination,
                         showingAddAccount: $showingAddAccount,
                         editingAccount: $editingAccount,
                         onAddCategory: {
                             studioSelection = .newCategory
-                            destinationBinding.wrappedValue = .triageStudio
+                            destination = .triageStudio
                         },
                         onComposeNew: {
                             let def = engine.defaultSenderAccountAndIdentity
@@ -128,7 +118,7 @@ public struct RootSplitView: View {
                             onCompose: { draft in triggerCompose(draft) },
                             onReclassify: { msg in correctingMessage = msg },
                             onSwitchCategory: { slug in
-                                destinationBinding.wrappedValue = .category(slug)
+                                destination = .category(slug)
                             },
                             onEditAccount: { acc in editingAccount = acc }
                         )
@@ -213,6 +203,10 @@ public struct RootSplitView: View {
                         }
                     }
                     .navigationSplitViewColumnWidth(min: 480, ideal: 680)
+                }
+                .onChange(of: destination) { oldDest, newDest in
+                    guard oldDest != newDest else { return }
+                    applyDestinationFilter(newDest)
                 }
                 #if os(iOS)
                 .sheet(item: $iOSComposeDraft) { draft in

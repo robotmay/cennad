@@ -43,7 +43,9 @@ struct CennadCoreTests {
         mailbox: String = "INBOX",
         priority: String = "normal",
         flags: [String] = [],
-        syncSeq: Int64 = 1
+        syncSeq: Int64 = 1,
+        preview: String? = nil,
+        threadKey: String? = nil
     ) -> MessageWireDTO {
         let json = """
         {
@@ -52,7 +54,7 @@ struct CennadCoreTests {
           "mailbox": "\(mailbox)",
           "uid": \(uid),
           "uid_validity": 100,
-          "thread_key": "<thread-\(uid)@wales.org>",
+          "thread_key": "\(threadKey ?? "<thread-\(uid)@wales.org>")",
           "flags": \(try! String(data: JSONEncoder().encode(flags), encoding: .utf8)!),
           "has_attachments": false,
           "envelope": {
@@ -63,7 +65,7 @@ struct CennadCoreTests {
             "to": [],
             "cc": [],
             "reply_to": [],
-            "preview": "Preview for \(subject)"
+            "preview": "\(preview ?? "Preview for \(subject)")"
           },
           "category_id": "cat-\(categorySlug)",
           "category_slug": "\(categorySlug)",
@@ -2675,5 +2677,303 @@ struct CennadCoreTests {
         _ = try store.upsertLiveMessage(dupLiveNew, hydrated: HydratedBodyDTO(messageId: "dup-live-new", textPlain: "Live", htmlSanitized: nil))
         #expect(try store.getMessage(id: "dup-live-old") == nil)
         #expect(try store.getMessage(id: "dup-live-new")?.isHydrated == true)
+    }
+
+    @Test("Search previews survive hydration, flag updates, thread collapsing, and server search merge")
+    func searchPreviewsPersistAcrossHydrationFlagUpdatesAndThreadCollapse() async throws {
+        let store = try MailStore()
+        try store.bindToUser("user-search-preview")
+        let sharedThread = "<dhl-parcel-thread@dhl.com>"
+        let sameDate = "2026-10-27T16:46:12Z"
+
+        // 1. Hydrating a search_discovered message with empty wire preview populates cleanPreview,
+        //    and subsequent flag + empty-preview metadata updates preserve that non-empty cleanPreview.
+        var emptyDiscovered = sampleWireMessage(
+            id: "dhl-search-disc",
+            uid: 5001,
+            subject: "DHL Express Import Duty",
+            fromName: "DHL Express",
+            fromAddress: "noreply@dhl.com",
+            flags: [],
+            syncSeq: 1,
+            preview: "",
+            threadKey: sharedThread
+        )
+        emptyDiscovered.triageStatus = "search_discovered"
+        emptyDiscovered.internalDate = sameDate
+        try store.upsertMessagesFromWire([emptyDiscovered], newSyncSeq: 1)
+
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(
+                messageId: "dhl-search-disc",
+                textPlain: "Your DHL Express shipment 12345 is cleared for delivery today.",
+                htmlSanitized: "<p>Your DHL Express shipment 12345 is cleared for delivery today.</p>"
+            )
+        ])
+        let hydratedRows = try store.listMessageRows(matchingIds: ["dhl-search-disc"])
+        #expect(hydratedRows.first?.cleanPreview.contains("DHL Express shipment 12345") == true)
+
+        try store.applyLocalFlagUpdate(messageId: "dhl-search-disc", mode: "add", flags: ["\\Seen"], queueOffline: false)
+        var emptyMetadataUpdate = emptyDiscovered
+        emptyMetadataUpdate.flags = ["\\Seen"]
+        emptyMetadataUpdate.syncSeq = 2
+        try store.upsertMessagesFromWire([emptyMetadataUpdate], newSyncSeq: 2)
+
+        let postFlagRows = try store.listMessageRows(matchingIds: ["dhl-search-disc"])
+        #expect(postFlagRows.first?.cleanPreview.contains("DHL Express shipment 12345") == true)
+
+        // 2. collapseIntoThreads is idempotent and preserves a non-empty cleanPreview
+        //    even when an empty-preview sibling comes first.
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let emptySiblingRow = MessageListRow(
+            id: "row-empty",
+            accountId: "acc-1",
+            threadKey: "<collapse-preview@dhl.com>",
+            cleanSubject: "DHL Alert",
+            fromName: "DHL",
+            fromAddress: "noreply@dhl.com",
+            fromDomain: "dhl.com",
+            cleanPreview: "",
+            isUnread: false,
+            isFlagged: false,
+            priority: "normal",
+            hasAttachments: false,
+            trustLevel: "verified",
+            categorySlug: "transactional",
+            receivedAt: now,
+            formattedTimestamp: "Today"
+        )
+        let richSiblingRow = MessageListRow(
+            id: "row-rich",
+            accountId: "acc-1",
+            threadKey: "<collapse-preview@dhl.com>",
+            cleanSubject: "DHL Alert",
+            fromName: "DHL",
+            fromAddress: "noreply@dhl.com",
+            fromDomain: "dhl.com",
+            cleanPreview: "Import duty/tax payment confirmation for parcel 998877.",
+            isUnread: true,
+            isFlagged: false,
+            priority: "normal",
+            hasAttachments: false,
+            trustLevel: "verified",
+            categorySlug: "transactional",
+            receivedAt: now,
+            formattedTimestamp: "Today"
+        )
+        let collapsedOnce = MailStore.collapseIntoThreads([emptySiblingRow, richSiblingRow])
+        #expect(collapsedOnce.count == 1)
+        #expect(collapsedOnce[0].threadCount == 2)
+        #expect(Set(collapsedOnce[0].threadMessageIds) == Set(["row-empty", "row-rich"]))
+        #expect(collapsedOnce[0].cleanPreview == "Import duty/tax payment confirmation for parcel 998877.")
+
+        let collapsedTwice = MailStore.collapseIntoThreads(collapsedOnce)
+        #expect(collapsedTwice == collapsedOnce)
+
+        // 3. Local FTS search + executeServerSearch merging an empty-preview sibling in the same thread
+        //    consistently returns a single collapsed row keeping the non-empty cleanPreview.
+        let store2 = try MailStore()
+        try store2.bindToUser("user-search-merge")
+        var localRich = sampleWireMessage(
+            id: "dhl-local-rich",
+            uid: 6001,
+            subject: "DHL Tracking Update",
+            fromName: "DHL",
+            fromAddress: "noreply@dhl.com",
+            flags: ["\\Seen"],
+            syncSeq: 10,
+            preview: "Import Duty/Tax Payment Confirmation Hello Customer",
+            threadKey: "<dhl-merge@dhl.com>"
+        )
+        localRich.internalDate = sameDate
+        var remoteEmptySibling = sampleWireMessage(
+            id: "aaa-dhl-remote-empty",
+            uid: 6002,
+            subject: "DHL Tracking Update",
+            fromName: "DHL",
+            fromAddress: "noreply@dhl.com",
+            flags: [],
+            syncSeq: 11,
+            preview: "",
+            threadKey: "<dhl-merge@dhl.com>"
+        )
+        remoteEmptySibling.triageStatus = "search_discovered"
+        remoteEmptySibling.internalDate = sameDate
+        try store2.upsertMessagesFromWire([localRich, remoteEmptySibling], newSyncSeq: 11)
+
+        // Verify local FTS search collapses to one row with the non-empty preview
+        let localSearchPage = try store2.searchMessageRowsPage(query: "DHL", groupByThread: true, limit: 20)
+        #expect(localSearchPage.rows.count == 1)
+        #expect(localSearchPage.rows[0].cleanPreview == "Import Duty/Tax Payment Confirmation Hello Customer")
+
+        // Also test SyncEngine.executeServerSearch returning ONLY the empty-preview sibling from server
+        let searchResponseData = try JSONEncoder().encode(["messages": [remoteEmptySibling]])
+        MockCennadURLProtocol.handler = { req in
+            let url = req.url!
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, searchResponseData)
+        }
+        defer { MockCennadURLProtocol.handler = nil }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [MockCennadURLProtocol.self]
+        let mockSession = URLSession(configuration: sessionCfg)
+        let creds = InMemoryCredentialStore()
+        try creds.saveToken("test-token", forServer: "https://cennad.wales")
+
+        let engine = await MainActor.run {
+            let e = SyncEngine(
+                store: store2,
+                credentials: creds,
+                serverURLString: "https://cennad.wales",
+                urlSession: mockSession
+            )
+            e.currentUser = CennadUser(id: "user-search-merge", email: "alex@cennad.example", syncSeq: 11)
+            e.groupByThread = true
+            e.searchQuery = "DHL"
+            e.reloadFromLocalStore()
+            return e
+        }
+
+        await engine.executeServerSearch("DHL", force: true)
+        let engineRows = await MainActor.run { engine.messageRows }
+        #expect(engineRows.count == 1)
+        #expect(engineRows[0].cleanPreview == "Import Duty/Tax Payment Confirmation Hello Customer")
+
+        await MainActor.run { try? engine.logout() }
+    }
+
+    @Test("Selection survives no-op filter calls, priority read pinning, and thread-head remaps")
+    func selectionPreservedAcrossNoOpFiltersPriorityReadAndThreadCollapse() async throws {
+        let store = try MailStore()
+        try store.bindToUser("user-sel-persist")
+        let formatter = ISO8601DateFormatter()
+        let nowStr = formatter.string(from: Date())
+        let earlierStr = formatter.string(from: Date().addingTimeInterval(-300))
+
+        var urgentMsg = sampleWireMessage(
+            id: "urgent-1",
+            uid: 7001,
+            subject: "Urgent Parcel Alert",
+            fromName: "DHL",
+            fromAddress: "noreply@dhl.com",
+            categorySlug: "personal",
+            priority: "urgent",
+            flags: [],
+            syncSeq: 1,
+            threadKey: "<urgent-thread@dhl.com>"
+        )
+        urgentMsg.internalDate = nowStr
+
+        var regularThreadParent = sampleWireMessage(
+            id: "thread-old-parent",
+            uid: 7002,
+            subject: "Camera Sale",
+            fromName: "Buyer",
+            fromAddress: "buyer@example.com",
+            categorySlug: "personal",
+            priority: "normal",
+            flags: ["\\Seen"],
+            syncSeq: 2,
+            threadKey: "<camera-thread@example.com>"
+        )
+        regularThreadParent.internalDate = earlierStr
+
+        var sentMsg = sampleWireMessage(
+            id: "sent-1",
+            uid: 7003,
+            subject: "Sent Invoice",
+            mailbox: "Sent",
+            flags: ["\\Seen"],
+            syncSeq: 3
+        )
+        sentMsg.internalDate = nowStr
+
+        try store.upsertMessagesFromWire([urgentMsg, regularThreadParent, sentMsg], newSyncSeq: 3)
+
+        let creds = InMemoryCredentialStore()
+        let engine = await MainActor.run {
+            let e = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales")
+            e.currentUser = CennadUser(id: "user-sel-persist", email: "alex@cennad.example", syncSeq: 3)
+            e.groupByThread = true
+            e.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+            return e
+        }
+
+        // 1. Selecting an unread priority row keeps it selected on no-op selectMailboxFilter / selectSpecialMailbox
+        await MainActor.run {
+            engine.selectedMessageIds = ["urgent-1"]
+            engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+        }
+        #expect(await MainActor.run { engine.selectedMessageIds } == Set(["urgent-1"]))
+
+        // Switching to a different category clears selection
+        await MainActor.run {
+            engine.selectMailboxFilter(categorySlug: "personal", priorityOnly: false)
+        }
+        #expect(await MainActor.run { engine.selectedMessageIds }.isEmpty)
+
+        // Repeating same category preserves selection
+        await MainActor.run {
+            engine.selectedMessageIds = ["urgent-1"]
+            engine.selectMailboxFilter(categorySlug: "personal", priorityOnly: false)
+        }
+        #expect(await MainActor.run { engine.selectedMessageIds } == Set(["urgent-1"]))
+
+        // Switching to Sent clears selection; repeating .sent preserves it
+        await MainActor.run {
+            engine.selectSpecialMailbox(.sent)
+        }
+        #expect(await MainActor.run { engine.selectedMessageIds }.isEmpty)
+        await MainActor.run {
+            engine.selectedMessageIds = ["sent-1"]
+            engine.selectSpecialMailbox(.sent)
+        }
+        #expect(await MainActor.run { engine.selectedMessageIds } == Set(["sent-1"]))
+
+        // Switch back to Unified Inbox and verify priority read pinning while selected
+        await MainActor.run {
+            engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+            engine.selectedMessageIds = ["urgent-1"]
+        }
+        #expect(await MainActor.run { engine.unreadPriorityRows.map(\.id) }.contains("urgent-1"))
+
+        try store.applyLocalFlagUpdate(messageId: "urgent-1", mode: "add", flags: ["\\Seen"], queueOffline: false)
+        await MainActor.run {
+            engine.reloadFromLocalStore()
+        }
+        let pinnedPriority = await MainActor.run { engine.unreadPriorityRows }
+        #expect(pinnedPriority.contains(where: { $0.id == "urgent-1" && !$0.isUnread }))
+        #expect(await MainActor.run { engine.selectedMessageIds } == Set(["urgent-1"]))
+
+        // Selecting another message or clearing selection unpins the read priority row immediately
+        await MainActor.run {
+            engine.selectedMessageIds = ["thread-old-parent"]
+        }
+        #expect(await MainActor.run { !engine.unreadPriorityRows.contains(where: { $0.id == "urgent-1" }) })
+
+        // 3. When a newer sibling arrives in the same thread and becomes the thread head,
+        //    selectedMessageIds remaps from "thread-old-parent" to "thread-new-head".
+        var regularThreadNewHead = sampleWireMessage(
+            id: "thread-new-head",
+            uid: 7004,
+            subject: "Re: Camera Sale",
+            fromName: "Buyer",
+            fromAddress: "buyer@example.com",
+            categorySlug: "personal",
+            priority: "normal",
+            flags: [],
+            syncSeq: 4,
+            threadKey: "<camera-thread@example.com>"
+        )
+        regularThreadNewHead.internalDate = formatter.string(from: Date().addingTimeInterval(60))
+        try store.upsertMessagesFromWire([regularThreadNewHead], newSyncSeq: 4)
+
+        await MainActor.run {
+            engine.reloadFromLocalStore()
+        }
+        #expect(await MainActor.run { engine.selectedMessageIds } == Set(["thread-new-head"]))
+
+        await MainActor.run { try? engine.logout() }
     }
 }

@@ -201,18 +201,14 @@ struct MessageListView: View {
             }
 
             let regularRows = regularChronologicalRows
-            if !engine.unreadPriorityRows.isEmpty && !regularRows.isEmpty {
-                Section {
-                    regularMessagesSectionContent(regularRows)
-                } header: {
+            Section {
+                regularMessagesSectionContent(regularRows)
+            } header: {
+                if !engine.unreadPriorityRows.isEmpty && !regularRows.isEmpty {
                     Text("Messages")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .textCase(nil)
-                }
-            } else {
-                Section {
-                    regularMessagesSectionContent(regularRows)
                 }
             }
         }

@@ -331,6 +331,26 @@ public final class MailStore: Sendable {
             }
         }
 
+        migrator.registerMigration("v14_backfill_hydrated_clean_preview") { db in
+            let msgs = try StoredMessage.fetchAll(
+                db,
+                sql: """
+                    SELECT \(Self.messageWithoutHTMLColumns) FROM messages
+                    WHERE isHydrated = 1 AND (cleanPreview IS NULL OR cleanPreview = '')
+                    """
+            )
+            for var msg in msgs {
+                try Self.attachDecompressedBody(db: db, message: &msg)
+                let prev = msg.cleanListPreview
+                if !prev.isEmpty {
+                    try db.execute(
+                        sql: "UPDATE messages SET cleanPreview = ? WHERE id = ?",
+                        arguments: [prev, msg.id]
+                    )
+                }
+            }
+        }
+
         return migrator
     }
 
@@ -1026,7 +1046,12 @@ public final class MailStore: Sendable {
                 existing.attachmentsJSON = String(data: try encoder.encode(item.attachments), encoding: .utf8)
                 try existing.save(db)
                 try Self.saveCompressedBody(db: db, messageId: item.messageId, textPlain: item.textPlain, htmlSanitized: item.htmlSanitized, updatedAt: now)
-                try Self.syncRowCacheColumns(db: db, message: existing)
+                try Self.syncRowCacheColumns(
+                    db: db,
+                    message: existing,
+                    overrideTextPlain: item.textPlain,
+                    overrideHtmlSanitized: item.htmlSanitized
+                )
                 try Self.reindexFTS(db: db, message: existing, overrideTextPlain: item.textPlain)
             }
         }
@@ -1408,7 +1433,12 @@ public final class MailStore: Sendable {
 
             try Self.removeConflictingUIDDuplicates(db: db, message: merged, diskFilesToRemove: &diskFilesToRemove)
             try merged.save(db)
-            try Self.syncRowCacheColumns(db: db, message: merged)
+            try Self.syncRowCacheColumns(
+                db: db,
+                message: merged,
+                overrideTextPlain: hydrated?.textPlain,
+                overrideHtmlSanitized: hydrated?.htmlSanitized
+            )
             let canonPrev = dto.previousMailbox.map { Self.canonicalMailboxName($0, account: acct) }
             if canonPrev != nil || merged.mailbox != "Trash" {
                 try db.execute(
@@ -1605,8 +1635,17 @@ public final class MailStore: Sendable {
                     arguments: [ftsQuery, fetchLimit]
                 )
             }
-            let mapped = Self.mapMessageListRows(rawRows)
-            let finalRows = groupByThread ? Self.collapseIntoThreads(mapped) : mapped
+            var sortedMapped = Self.mapMessageListRows(rawRows)
+            sortedMapped.sort { lhs, rhs in
+                if lhs.receivedAt != rhs.receivedAt {
+                    return lhs.receivedAt > rhs.receivedAt
+                }
+                if lhs.cleanPreview.isEmpty != rhs.cleanPreview.isEmpty {
+                    return !lhs.cleanPreview.isEmpty
+                }
+                return lhs.id < rhs.id
+            }
+            let finalRows = groupByThread ? Self.collapseIntoThreads(sortedMapped) : sortedMapped
             let hasMore = finalRows.count > safeLimit || rawRows.count >= fetchLimit
             let slice = finalRows.count > safeLimit ? Array(finalRows.prefix(safeLimit)) : finalRows
             return (slice, hasMore)
@@ -1955,9 +1994,38 @@ public final class MailStore: Sendable {
 
     // MARK: - Internal Row Cache & FTS5 Helpers
 
-    private static func syncRowCacheColumns(db: Database, message: StoredMessage) throws {
+    private static func syncRowCacheColumns(
+        db: Database,
+        message: StoredMessage,
+        overrideTextPlain: String? = nil,
+        overrideHtmlSanitized: String? = nil
+    ) throws {
         let cleanSubj = message.cleanSubject
-        let cleanPrev = message.cleanListPreview
+        var cleanPrev: String
+        if overrideTextPlain != nil || overrideHtmlSanitized != nil {
+            cleanPrev = HardenedHTMLBuilder.computeListPreview(
+                textPlain: overrideTextPlain ?? message.textPlain,
+                htmlSanitized: overrideHtmlSanitized ?? message.htmlSanitized,
+                fallbackPreview: message.preview,
+                isHydrated: message.isHydrated,
+                maxChars: 240
+            )
+        } else {
+            cleanPrev = message.cleanListPreview
+        }
+        if cleanPrev.isEmpty {
+            if let existingPrev = try String.fetchOne(
+                db,
+                sql: "SELECT cleanPreview FROM messages WHERE id = ?",
+                arguments: [message.id]
+            ), !existingPrev.isEmpty {
+                cleanPrev = existingPrev
+            } else if message.isHydrated {
+                var hydratedMsg = message
+                try attachDecompressedBody(db: db, message: &hydratedMsg)
+                cleanPrev = hydratedMsg.cleanListPreview
+            }
+        }
         let unread = message.isUnread
         let flagged = message.isFlagged
         let trust = message.provenance.trustLevel
@@ -2054,7 +2122,7 @@ public final class MailStore: Sendable {
         return out
     }
 
-    private static func collapseIntoThreads(_ rows: [MessageListRow]) -> [MessageListRow] {
+    public static func collapseIntoThreads(_ rows: [MessageListRow]) -> [MessageListRow] {
         var result: [MessageListRow] = []
         var indexByThreadKey: [String: Int] = [:]
 
@@ -2066,9 +2134,12 @@ public final class MailStore: Sendable {
             }
 
             if let existingIdx = indexByThreadKey[trimmedKey] {
-                result[existingIdx].threadCount += 1
-                if !result[existingIdx].threadMessageIds.contains(row.id) {
-                    result[existingIdx].threadMessageIds.append(row.id)
+                for msgId in row.threadMessageIds where !result[existingIdx].threadMessageIds.contains(msgId) {
+                    result[existingIdx].threadMessageIds.append(msgId)
+                }
+                result[existingIdx].threadCount = result[existingIdx].threadMessageIds.count
+                if result[existingIdx].cleanPreview.isEmpty && !row.cleanPreview.isEmpty {
+                    result[existingIdx].cleanPreview = row.cleanPreview
                 }
                 if row.isUnread { result[existingIdx].isUnread = true }
                 if row.isFlagged { result[existingIdx].isFlagged = true }
