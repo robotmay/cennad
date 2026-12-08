@@ -2573,4 +2573,107 @@ struct CennadCoreTests {
         )
         #expect(sequencer.categorySlug == "quarantine")
     }
+
+    @Test("Cold cache pruning respects evictable LRU, protects active thread siblings, and dedupes UID conflicts")
+    func coldCachePruningLRUThreadProtectionAndUIDDedupe() throws {
+        let store = try MailStore()
+        try store.bindToUser("user-prune-lru")
+        let formatter = ISO8601DateFormatter()
+
+        var wire: [MessageWireDTO] = []
+        var hydrated: [HydratedBodyDTO] = []
+
+        // 10 newer unread hydrated messages (must not consume read maxHydratedBodies budget)
+        for i in 1...10 {
+            var dto = sampleWireMessage(
+                id: "unread-\(i)",
+                uid: Int64(100 + i),
+                subject: "Unread \(i)",
+                flags: [],
+                syncSeq: Int64(i)
+            )
+            dto.internalDate = formatter.string(from: Date(timeIntervalSince1970: Double(1_750_000_000 + i * 60)))
+            wire.append(dto)
+            hydrated.append(HydratedBodyDTO(messageId: dto.id, textPlain: "Unread body \(i)", htmlSanitized: "<p>Unread \(i)</p>"))
+        }
+
+        // 6 read hydrated messages (received oldest -> newest: read-1 ... read-6)
+        // read-1 and read-2 share a threadKey (simulating an open thread).
+        // read-3 is older by receivedAt than read-4/5/6, but will be touched via touchMessageBodyAccess.
+        for i in 1...6 {
+            var dto = sampleWireMessage(
+                id: "read-\(i)",
+                uid: Int64(200 + i),
+                subject: "Read \(i)",
+                flags: ["\\Seen"],
+                syncSeq: Int64(100 + i)
+            )
+            if i == 1 || i == 2 {
+                dto.threadKey = "<dhl-thread@wales.org>"
+            }
+            dto.internalDate = formatter.string(from: Date(timeIntervalSince1970: Double(1_700_000_000 + i * 60)))
+            wire.append(dto)
+            hydrated.append(HydratedBodyDTO(messageId: dto.id, textPlain: "Read body \(i)", htmlSanitized: "<p>Read \(i)</p>"))
+        }
+
+        try store.upsertMessagesFromWire(wire, newSyncSeq: 200)
+        try store.saveHydratedBodies(hydrated)
+
+        // Backdate all read rows' updatedAt in message_bodies relative to receivedAt, then touch read-3
+        try store.dbWriter.write { db in
+            for i in 1...6 {
+                let ts = Date(timeIntervalSince1970: Double(1_700_000_000 + i * 60))
+                try db.execute(
+                    sql: "UPDATE message_bodies SET updatedAt = ? WHERE messageId = ?",
+                    arguments: [ts, "read-\(i)"]
+                )
+            }
+        }
+        try store.touchMessageBodyAccess(["read-3"], at: Date(timeIntervalSince1970: 1_800_000_000))
+
+        // Prune with maxMetadataRows: 5, maxHydratedBodies: 4, protecting only "read-2".
+        // Expected:
+        // - Unread rows (10) do NOT consume the 4-body read budget.
+        // - Body LRU keeps 4 read bodies: read-3 (touched), read-6, read-5, read-4.
+        // - read-1 & read-2 are protected because read-2 is in protectedIds and shares "<dhl-thread@wales.org>".
+        // - Metadata cap (5 evictable read rows) keeps read-2..6, would evict read-1 except read-1 is thread-protected!
+        try store.pruneColdCache(maxMetadataRows: 5, maxHydratedBodies: 4, protectedIds: ["read-2"])
+
+        for i in 1...10 {
+            let unread = try store.getMessage(id: "unread-\(i)")
+            #expect(unread?.isHydrated == true)
+        }
+        #expect(try store.getMessage(id: "read-1")?.isHydrated == true)
+        #expect(try store.getMessage(id: "read-2")?.isHydrated == true)
+        #expect(try store.getMessage(id: "read-3")?.isHydrated == true)
+        #expect(try store.getMessage(id: "read-4")?.isHydrated == true)
+        #expect(try store.getMessage(id: "read-5")?.isHydrated == true)
+        #expect(try store.getMessage(id: "read-6")?.isHydrated == true)
+
+        // Now prune WITHOUT protecting read-2, with maxHydratedBodies: 3 and maxMetadataRows: 5:
+        // - Body LRU keeps read-3 (touched), read-6, read-5; evicts read-4, read-2, read-1 bodies.
+        // - Metadata keeps read-6..read-2; deletes read-1 metadata completely.
+        try store.pruneColdCache(maxMetadataRows: 5, maxHydratedBodies: 3, protectedIds: [])
+        #expect(try store.getMessage(id: "read-1") == nil)
+        #expect(try store.getMessage(id: "read-2")?.isHydrated == false)
+        #expect(try store.getMessage(id: "read-3")?.isHydrated == true)
+        #expect(try store.getMessage(id: "read-4")?.isHydrated == false)
+        #expect(try store.getMessage(id: "read-5")?.isHydrated == true)
+        #expect(try store.getMessage(id: "read-6")?.isHydrated == true)
+
+        // Verify UID duplicate cleanup on both upsertMessagesFromWire and upsertLiveMessage:
+        let dupOld = sampleWireMessage(id: "dup-old", uid: 9001, subject: "DHL Old", flags: [], syncSeq: 201)
+        let dupLive = sampleWireMessage(id: "dup-live-old", uid: 9002, subject: "DHL Live Old", flags: [], syncSeq: 202)
+        try store.upsertMessagesFromWire([dupOld, dupLive], newSyncSeq: 202)
+
+        let dupNew = sampleWireMessage(id: "dup-new", uid: 9001, subject: "DHL New", flags: ["\\Seen"], syncSeq: 203)
+        try store.upsertMessagesFromWire([dupNew], newSyncSeq: 203)
+        #expect(try store.getMessage(id: "dup-old") == nil)
+        #expect(try store.getMessage(id: "dup-new") != nil)
+
+        let dupLiveNew = sampleWireMessage(id: "dup-live-new", uid: 9002, subject: "DHL Live New", flags: ["\\Seen"], syncSeq: 204)
+        _ = try store.upsertLiveMessage(dupLiveNew, hydrated: HydratedBodyDTO(messageId: "dup-live-new", textPlain: "Live", htmlSanitized: nil))
+        #expect(try store.getMessage(id: "dup-live-old") == nil)
+        #expect(try store.getMessage(id: "dup-live-new")?.isHydrated == true)
+    }
 }

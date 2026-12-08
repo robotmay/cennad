@@ -691,8 +691,21 @@ public final class SyncEngine {
         if windowLimit > 0 {
             let maxMeta = max(windowLimit * 2, 1_000)
             let maxBodies = hydrateCap > 0 ? max(hydrateCap * 2, 300) : 0
+            var protectedIds = selectedMessageIds
+            if let activeId = selectedMessageId, !activeId.isEmpty {
+                protectedIds.insert(activeId)
+            }
+            for row in serverSearchMatchedRows {
+                protectedIds.insert(row.id)
+                protectedIds.formUnion(row.threadMessageIds)
+            }
+            let frozenProtectedIds = protectedIds
             try? await Task.detached(priority: .utility) {
-                try storeRef.pruneColdCache(maxMetadataRows: maxMeta, maxHydratedBodies: maxBodies)
+                try storeRef.pruneColdCache(
+                    maxMetadataRows: maxMeta,
+                    maxHydratedBodies: maxBodies,
+                    protectedIds: frozenProtectedIds
+                )
             }.value
         }
 
@@ -792,6 +805,7 @@ public final class SyncEngine {
 
     public func ensureMessagesHydrated(_ messageIds: [String]) async {
         var seen: Set<String> = []
+        var alreadyHydratedIds: [String] = []
         let missingIds = messageIds.filter { id in
             guard !id.isEmpty, seen.insert(id).inserted else { return false }
             guard let msg = try? store.getMessage(id: id) else { return false }
@@ -800,7 +814,11 @@ public final class SyncEngine {
                 attemptedSentRehydrateIds.insert(id)
                 return true
             }
+            alreadyHydratedIds.append(id)
             return false
+        }
+        if !alreadyHydratedIds.isEmpty {
+            try? store.touchMessageBodyAccess(alreadyHydratedIds)
         }
         guard !missingIds.isEmpty,
               let token = currentToken,

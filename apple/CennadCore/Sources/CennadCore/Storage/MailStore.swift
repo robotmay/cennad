@@ -977,9 +977,11 @@ public final class MailStore: Sendable {
                 let acct = accountsById[dto.accountId]
                 let existing = try StoredMessage.fetchOne(db, key: dto.id)
                 var merged = try StoredMessage.fromWire(dto, existingBody: existing)
-                merged.mailbox = Self.canonicalMailboxName(merged.mailbox, account: acct)
+                let canonMailbox = Self.canonicalMailboxName(dto.mailbox, account: acct)
+                merged.mailbox = canonMailbox
                 merged.textPlain = nil
                 merged.htmlSanitized = nil
+                try Self.removeConflictingUIDDuplicates(db: db, message: merged, diskFilesToRemove: &diskFilesToRemove)
                 try merged.save(db)
                 try Self.syncRowCacheColumns(db: db, message: merged)
                 let canonPrev = dto.previousMailbox.map { Self.canonicalMailboxName($0, account: acct) }
@@ -1095,18 +1097,74 @@ public final class MailStore: Sendable {
         }
     }
 
+    public func touchMessageBodyAccess(_ messageIds: [String], at now: Date = Date()) throws {
+        let ids = Array(Set(messageIds)).filter { !$0.isEmpty }
+        guard !ids.isEmpty else { return }
+        try dbWriter.write { db in
+            for start in stride(from: 0, to: ids.count, by: 400) {
+                let chunk = Array(ids[start..<min(start + 400, ids.count)])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                var args: [DatabaseValueConvertible] = [now]
+                args.append(contentsOf: chunk)
+                try db.execute(
+                    sql: "UPDATE message_bodies SET updatedAt = ? WHERE messageId IN (\(placeholders))",
+                    arguments: StatementArguments(args)
+                )
+            }
+        }
+    }
+
     /// Evicts cold hydrated bodies and cold read/unflagged metadata beyond device window caps
     /// so bounded devices (e.g. iPhone) never balloon on 100k+ accounts.
-    public func pruneColdCache(maxMetadataRows: Int, maxHydratedBodies: Int) throws {
+    public func pruneColdCache(
+        maxMetadataRows: Int,
+        maxHydratedBodies: Int,
+        protectedIds: Set<String> = []
+    ) throws {
         var diskFilesToRemove: [String] = []
         try dbWriter.write { db in
+            var allProtectedIds = Set(protectedIds.filter { !$0.isEmpty })
+            if !allProtectedIds.isEmpty {
+                let seedIds = Array(allProtectedIds)
+                var threadKeys: Set<String> = []
+                for start in stride(from: 0, to: seedIds.count, by: 400) {
+                    let chunk = Array(seedIds[start..<min(start + 400, seedIds.count)])
+                    let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                    let keys = try String.fetchAll(
+                        db,
+                        sql: """
+                            SELECT DISTINCT threadKey FROM messages
+                            WHERE id IN (\(placeholders))
+                              AND threadKey IS NOT NULL
+                              AND threadKey != ''
+                            """,
+                        arguments: StatementArguments(chunk)
+                    )
+                    threadKeys.formUnion(keys)
+                }
+                if !threadKeys.isEmpty {
+                    let keyList = Array(threadKeys)
+                    for start in stride(from: 0, to: keyList.count, by: 400) {
+                        let chunk = Array(keyList[start..<min(start + 400, keyList.count)])
+                        let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                        let threadMemberIds = try String.fetchAll(
+                            db,
+                            sql: "SELECT id FROM messages WHERE threadKey IN (\(placeholders))",
+                            arguments: StatementArguments(chunk)
+                        )
+                        allProtectedIds.formUnion(threadMemberIds)
+                    }
+                }
+            }
+
             if maxHydratedBodies > 0 {
                 let keepBodyIds = try String.fetchAll(
                     db,
                     sql: """
-                        SELECT id FROM messages
-                        WHERE isHydrated = 1
-                        ORDER BY receivedAt DESC, syncSeq DESC
+                        SELECT m.id FROM messages m
+                        LEFT JOIN message_bodies mb ON mb.messageId = m.id
+                        WHERE m.isHydrated = 1 AND m.isUnreadFlag = 0 AND m.isFlaggedFlag = 0
+                        ORDER BY COALESCE(mb.updatedAt, m.receivedAt) DESC, m.receivedAt DESC, m.syncSeq DESC
                         LIMIT ?
                         """,
                     arguments: [maxHydratedBodies]
@@ -1120,7 +1178,7 @@ public final class MailStore: Sendable {
                             WHERE isHydrated = 1 AND isUnreadFlag = 0 AND isFlaggedFlag = 0
                             """
                     )
-                    for msg in candidates where !keepSet.contains(msg.id) {
+                    for msg in candidates where !keepSet.contains(msg.id) && !allProtectedIds.contains(msg.id) {
                         try db.execute(
                             sql: """
                                 UPDATE messages
@@ -1144,6 +1202,7 @@ public final class MailStore: Sendable {
                     db,
                     sql: """
                         SELECT id FROM messages
+                        WHERE isUnreadFlag = 0 AND isFlaggedFlag = 0
                         ORDER BY receivedAt DESC, syncSeq DESC
                         LIMIT ?
                         """,
@@ -1155,7 +1214,7 @@ public final class MailStore: Sendable {
                         db,
                         sql: "SELECT id FROM messages WHERE isUnreadFlag = 0 AND isFlaggedFlag = 0"
                     )
-                    for id in evictable where !keepSet.contains(id) {
+                    for id in evictable where !keepSet.contains(id) && !allProtectedIds.contains(id) {
                         try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [id])
                         try db.execute(sql: "DELETE FROM message_bodies WHERE messageId = ?", arguments: [id])
                         let files = try String.fetchAll(db, sql: "SELECT fileNameOnDisk FROM cached_attachments WHERE messageId = ?", arguments: [id])
@@ -1347,6 +1406,7 @@ public final class MailStore: Sendable {
                 merged.htmlSanitized = nil
             }
 
+            try Self.removeConflictingUIDDuplicates(db: db, message: merged, diskFilesToRemove: &diskFilesToRemove)
             try merged.save(db)
             try Self.syncRowCacheColumns(db: db, message: merged)
             let canonPrev = dto.previousMailbox.map { Self.canonicalMailboxName($0, account: acct) }
@@ -2907,6 +2967,34 @@ public final class MailStore: Sendable {
             return String(data: Data(payload), encoding: .utf8)
         }
         return String(data: data, encoding: .utf8)
+    }
+
+    private static func removeConflictingUIDDuplicates(
+        db: Database,
+        message: StoredMessage,
+        diskFilesToRemove: inout [String]
+    ) throws {
+        guard message.uid > 0, message.uidValidity > 0 else { return }
+        let duplicateIds = try String.fetchAll(
+            db,
+            sql: """
+                SELECT id FROM messages
+                WHERE accountId = ? AND mailbox = ? AND uidValidity = ? AND uid = ? AND id != ?
+                """,
+            arguments: [message.accountId, message.mailbox, message.uidValidity, message.uid, message.id]
+        )
+        for dupId in duplicateIds {
+            try db.execute(sql: "DELETE FROM messages_fts WHERE message_id = ?", arguments: [dupId])
+            try db.execute(sql: "DELETE FROM message_bodies WHERE messageId = ?", arguments: [dupId])
+            let files = try String.fetchAll(
+                db,
+                sql: "SELECT fileNameOnDisk FROM cached_attachments WHERE messageId = ?",
+                arguments: [dupId]
+            )
+            diskFilesToRemove.append(contentsOf: files)
+            try db.execute(sql: "DELETE FROM cached_attachments WHERE messageId = ?", arguments: [dupId])
+            try db.execute(sql: "DELETE FROM messages WHERE id = ?", arguments: [dupId])
+        }
     }
 
     private static func saveCompressedBody(

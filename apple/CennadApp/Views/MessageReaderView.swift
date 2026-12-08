@@ -103,14 +103,15 @@ struct MessageReaderView: View {
                 }
             }
             .task(id: "\(message.id)-\(messages.count)") {
-                let allIds = messages.map(\.id)
                 if messages.count > 1 {
                     let targetId = messages.first(where: \.isUnread)?.id ?? messages.last?.id
                     if let targetId {
                         proxy.scrollTo(targetId, anchor: .top)
                     }
                 }
-                await engine.ensureMessagesHydrated(allIds)
+            }
+            .task(id: messages.map { "\($0.id):\($0.isHydrated)" }.joined(separator: ",")) {
+                await engine.ensureMessagesHydrated(messages.map(\.id))
             }
         }
         .quickLookPreview($quickLookURL)
@@ -528,6 +529,8 @@ private struct ThreadMessageCardView: View {
         }
         .task(id: message.id) {
             showQuotedReply = false
+        }
+        .task(id: "\(message.id)-\(message.isHydrated)") {
             if !message.isHydrated {
                 await engine.ensureMessageHydrated(message.id)
             }
