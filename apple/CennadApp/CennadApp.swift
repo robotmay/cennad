@@ -92,6 +92,25 @@ private struct MessageMenuCommands: View {
 
         Divider()
 
+        Button("Export as PDF…") {
+            guard let msg = engine.selectedMessage else { return }
+            Task { @MainActor in
+                try? await EmailExportService.export(messageId: msg.id, format: .pdf, engine: engine)
+            }
+        }
+        .keyboardShortcut("e", modifiers: [.command, .shift])
+        .disabled(engine.selectedMessage == nil)
+
+        Button("Export Raw Email (.eml)…") {
+            guard let msg = engine.selectedMessage else { return }
+            Task { @MainActor in
+                try? await EmailExportService.export(messageId: msg.id, format: .eml, engine: engine)
+            }
+        }
+        .disabled(engine.selectedMessage == nil)
+
+        Divider()
+
         Button("Archive") {
             let ids = engine.expandThreadMessageIds(selectedIds)
             Task { await engine.moveMessages(ids, to: "archive") }

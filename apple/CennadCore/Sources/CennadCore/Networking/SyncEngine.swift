@@ -1023,6 +1023,32 @@ public final class SyncEngine {
         "\(messageId):\(partId)"
     }
 
+    /// Streams the original RFC 822 raw `.eml` bytes from the server, falling back to synthesizing
+    /// an `.eml` from the local hydrated `StoredMessage` if offline or if the server returns 404.
+    public func downloadRawMessage(messageId: String) async throws -> Data {
+        if let token = currentToken, let client = try? makeClient() {
+            do {
+                return try await Task.detached(priority: .utility) {
+                    try await client.downloadRawMessage(token: token, messageId: messageId)
+                }.value
+            } catch CennadAPIError.unauthorized {
+                throw CennadAPIError.unauthorized
+            } catch CennadAPIError.serverError(let code, let msg) where code != 404 {
+                throw CennadAPIError.serverError(code, msg)
+            } catch {
+                // Offline / 404 fallback below if we have a locally hydrated message.
+            }
+        }
+
+        if let local = try? store.getMessage(id: messageId), local.isHydrated {
+            return MessageExportBuilder.synthesizeEML(from: local)
+        }
+        guard currentToken != nil else {
+            throw CennadAPIError.unauthorized
+        }
+        throw CennadAPIError.serverError(404, "Message raw source unavailable offline.")
+    }
+
     /// Non-isolated helper returning cached attachment bytes immediately if already downloaded.
     public func cachedAttachmentBytes(messageId: String, partId: String) async -> Data? {
         let key = Self.attachmentCacheKey(messageId: messageId, partId: partId)

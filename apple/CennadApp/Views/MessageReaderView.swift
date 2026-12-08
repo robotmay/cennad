@@ -20,6 +20,8 @@ struct MessageReaderView: View {
     @State private var quickLookURL: URL?
     @State private var focusedMessageId: String?
     @State private var collapsedMessageIds: Set<String> = []
+    @State private var isExporting: Bool = false
+    @State private var exportErrorMessage: String? = nil
 
     private var threadMessages: [StoredMessage] {
         guard engine.groupByThread else { return [message] }
@@ -249,6 +251,45 @@ struct MessageReaderView: View {
                 }
                 .help("Mark as Junk & Move to Quarantine (⇧⌘J)")
                 .keyboardShortcut("j", modifiers: [.command, .shift])
+
+                Menu {
+                    Button {
+                        triggerExport(messageId: active.id, format: .pdf)
+                    } label: {
+                        Label("Export as PDF…", systemImage: "doc.richtext")
+                    }
+
+                    Button {
+                        triggerExport(messageId: active.id, format: .eml)
+                    } label: {
+                        Label("Export Raw Email (.eml)…", systemImage: "doc.plaintext")
+                    }
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                }
+                .help("Export Email as PDF or .eml…")
+                .disabled(isExporting)
+            }
+        }
+        .alert("Export Failed", isPresented: Binding(
+            get: { exportErrorMessage != nil },
+            set: { if !$0 { exportErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { exportErrorMessage = nil }
+        } message: {
+            Text(exportErrorMessage ?? "Could not export message.")
+        }
+    }
+
+    private func triggerExport(messageId: String, format: EmailExportFormat) {
+        guard !isExporting else { return }
+        isExporting = true
+        Task { @MainActor in
+            defer { isExporting = false }
+            do {
+                try await EmailExportService.export(messageId: messageId, format: format, engine: engine)
+            } catch {
+                exportErrorMessage = error.localizedDescription
             }
         }
     }

@@ -73,6 +73,7 @@ defmodule CennadWeb.Router do
     post "/messages/move", ApiController, :move_messages
     post "/messages/bulk_flags", ApiController, :bulk_update_flags
     get "/messages/:id/attachments/:part_id", ApiController, :download_attachment
+    get "/messages/:id/raw", ApiController, :download_raw
     post "/messages/:id/flags", ApiController, :update_flags
     post "/messages/:id/feedback", ApiController, :submit_feedback
     post "/messages/:id/reclassify_wrong_category", ApiController, :reclassify_wrong_category

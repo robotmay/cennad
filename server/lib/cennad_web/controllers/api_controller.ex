@@ -984,6 +984,28 @@ defmodule CennadWeb.ApiController do
     end
   end
 
+  def download_raw(conn, %{"id" => msg_id}) do
+    Process.flag(:sensitive, true)
+    user_id = conn.assigns.user_id
+
+    with {:ok, _} <- Ecto.UUID.cast(msg_id),
+         %Message{} = msg <- Mail.get_message(user_id, msg_id),
+         {:ok, raw_bytes} when is_binary(raw_bytes) <- fetch_raw_with_self_heal(user_id, msg) do
+      if byte_size(raw_bytes) > 36_700_160 do
+        conn |> put_status(:request_entity_too_large) |> json(%{error: "message_too_large"})
+      else
+        conn
+        |> put_resp_header("x-content-type-options", "nosniff")
+        |> put_resp_header("content-disposition", "attachment")
+        |> put_resp_content_type("message/rfc822")
+        |> send_resp(200, raw_bytes)
+      end
+    else
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
   def update_flags(conn, %{"id" => msg_id, "mode" => mode_str, "flags" => flags})
       when is_list(flags) do
     user_id = conn.assigns.user_id
@@ -1822,6 +1844,51 @@ defmodule CennadWeb.ApiController do
              {:ok, raw} when is_binary(raw) <-
                Runtime.fetch_part(user_id, account.id, found_box, found_uid, part_id) do
           _ = Mail.update_message_imap_location(user_id, msg.id, found_box, found_uid, found_uv)
+          {:ok, raw}
+        else
+          _ -> {:ok, nil}
+        end
+    end
+  end
+
+  defp fetch_raw_with_self_heal(user_id, %Message{} = msg) do
+    Process.flag(:sensitive, true)
+
+    direct =
+      if is_integer(msg.uid) and msg.uid > 0 do
+        Runtime.hydrate_messages(
+          user_id,
+          msg.account_id,
+          msg.mailbox,
+          [msg.uid],
+          ["UID", "BODY.PEEK[]"],
+          45_000
+        )
+      else
+        {:error, :synthetic_uid}
+      end
+
+    case direct do
+      {:ok, [%{bodies: %{"BODY[]" => raw}} | _]} when is_binary(raw) ->
+        {:ok, raw}
+
+      _ ->
+        with %Mail.MailAccount{} = account <- Mail.get_mail_account(user_id, msg.account_id),
+             {:ok, %{mailbox: found_box, uid: found_uid, uid_validity: found_uv}} <-
+               Ingest.locate_message_on_imap(user_id, account, msg),
+             {:ok, [%{bodies: %{"BODY[]" => raw}} | _]} when is_binary(raw) <-
+               Runtime.hydrate_messages(
+                 user_id,
+                 account.id,
+                 found_box,
+                 [found_uid],
+                 ["UID", "BODY.PEEK[]"],
+                 45_000
+               ) do
+          if found_box == msg.mailbox do
+            _ = Mail.update_message_imap_location(user_id, msg.id, found_box, found_uid, found_uv)
+          end
+
           {:ok, raw}
         else
           _ -> {:ok, nil}

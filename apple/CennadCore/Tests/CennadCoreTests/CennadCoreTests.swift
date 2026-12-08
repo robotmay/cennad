@@ -2976,4 +2976,110 @@ struct CennadCoreTests {
 
         await MainActor.run { try? engine.logout() }
     }
+
+    @Test("MessageExportBuilder formats filenames, printable CSP HTML, fallback EML, and raw download fallback")
+    func emailExportBuilderAndRawDownload() async throws {
+        var dto = sampleWireMessage(
+            id: "export-msg-1",
+            uid: 8001,
+            subject: "Invoice Placeholder",
+            fromName: "Finance Team",
+            fromAddress: "billing@wales.org",
+            flags: ["\\Seen"],
+            syncSeq: 1
+        )
+        dto.envelope.subject = "Invoice: Q4/2026 \\ Report\u{202E}"
+        dto.internalDate = "2026-12-08T15:00:00Z"
+        dto.envelope.to = [EmailAddressEntry(name: "Alex Morgan", address: "alex@cennad.example")]
+        dto.envelope.cc = [EmailAddressEntry(name: nil, address: "accounts@cennad.wales")]
+
+        let store = try MailStore()
+        try store.bindToUser("user-export")
+        try store.upsertMessagesFromWire([dto], newSyncSeq: 1)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(
+                messageId: dto.id,
+                textPlain: "Hello Rob,\nPlease find attached Q4 summary.",
+                htmlSanitized: "<p>Hello Rob,</p><img data-cennad-proxy-token=\"tok-ok\" alt=\"Logo\"><img data-cennad-proxy-token=\"tok-svg\" alt=\"Bad\">",
+                attachments: [AttachmentItem(partId: "2", filename: "statement.pdf", contentType: "application/pdf", sizeBytes: 4096)]
+            )
+        ])
+
+        let msg = try #require(try store.getMessage(id: dto.id))
+
+        // 1. Filename sanitization & fallback
+        let pdfName = MessageExportBuilder.suggestedFilename(for: msg, fileExtension: "pdf")
+        #expect(pdfName == "2026-12-08 - Invoice Q42026 Report.pdf")
+        var emptySubjMsg = msg
+        emptySubjMsg.subject = ":///"
+        #expect(MessageExportBuilder.suggestedFilename(for: emptySubjMsg, fileExtension: ".eml") == "2026-12-08 - Email.eml")
+
+        // 2. Printable HTML: strict CSP, metadata headers, attachment summary, safe data URI substitution (excluding SVG)
+        let html = MessageExportBuilder.buildPrintableHTML(
+            for: msg,
+            resolvedProxyDataURIs: [
+                "tok-ok": "data:image/png;base64,AAAA",
+                "tok-svg": "data:image/svg+xml;base64,BBBB"
+            ]
+        )
+        #expect(html.contains(HardenedHTMLBuilder.strictCSP))
+        #expect(html.contains("Finance Team &lt;billing@wales.org&gt;"))
+        #expect(html.contains("Alex Morgan &lt;alex@cennad.example&gt;"))
+        #expect(html.contains("accounts@cennad.wales"))
+        #expect(html.contains("statement.pdf"))
+        #expect(html.contains("src=\"data:image/png;base64,AAAA\""))
+        #expect(!html.contains("data:image/svg+xml"))
+
+        // Plain-text fallback escapes HTML metacharacters
+        var plainOnlyMsg = msg
+        plainOnlyMsg.htmlSanitized = nil
+        plainOnlyMsg.textPlain = "Amount < 100 & > 50"
+        let plainHTML = MessageExportBuilder.buildPrintableHTML(for: plainOnlyMsg)
+        #expect(plainHTML.contains("Amount &lt; 100 &amp; &gt; 50"))
+
+        // 3. Fallback EML synthesis
+        let emlData = MessageExportBuilder.synthesizeEML(from: msg)
+        let emlStr = String(decoding: emlData, as: UTF8.self)
+        #expect(emlStr.contains("From: Finance Team <billing@wales.org>\r\n"))
+        #expect(emlStr.contains("To: Alex Morgan <alex@cennad.example>\r\n"))
+        #expect(emlStr.contains("MIME-Version: 1.0\r\n"))
+        #expect(emlStr.contains("Content-Type: multipart/alternative"))
+        #expect(emlStr.contains("Hello Rob,"))
+
+        // 4. SyncEngine.downloadRawMessage: HTTP 200 raw stream & HTTP 404 hydrated fallback
+        final class RawModeState: @unchecked Sendable { var return404 = false }
+        let modeState = RawModeState()
+        MockCennadURLProtocol.handler = { req in
+            let url = req.url!
+            #expect(url.path == "/api/v1/messages/export-msg-1/raw")
+            if modeState.return404 {
+                let r = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (r, Data(#"{"error":"not_found"}"#.utf8))
+            }
+            let r = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "message/rfc822"])!
+            return (r, Data("Subject: Server Raw RFC822\r\n\r\nBody".utf8))
+        }
+        defer { MockCennadURLProtocol.handler = nil }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [MockCennadURLProtocol.self]
+        let mockSession = URLSession(configuration: sessionCfg)
+        let creds = InMemoryCredentialStore()
+        try creds.saveToken("raw-token", forServer: "https://cennad.wales")
+
+        let engine = await MainActor.run {
+            let e = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales", urlSession: mockSession)
+            e.currentUser = CennadUser(id: "user-export", email: "alex@cennad.example", syncSeq: 1)
+            return e
+        }
+
+        let liveRaw = try await engine.downloadRawMessage(messageId: dto.id)
+        #expect(String(decoding: liveRaw, as: UTF8.self).contains("Subject: Server Raw RFC822"))
+
+        modeState.return404 = true
+        let fallbackRaw = try await engine.downloadRawMessage(messageId: dto.id)
+        #expect(String(decoding: fallbackRaw, as: UTF8.self).contains("MIME-Version: 1.0"))
+
+        await MainActor.run { try? engine.logout() }
+    }
 }

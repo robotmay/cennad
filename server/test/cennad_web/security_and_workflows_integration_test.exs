@@ -497,6 +497,30 @@ defmodule CennadWeb.SecurityAndWorkflowsIntegrationTest do
       assert get_resp_header(att_resp, "x-content-type-options") == ["nosniff"]
       assert att_resp.resp_body == att_bytes
 
+      # 2b. Raw RFC 822 (.eml) Streaming (`200`, `message/rfc822`, `nosniff`, `404` on unknown ID)
+      raw_resp =
+        base_conn
+        |> auth_conn(token)
+        |> get("/api/v1/messages/#{pdf_msg["id"]}/raw")
+
+      assert raw_resp.status == 200
+      assert get_resp_header(raw_resp, "x-content-type-options") == ["nosniff"]
+
+      assert Enum.any?(
+               get_resp_header(raw_resp, "content-type"),
+               &String.starts_with?(&1, "message/rfc822")
+             )
+
+      assert String.contains?(raw_resp.resp_body, "Subject: Signed Quote PDF")
+
+      missing_raw =
+        base_conn
+        |> auth_conn(token)
+        |> get("/api/v1/messages/#{Ecto.UUID.generate()}/raw")
+        |> response(404)
+
+      assert Jason.decode!(missing_raw)["error"] == "not_found"
+
       # 3. One-Click Unsubscribe (`200`, `422 one_click_not_supported`, `403 unsafe_unsubscribe_url`)
       digest_msg =
         Enum.find(sync1["messages"], &(&1["envelope"]["subject"] == "Weekly Tech Digest"))

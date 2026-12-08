@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 import CennadCore
 
@@ -498,3 +499,203 @@ struct PlatformHardenedWebView: UIViewRepresentable {
     }
 }
 #endif
+
+public enum EmailExportFormat: Sendable {
+    case pdf
+    case eml
+}
+
+@MainActor
+enum EmailExportService {
+    static func export(messageId: String, format: EmailExportFormat, engine: SyncEngine) async throws {
+        switch format {
+        case .pdf:
+            await engine.ensureMessageHydrated(messageId)
+            guard let message = try engine.store.getMessage(id: messageId) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            if engine.remoteImagePolicy == "auto_proxy",
+               message.isHydrated,
+               message.remoteImageCount > 0 {
+                await engine.loadRemoteImages(for: messageId)
+            }
+            let resolvedImages = engine.loadedRemoteImages[messageId] ?? [:]
+            let printableHTML = MessageExportBuilder.buildPrintableHTML(
+                for: message,
+                resolvedProxyDataURIs: resolvedImages,
+                fontSizePx: engine.readerTextSize
+            )
+            let pdfData = try await renderPDF(from: printableHTML)
+            let filename = MessageExportBuilder.suggestedFilename(for: message, fileExtension: "pdf")
+            try presentExport(data: pdfData, filename: filename, format: .pdf)
+
+        case .eml:
+            let rawData = try await engine.downloadRawMessage(messageId: messageId)
+            let message = try? engine.store.getMessage(id: messageId)
+            let filename = message.map { MessageExportBuilder.suggestedFilename(for: $0, fileExtension: "eml") } ?? "Email.eml"
+            try presentExport(data: rawData, filename: filename, format: .eml)
+        }
+    }
+
+    private static func renderPDF(from html: String) async throws -> Data {
+        let renderer = OffscreenPDFRenderer()
+        return try await renderer.render(html: html)
+    }
+
+    private static func presentExport(data: Data, filename: String, format: EmailExportFormat) throws {
+        #if os(macOS)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = filename
+        panel.canCreateDirectories = true
+        switch format {
+        case .pdf:
+            panel.allowedContentTypes = [.pdf]
+        case .eml:
+            let emlType = UTType(filenameExtension: "eml") ?? .emailMessage
+            panel.allowedContentTypes = [emlType]
+        }
+        if panel.runModal() == .OK, let destURL = panel.url {
+            try data.write(to: destURL, options: .atomic)
+        }
+        #elseif os(iOS)
+        let exportDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CennadExports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        purgeStaleExportFiles(in: exportDir)
+
+        let safeName = MessageReaderView.sanitizeAttachmentFilename(filename)
+        let fileURL = exportDir.appendingPathComponent(safeName)
+        guard fileURL.standardizedFileURL.path.hasPrefix(exportDir.standardizedFileURL.path + "/") else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+
+        guard let topVC = topMostViewController() else {
+            throw CocoaError(.userCancelled)
+        }
+        let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        if let popover = activityVC.popoverPresentationController {
+            popover.sourceView = topVC.view
+            popover.sourceRect = CGRect(x: topVC.view.bounds.midX, y: topVC.view.bounds.minY + 60, width: 1, height: 1)
+            popover.permittedArrowDirections = .up
+        }
+        topVC.present(activityVC, animated: true)
+        #endif
+    }
+
+    #if os(iOS)
+    private static func purgeStaleExportFiles(in dir: URL) {
+        let cutoff = Date().addingTimeInterval(-3_600)
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for url in urls {
+            if let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               modified < cutoff {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    private static func topMostViewController() -> UIViewController? {
+        let activeScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let keyWindow = activeScene?.windows.first(where: \.isKeyWindow) ?? activeScene?.windows.first
+        var current = keyWindow?.rootViewController
+        while let presented = current?.presentedViewController {
+            current = presented
+        }
+        return current
+    }
+    #endif
+}
+
+@MainActor
+private final class OffscreenPDFRenderer: NSObject, WKNavigationDelegate {
+    private let webView: WKWebView
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let pagePrefs = WKWebpagePreferences()
+        pagePrefs.allowsContentJavaScript = false
+        config.defaultWebpagePreferences = pagePrefs
+        self.webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 595, height: 842), configuration: config)
+        super.init()
+        self.webView.navigationDelegate = self
+    }
+
+    func render(html: String) async throws -> Data {
+        let ruleList: WKContentRuleList? = await withCheckedContinuation { cont in
+            CennadRuleListCache.shared.ensureCompiled { list in
+                cont.resume(returning: list)
+            }
+        }
+        if let ruleList {
+            webView.configuration.userContentController.add(ruleList)
+        }
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            self.continuation = cont
+            webView.loadHTMLString(html, baseURL: nil)
+        }
+
+        try? await Task.sleep(for: .milliseconds(120))
+        #if os(macOS)
+        webView.layoutSubtreeIfNeeded()
+        #elseif os(iOS)
+        webView.setNeedsLayout()
+        webView.layoutIfNeeded()
+        #endif
+
+        var contentHeight: CGFloat = 842
+        if let rawVal = try? await webView.evaluateJavaScript(
+            "Math.max(document.documentElement ? document.documentElement.scrollHeight : 0, document.body ? document.body.scrollHeight : 0)",
+            in: nil,
+            in: .defaultClient
+        ) as? NSNumber {
+            contentHeight = max(842, ceil(CGFloat(rawVal.doubleValue)))
+        }
+
+        let pdfConfig = WKPDFConfiguration()
+        pdfConfig.rect = CGRect(x: 0, y: 0, width: 595, height: contentHeight)
+        return try await webView.createPDF(configuration: pdfConfig)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.navigationType == .other,
+           let scheme = navigationAction.request.url?.scheme?.lowercased(),
+           scheme == "about" {
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let cont = continuation
+        continuation = nil
+        cont?.resume()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let cont = continuation
+        continuation = nil
+        cont?.resume(throwing: error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let cont = continuation
+        continuation = nil
+        cont?.resume(throwing: error)
+    }
+}

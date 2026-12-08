@@ -444,6 +444,15 @@ public final class CennadAPIClient: Sendable {
         return data
     }
 
+    public func downloadRawMessage(token: String, messageId: String) async throws -> Data {
+        let (data, _) = try await rawRequest(
+            method: "GET",
+            path: "/api/v1/messages/\(Self.encodePathSegment(messageId))/raw",
+            token: token
+        )
+        return data
+    }
+
     // MARK: - Accounts & Categories
 
     public struct CreateAccountPayload: Encodable, Sendable {

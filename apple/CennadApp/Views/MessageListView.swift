@@ -559,6 +559,26 @@ struct MessageListView: View {
                 Label("Forward", systemImage: "arrowshape.turn.up.right")
             }
 
+            Menu {
+                Button {
+                    Task { @MainActor in
+                        try? await EmailExportService.export(messageId: row.id, format: .pdf, engine: engine)
+                    }
+                } label: {
+                    Label("Export as PDF…", systemImage: "doc.richtext")
+                }
+
+                Button {
+                    Task { @MainActor in
+                        try? await EmailExportService.export(messageId: row.id, format: .eml, engine: engine)
+                    }
+                } label: {
+                    Label("Export Raw Email (.eml)…", systemImage: "doc.plaintext")
+                }
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
+            }
+
             Divider()
         }
 
