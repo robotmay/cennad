@@ -2,26 +2,35 @@ import Foundation
 
 /// Reads and merges the `"cennad"` entry inside Google Antigravity's `~/.gemini/config/mcp_config.json`.
 public enum MCPConfigInstaller {
-    public static var defaultConfigURL: URL {
+    private static var homeDirectoryURL: URL {
+        #if os(macOS)
         FileManager.default.homeDirectoryForCurrentUser
+        #else
+        URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        #endif
+    }
+
+    private static var applicationSupportURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? homeDirectoryURL.appendingPathComponent("Library/Application Support", isDirectory: true)
+    }
+
+    public static var defaultConfigURL: URL {
+        homeDirectoryURL
             .appendingPathComponent(".gemini", isDirectory: true)
             .appendingPathComponent("config", isDirectory: true)
             .appendingPathComponent("mcp_config.json")
     }
 
     public static var defaultBinaryURL: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        return appSupport
+        applicationSupportURL
             .appendingPathComponent("Cennad", isDirectory: true)
             .appendingPathComponent("bin", isDirectory: true)
             .appendingPathComponent("cennad-mcp")
     }
 
     public static var defaultSocketURL: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        return appSupport
+        applicationSupportURL
             .appendingPathComponent("Cennad", isDirectory: true)
             .appendingPathComponent("mcp.sock")
     }

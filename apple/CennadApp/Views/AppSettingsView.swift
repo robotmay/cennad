@@ -1,9 +1,46 @@
 import SwiftUI
 import CennadCore
 
+#if os(macOS)
+private enum MacSettingsSection: String, CaseIterable, Identifiable, Hashable {
+    case account
+    case aiSorting
+    case reading
+    case appearance
+    case composing
+    case aiAccess
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .account: return "Account"
+        case .aiSorting: return "AI Sorting"
+        case .reading: return "Reading"
+        case .appearance: return "Appearance"
+        case .composing: return "Composing"
+        case .aiAccess: return "AI Access"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .account: return "person.crop.circle"
+        case .aiSorting: return "sparkles"
+        case .reading: return "envelope.open"
+        case .appearance: return "rectangle.split.3x1"
+        case .composing: return "square.and.pencil"
+        case .aiAccess: return "cpu"
+        }
+    }
+}
+#endif
+
 public struct AppSettingsView: View {
     @Bindable var engine: SyncEngine
-    #if os(iOS)
+    #if os(macOS)
+    @State private var selectedSection: MacSettingsSection? = .account
+    #else
     @Environment(\.dismiss) private var dismiss
     #endif
 
@@ -13,38 +50,37 @@ public struct AppSettingsView: View {
 
     public var body: some View {
         #if os(macOS)
-        TabView {
-            SecuritySettingsPane(engine: engine)
-                .tabItem {
-                    Label("Account", systemImage: "person.crop.circle")
+        HStack(spacing: 0) {
+            List(selection: $selectedSection) {
+                ForEach(MacSettingsSection.allCases) { section in
+                    Label(section.title, systemImage: section.systemImage)
+                        .tag(section)
                 }
+            }
+            .listStyle(.sidebar)
+            .frame(width: 185)
 
-            AISortingSettingsPane(engine: engine)
-                .tabItem {
-                    Label("AI Sorting", systemImage: "sparkles")
-                }
+            Divider()
 
-            ReadingSettingsPane(engine: engine)
-                .tabItem {
-                    Label("Reading", systemImage: "envelope.open")
+            Group {
+                switch selectedSection ?? .account {
+                case .account:
+                    SecuritySettingsPane(engine: engine)
+                case .aiSorting:
+                    AISortingSettingsPane(engine: engine)
+                case .reading:
+                    ReadingSettingsPane(engine: engine)
+                case .appearance:
+                    AppearanceSettingsPane(engine: engine)
+                case .composing:
+                    ComposingSettingsPane(engine: engine)
+                case .aiAccess:
+                    MCPAccessSettingsPane(engine: engine)
                 }
-
-            AppearanceSettingsPane(engine: engine)
-                .tabItem {
-                    Label("Appearance", systemImage: "rectangle.split.3x1")
-                }
-
-            ComposingSettingsPane(engine: engine)
-                .tabItem {
-                    Label("Composing", systemImage: "square.and.pencil")
-                }
-
-            MCPAccessSettingsPane(engine: engine)
-                .tabItem {
-                    Label("AI Access", systemImage: "cpu")
-                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 640, height: 580)
+        .frame(width: 740, height: 580)
         #else
         NavigationStack {
             Form {
