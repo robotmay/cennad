@@ -157,6 +157,8 @@ public final class SyncEngine {
     @ObservationIgnored
     private var lastAllFoldersSyncAt: Date? = nil
     @ObservationIgnored
+    private var isBackgroundHydrating: Bool = false
+    @ObservationIgnored
     private var draftTasksById: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored
     private var pathMonitor: NWPathMonitor?
@@ -465,6 +467,7 @@ public final class SyncEngine {
         draftTasksById.removeAll()
         pendingFollowUpSync = false
         lastAllFoldersSyncAt = nil
+        isBackgroundHydrating = false
         pendingWatermarkUpdates = [:]
         if let oldToken = authToken, let client = try? makeClient() {
             Task { try? await client.logoutRemote(token: oldToken) }
@@ -516,7 +519,11 @@ public final class SyncEngine {
 
     // MARK: - Sync, Outbox Replay & Selective Non-Junk Hydration
 
-    public func performFullSync(silent: Bool = false) async throws {
+    public func performFullSync(
+        silent: Bool = false,
+        syncSecondaryFolders: Bool = true,
+        deferHeavyWork: Bool = false
+    ) async throws {
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         if isFullSyncInFlight {
             pendingFollowUpSync = true
@@ -603,10 +610,24 @@ public final class SyncEngine {
         }
 
         // 2.5 Pull server-side secondary folders (Sent, Archive, Trash, Junk) on manual sync
-        if !silent,
+        if !silent && syncSecondaryFolders,
            lastAllFoldersSyncAt == nil || Date().timeIntervalSince(lastAllFoldersSyncAt!) >= 60 {
             lastAllFoldersSyncAt = Date()
-            _ = try? await client.syncMailboxFolder(token: token, folder: "all")
+            if deferHeavyWork {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isAuthenticated,
+                          let currentToken = self.currentToken,
+                          let syncClient = try? self.makeClient() else { return }
+                    _ = try? await syncClient.syncMailboxFolder(token: currentToken, folder: "all")
+                    try? await self.performFullSync(
+                        silent: true,
+                        syncSecondaryFolders: false,
+                        deferHeavyWork: true
+                    )
+                }
+            } else {
+                _ = try? await client.syncMailboxFolder(token: token, folder: "all")
+            }
         }
 
         // 3. Page delta sync from last local cursor (windowed on fresh login unless full archive is selected)
@@ -658,45 +679,15 @@ public final class SyncEngine {
         }
 
         // 4. Hydrate missing recent non-junk messages in fast 12-message micro-batches off-MainActor
-        //    (capped by `autoHydrateLimit` so 100k mailboxes never exhaust iPhone storage)
-        var lastUIReload = Date.distantPast
-        var hydratedTotal = 0
-        let hydrateCap = autoHydrateLimit
-        while true {
-            if hydrateCap > 0 && hydratedTotal >= hydrateCap { break }
-            let batchLimit = hydrateCap > 0 ? min(12, hydrateCap - hydratedTotal) : 12
-            let missingIds = try await Task.detached(priority: .utility) {
-                try storeRef.unhydratedNonJunkMessageIds(
-                    limit: batchLimit,
-                    withinNewest: hydrateCap > 0 ? hydrateCap : nil
-                )
-            }.value
-            if missingIds.isEmpty { break }
-            if !silent {
-                syncStatusMessage = hydratedTotal == 0
-                    ? "Downloading…"
-                    : "Downloading (\(hydratedTotal))"
-            }
-            do {
-                let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
-                if hydrated.isEmpty { break }
-                try await Task.detached(priority: .utility) {
-                    try storeRef.saveHydratedBodies(hydrated)
-                }.value
-                hydrationRevision &+= 1
-                hydratedTotal += hydrated.count
-                let now = Date()
-                if hydratedTotal <= 12 || now.timeIntervalSince(lastUIReload) >= 0.65 {
-                    reloadFromLocalStore()
-                    lastUIReload = now
-                }
-            } catch {
-                lastErrorMessage = error.localizedDescription
-                break
-            }
+        //    (deferred during interactive pull-to-refresh so UIRefreshControl settles promptly)
+        if deferHeavyWork {
+            scheduleBackgroundBodyHydration()
+        } else {
+            await hydratePendingNonJunkBodies(client: client, token: token, silent: silent)
         }
 
         // 5. Prune cold read/unflagged cache beyond local window caps on bounded devices
+        let hydrateCap = autoHydrateLimit
         if windowLimit > 0 {
             let maxMeta = max(windowLimit * 2, 1_000)
             let maxBodies = hydrateCap > 0 ? max(hydrateCap * 2, 300) : 0
@@ -728,6 +719,61 @@ public final class SyncEngine {
         //    is released as soon as network sync and hydration finish.
         Task { @MainActor [weak self] in
             await self?.runOnDeviceTriageIfNeeded()
+        }
+    }
+
+    private func scheduleBackgroundBodyHydration() {
+        guard !isBackgroundHydrating, isAuthenticated else { return }
+        isBackgroundHydrating = true
+        Task { @MainActor [weak self] in
+            defer { self?.isBackgroundHydrating = false }
+            guard let self, self.isAuthenticated,
+                  let token = self.currentToken,
+                  let client = try? self.makeClient() else { return }
+            await self.hydratePendingNonJunkBodies(client: client, token: token, silent: true)
+        }
+    }
+
+    private func hydratePendingNonJunkBodies(client: CennadAPIClient, token: String, silent: Bool) async {
+        let storeRef = self.store
+        var lastUIReload = Date.distantPast
+        var hydratedTotal = 0
+        let hydrateCap = autoHydrateLimit
+        while true {
+            if hydrateCap > 0 && hydratedTotal >= hydrateCap { break }
+            let batchLimit = hydrateCap > 0 ? min(12, hydrateCap - hydratedTotal) : 12
+            let missingIds = (try? await Task.detached(priority: .utility) {
+                try storeRef.unhydratedNonJunkMessageIds(
+                    limit: batchLimit,
+                    withinNewest: hydrateCap > 0 ? hydrateCap : nil
+                )
+            }.value) ?? []
+            if missingIds.isEmpty { break }
+            if !silent {
+                syncStatusMessage = hydratedTotal == 0
+                    ? "Downloading…"
+                    : "Downloading (\(hydratedTotal))"
+            }
+            do {
+                let hydrated = try await client.hydrateMessages(token: token, messageIds: missingIds)
+                if hydrated.isEmpty { break }
+                try await Task.detached(priority: .utility) {
+                    try storeRef.saveHydratedBodies(hydrated)
+                }.value
+                hydrationRevision &+= 1
+                hydratedTotal += hydrated.count
+                let now = Date()
+                if hydratedTotal <= 12 || now.timeIntervalSince(lastUIReload) >= 0.65 {
+                    reloadFromLocalStore()
+                    lastUIReload = now
+                }
+            } catch {
+                lastErrorMessage = error.localizedDescription
+                break
+            }
+        }
+        if hydratedTotal > 0 {
+            reloadFromLocalStore()
         }
     }
 
@@ -1947,13 +1993,35 @@ public final class SyncEngine {
         }
     }
 
-    public func syncSpecialMailbox(_ folder: String) async {
+    public func syncSpecialMailbox(_ folder: String, deferHeavyWork: Bool = false) async {
         guard let token = currentToken, let client = try? makeClient() else { return }
         do {
             try await client.syncMailboxFolder(token: token, folder: folder)
-            try await performFullSync()
+            try await performFullSync(silent: false, syncSecondaryFolders: false, deferHeavyWork: deferHeavyWork)
         } catch {
             // Keep cached folder contents visible if offline
+        }
+    }
+
+    public func refreshFromPullToRefresh(scope: MailboxScope, categorySlug: String?) async {
+        let startedAt = Date()
+        if isFullSyncInFlight {
+            pendingFollowUpSync = true
+            while isFullSyncInFlight && Date().timeIntervalSince(startedAt) < 1.5 && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        } else if scope == .inbox && categorySlug == "quarantine" {
+            await syncSpecialMailbox("junk", deferHeavyWork: true)
+        } else if scope == .inbox {
+            try? await performFullSync(silent: false, syncSecondaryFolders: true, deferHeavyWork: true)
+        } else {
+            await syncSpecialMailbox(scope.rawValue, deferHeavyWork: true)
+        }
+
+        let elapsed = Date().timeIntervalSince(startedAt)
+        if elapsed < 0.35 && !Task.isCancelled {
+            let remainingMs = max(1, Int((0.35 - elapsed) * 1000))
+            try? await Task.sleep(for: .milliseconds(remainingMs))
         }
     }
 

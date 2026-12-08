@@ -216,6 +216,17 @@ struct MessageListView: View {
                 }
             }
         }
+        #if os(iOS)
+        .listStyle(.plain)
+        .listSectionSpacing(0)
+        .environment(\.defaultMinListRowHeight, 28)
+        .refreshable {
+            await engine.refreshFromPullToRefresh(
+                scope: engine.selectedMailboxScope,
+                categorySlug: engine.selectedCategorySlug
+            )
+        }
+        #endif
         .searchable(text: $engine.searchQuery, prompt: "Search all mail")
         .onSubmit(of: .search) {
             engine.triggerServerSearchNow()
@@ -278,22 +289,7 @@ struct MessageListView: View {
             }
         }
         #elseif os(iOS)
-        .listStyle(.plain)
-        .listSectionSpacing(0)
-        .environment(\.defaultMinListRowHeight, 28)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.automatic, for: .navigationBar)
-        .refreshable {
-            await Task { @MainActor in
-                if engine.selectedMailboxScope == .inbox && engine.selectedCategorySlug == "quarantine" {
-                    await engine.syncSpecialMailbox("junk")
-                } else if engine.selectedMailboxScope == .inbox {
-                    try? await engine.performFullSync()
-                } else {
-                    await engine.syncSpecialMailbox(engine.selectedMailboxScope.rawValue)
-                }
-            }.value
-        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 EditButton()

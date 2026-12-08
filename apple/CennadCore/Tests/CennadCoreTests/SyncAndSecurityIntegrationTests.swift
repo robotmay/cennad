@@ -1158,4 +1158,192 @@ struct SyncAndSecurityIntegrationTests {
 
         await MainActor.run { try? engine.logout() }
     }
+
+    @Test("Pull-to-refresh avoids double folder sync, defers heavy folder/body work, and honors settle floor")
+    func testPullToRefreshDefersHeavyWorkAndAvoidsDoubleFolderSync() async throws {
+        final class LocalState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _syncedFolders: [String] = []
+            private var _hydrateRequests: Int = 0
+            private var _returnMessage = false
+            private var _delaySyncSeconds: TimeInterval = 0
+
+            func appendSyncedFolder(_ f: String) {
+                lock.lock()
+                _syncedFolders.append(f)
+                lock.unlock()
+            }
+
+            var syncedFolders: [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return _syncedFolders
+            }
+
+            func incrementHydrate() {
+                lock.lock()
+                _hydrateRequests += 1
+                lock.unlock()
+            }
+
+            var hydrateRequests: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return _hydrateRequests
+            }
+
+            var returnMessage: Bool {
+                get { lock.lock(); defer { lock.unlock() }; return _returnMessage }
+                set { lock.lock(); _returnMessage = newValue; lock.unlock() }
+            }
+
+            var delaySyncSeconds: TimeInterval {
+                get { lock.lock(); defer { lock.unlock() }; return _delaySyncSeconds }
+                set { lock.lock(); _delaySyncSeconds = newValue; lock.unlock() }
+            }
+        }
+
+        final class AsyncMockURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var responder: (@Sendable (URLRequest) -> (TimeInterval, HTTPURLResponse, Data))?
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                guard let responder = Self.responder else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                    return
+                }
+                let (delay, response, data) = responder(request)
+                let deliver: @Sendable () -> Void = { [weak self] in
+                    guard let self else { return }
+                    self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    self.client?.urlProtocol(self, didLoad: data)
+                    self.client?.urlProtocolDidFinishLoading(self)
+                }
+                if delay > 0 {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: deliver)
+                } else {
+                    deliver()
+                }
+            }
+
+            override func stopLoading() {}
+        }
+
+        let state = LocalState()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [AsyncMockURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { AsyncMockURLProtocol.responder = nil }
+
+        AsyncMockURLProtocol.responder = { req in
+            let url = req.url!
+            let path = url.path
+            let rawBody: Data = {
+                if let d = req.httpBody { return d }
+                guard let stream = req.httpBodyStream else { return Data() }
+                stream.open()
+                defer { stream.close() }
+                var d = Data()
+                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 1024)
+                defer { buf.deallocate() }
+                while stream.hasBytesAvailable {
+                    let read = stream.read(buf, maxLength: 1024)
+                    if read > 0 { d.append(buf, count: read) } else { break }
+                }
+                return d
+            }()
+
+            if path == "/api/v1/mailboxes/sync" && req.httpMethod == "POST" {
+                let obj = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
+                let folder = (obj["folder"] as? String) ?? ""
+                state.appendSyncedFolder(folder)
+                let (resp, data) = self.jsonResponse(url: url, json: ["synced": 1])
+                return (folder == "all" ? 0.8 : 0, resp, data)
+            } else if path == "/api/v1/bootstrap" {
+                let (resp, data) = self.jsonResponse(url: url, json: bootstrapJSON(userId: "user-ptr-1"))
+                return (0, resp, data)
+            } else if path == "/api/v1/sync" {
+                let msgs: [[String: Any]] = state.returnMessage
+                    ? [
+                        self.wireDict(
+                            id: "m-ptr-1",
+                            mailbox: "INBOX",
+                            uid: 101,
+                            subject: "Deferred Hydrate",
+                            syncSeq: 10
+                        )
+                    ]
+                    : []
+                let (resp, data) = self.jsonResponse(url: url, json: [
+                    "sync_seq": 10,
+                    "has_more": false,
+                    "has_older_on_server": false,
+                    "messages": msgs,
+                    "categories": bootstrapJSON()["categories"]!,
+                    "accounts": bootstrapJSON()["accounts"]!
+                ])
+                return (state.delaySyncSeconds, resp, data)
+            } else if path == "/api/v1/messages/hydrate" {
+                state.incrementHydrate()
+                let (resp, data) = self.jsonResponse(url: url, json: [
+                    "hydrated": [
+                        [
+                            "message_id": "m-ptr-1",
+                            "text_plain": "Full body",
+                            "html_sanitized": "<p>Full body</p>",
+                            "blocked_beacon_count": 0
+                        ]
+                    ]
+                ])
+                return (0.8, resp, data)
+            }
+            let (resp, data) = self.jsonResponse(url: url, json: [:])
+            return (0, resp, data)
+        }
+
+        let store = try MailStore(path: nil)
+        try store.bindToUser("user-ptr-1")
+        let creds = InMemoryCredentialStore()
+        try creds.saveToken("tok-ptr", forServer: "https://cennad.wales")
+
+        let engine = await MainActor.run {
+            let e = SyncEngine(store: store, credentials: creds, serverURLString: "https://cennad.wales", urlSession: session)
+            e.currentUser = CennadUser(id: "user-ptr-1", email: "alice@cennad.wales", syncSeq: 1)
+            return e
+        }
+
+        // 1. Pulling Quarantine calls "junk" ONLY and never triggers "all"
+        await engine.refreshFromPullToRefresh(scope: .inbox, categorySlug: "quarantine")
+        #expect(state.syncedFolders == ["junk"])
+
+        // 2. Pulling Inbox settles promptly while deferring slow "all" sync and slow body hydration
+        state.returnMessage = true
+        let t0 = Date()
+        await engine.refreshFromPullToRefresh(scope: .inbox, categorySlug: nil)
+        let inboxElapsed = Date().timeIntervalSince(t0)
+        #expect(inboxElapsed >= 0.32)
+        #expect(inboxElapsed < 0.65)
+
+        // Confirm deferred background work finishes asynchronously afterwards
+        try await Task.sleep(for: .milliseconds(1050))
+        #expect(state.syncedFolders.contains("all"))
+        #expect(state.hydrateRequests >= 1)
+
+        // 3. Pulling while a sync is already in flight waits cleanly and respects the 350ms settle floor
+        state.returnMessage = false
+        state.delaySyncSeconds = 0.12
+        let bgTask = Task { @MainActor in
+            try? await engine.performFullSync(silent: true, syncSecondaryFolders: false, deferHeavyWork: true)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        let t1 = Date()
+        await engine.refreshFromPullToRefresh(scope: .inbox, categorySlug: nil)
+        let overlapElapsed = Date().timeIntervalSince(t1)
+        #expect(overlapElapsed >= 0.32)
+        await bgTask.value
+
+        await MainActor.run { try? engine.logout() }
+    }
 }

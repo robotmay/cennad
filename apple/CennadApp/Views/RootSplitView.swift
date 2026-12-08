@@ -101,37 +101,39 @@ public struct RootSplitView: View {
                     )
                     .navigationSplitViewColumnWidth(min: 235, ideal: 260, max: 320)
                 } content: {
-                    Group {
-                        switch destination {
-                        case .triageStudio:
-                            TriageStudioListView(engine: engine, selectedItem: $studioSelection)
-                        case .privacyDashboard:
-                            PrivacyDashboardView(engine: engine)
-                        case .drafts:
-                            DraftsListView(
-                                engine: engine,
-                                onOpenDraft: { draft in triggerCompose(draft) },
-                                onEditAccount: { acc in editingAccount = acc }
-                            )
-                        case .outbox:
-                            OutboxListView(
-                                engine: engine,
-                                onEditInComposer: { draft in triggerCompose(draft) },
-                                onEditAccount: { acc in editingAccount = acc }
-                            )
-                        default:
-                            MessageListView(
-                                engine: engine,
-                                onCompose: { draft in triggerCompose(draft) },
-                                onReclassify: { msg in correctingMessage = msg },
-                                onSwitchCategory: { slug in
-                                    destinationBinding.wrappedValue = .category(slug)
-                                },
-                                onEditAccount: { acc in editingAccount = acc }
-                            )
-                        }
+                    switch destination {
+                    case .triageStudio:
+                        TriageStudioListView(engine: engine, selectedItem: $studioSelection)
+                            .desktopContentColumnWidth()
+                    case .privacyDashboard:
+                        PrivacyDashboardView(engine: engine)
+                            .desktopContentColumnWidth()
+                    case .drafts:
+                        DraftsListView(
+                            engine: engine,
+                            onOpenDraft: { draft in triggerCompose(draft) },
+                            onEditAccount: { acc in editingAccount = acc }
+                        )
+                        .desktopContentColumnWidth()
+                    case .outbox:
+                        OutboxListView(
+                            engine: engine,
+                            onEditInComposer: { draft in triggerCompose(draft) },
+                            onEditAccount: { acc in editingAccount = acc }
+                        )
+                        .desktopContentColumnWidth()
+                    default:
+                        MessageListView(
+                            engine: engine,
+                            onCompose: { draft in triggerCompose(draft) },
+                            onReclassify: { msg in correctingMessage = msg },
+                            onSwitchCategory: { slug in
+                                destinationBinding.wrappedValue = .category(slug)
+                            },
+                            onEditAccount: { acc in editingAccount = acc }
+                        )
+                        .desktopContentColumnWidth()
                     }
-                    .navigationSplitViewColumnWidth(min: 315, ideal: 370, max: 480)
                 } detail: {
                     Group {
                         switch destination {
@@ -305,6 +307,14 @@ private struct DraftsListView: View {
                 }
             }
         }
+        #if os(iOS)
+        .listStyle(.plain)
+        .listSectionSpacing(0)
+        .environment(\.defaultMinListRowHeight, 28)
+        .refreshable {
+            await engine.refreshFromPullToRefresh(scope: .inbox, categorySlug: nil)
+        }
+        #endif
         .overlay {
             if engine.drafts.isEmpty {
                 ContentUnavailableView(
@@ -338,16 +348,7 @@ private struct DraftsListView: View {
             }
         }
         #elseif os(iOS)
-        .listStyle(.plain)
-        .listSectionSpacing(0)
-        .environment(\.defaultMinListRowHeight, 28)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.automatic, for: .navigationBar)
-        .refreshable {
-            await Task { @MainActor in
-                try? await engine.performFullSync()
-            }.value
-        }
         #endif
     }
 }
@@ -509,6 +510,11 @@ private struct OutboxListView: View {
                 }
             }
         }
+        #if os(iOS)
+        .listStyle(.plain)
+        .listSectionSpacing(0)
+        .environment(\.defaultMinListRowHeight, 28)
+        #endif
         .overlay {
             if engine.outboxMessages.isEmpty {
                 ContentUnavailableView(
@@ -553,11 +559,18 @@ private struct OutboxListView: View {
             }
         }
         #elseif os(iOS)
-        .listStyle(.plain)
-        .listSectionSpacing(0)
-        .environment(\.defaultMinListRowHeight, 28)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.automatic, for: .navigationBar)
+        #endif
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func desktopContentColumnWidth() -> some View {
+        #if os(macOS)
+        self.navigationSplitViewColumnWidth(min: 315, ideal: 370, max: 480)
+        #else
+        self
         #endif
     }
 }

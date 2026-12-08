@@ -150,6 +150,9 @@ struct SidebarView: View {
         }
         #if os(iOS)
         .listStyle(.insetGrouped)
+        .refreshable {
+            await engine.refreshFromPullToRefresh(scope: .inbox, categorySlug: nil)
+        }
         #else
         .listStyle(.sidebar)
         #endif
@@ -164,11 +167,6 @@ struct SidebarView: View {
         }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable {
-            await Task { @MainActor in
-                try? await engine.performFullSync()
-            }.value
-        }
         #endif
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
