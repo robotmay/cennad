@@ -653,18 +653,27 @@ private final class OffscreenPDFRenderer: NSObject, WKNavigationDelegate {
         webView.layoutIfNeeded()
         #endif
 
-        var contentHeight: CGFloat = 842
-        if let rawVal = try? await webView.evaluateJavaScript(
-            "Math.max(document.documentElement ? document.documentElement.scrollHeight : 0, document.body ? document.body.scrollHeight : 0)",
-            in: nil,
-            in: .defaultClient
-        ) as? NSNumber {
-            contentHeight = max(842, ceil(CGFloat(rawVal.doubleValue)))
+        let contentHeight: CGFloat = await withCheckedContinuation { cont in
+            webView.evaluateJavaScript(
+                "Math.max(document.documentElement ? document.documentElement.scrollHeight : 0, document.body ? document.body.scrollHeight : 0)",
+                in: nil,
+                in: .defaultClient
+            ) { result in
+                if case .success(let value) = result, let rawVal = value as? NSNumber {
+                    cont.resume(returning: max(842, ceil(CGFloat(rawVal.doubleValue))))
+                } else {
+                    cont.resume(returning: 842)
+                }
+            }
         }
 
         let pdfConfig = WKPDFConfiguration()
         pdfConfig.rect = CGRect(x: 0, y: 0, width: 595, height: contentHeight)
-        return try await webView.createPDF(configuration: pdfConfig)
+        return try await withCheckedThrowingContinuation { cont in
+            webView.createPDF(configuration: pdfConfig) { result in
+                cont.resume(with: result)
+            }
+        }
     }
 
     func webView(
