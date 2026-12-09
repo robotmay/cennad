@@ -16,11 +16,11 @@ private enum ComposeFocusField: Hashable {
 
 private struct AttachedFileItem: Identifiable, Sendable {
     let id = UUID()
-    let filename: String
-    let contentType: String
-    let sizeBytes: Int64
+    var filename: String
+    var contentType: String
+    var sizeBytes: Int64
     var isCloudShare: Bool
-    let localFileURL: URL
+    let localFileURL: URL?
     var inlinePayload: CennadAPIClient.OutboundAttachmentPayload?
     var draftAttachment: DraftAttachment?
     var uploadedShareId: String?
@@ -336,7 +336,7 @@ public struct ComposeMessageView: View {
                                         .font(.system(size: 12.5, weight: .medium))
                                         .lineLimit(1)
                                     let sizeLabel = ByteCountFormatter.string(fromByteCount: file.sizeBytes, countStyle: .file)
-                                    Text(file.isCloudShare ? "Link · \(sizeLabel)" : sizeLabel)
+                                    Text(file.isCloudShare ? (file.sizeBytes > 0 ? "Link · \(sizeLabel)" : "Link") : sizeLabel)
                                         .font(.system(size: 11))
                                         .foregroundStyle(file.isCloudShare ? Color.accentColor : Color.secondary)
                                     Button {
@@ -356,7 +356,9 @@ public struct ComposeMessageView: View {
                                     in: RoundedRectangle(cornerRadius: 6)
                                 )
                                 .contextMenu {
-                                    if engine.fileSharingConfig.enabled && file.sizeBytes < engine.fileSharingConfig.thresholdBytes {
+                                    if engine.fileSharingConfig.enabled
+                                        && (!file.isCloudShare || file.localFileURL != nil)
+                                        && file.sizeBytes < engine.fileSharingConfig.thresholdBytes {
                                         Button(file.isCloudShare ? "Attach Directly to Email" : "Send as Download Link") {
                                             toggleCloudShare(for: file.id)
                                         }
@@ -503,6 +505,32 @@ public struct ComposeMessageView: View {
             }
         }
         .onAppear(perform: hydrateFromDraft)
+        .task {
+            let needsBackfill = attachedFiles.contains {
+                $0.uploadedShareId != nil && ($0.sizeBytes == 0 || $0.filename == "Shared attachment")
+            }
+            guard needsBackfill else { return }
+            await engine.refreshFileShares()
+            var changed = false
+            for idx in attachedFiles.indices {
+                guard let shareId = attachedFiles[idx].uploadedShareId,
+                      let share = engine.sharedFiles.first(where: { $0.id == shareId }) else { continue }
+                if attachedFiles[idx].filename != share.filename
+                    || attachedFiles[idx].sizeBytes != share.sizeBytes
+                    || attachedFiles[idx].contentType != share.contentType {
+                    attachedFiles[idx].filename = share.filename
+                    attachedFiles[idx].contentType = share.contentType
+                    attachedFiles[idx].sizeBytes = share.sizeBytes
+                    attachedFiles[idx].draftAttachment?.filename = share.filename
+                    attachedFiles[idx].draftAttachment?.contentType = share.contentType
+                    attachedFiles[idx].draftAttachment?.sizeBytes = Int(share.sizeBytes)
+                    changed = true
+                }
+            }
+            if changed {
+                scheduleAutoSaveDraft()
+            }
+        }
         .onChange(of: subject) { _, _ in scheduleAutoSaveDraft() }
         .onChange(of: bodyText) { _, _ in scheduleAutoSaveDraft() }
         .onChange(of: toTokens) { _, _ in scheduleAutoSaveDraft() }
@@ -566,6 +594,25 @@ public struct ComposeMessageView: View {
 
         var hydratedAttachments: [AttachedFileItem] = []
         for att in initialDraft.attachments {
+            if let shareId = att.uploadedShareId, !shareId.isEmpty {
+                let localURL: URL? = (!att.localPath.isEmpty && FileManager.default.fileExists(atPath: att.localPath))
+                    ? URL(fileURLWithPath: att.localPath)
+                    : nil
+                hydratedAttachments.append(
+                    AttachedFileItem(
+                        filename: att.filename,
+                        contentType: att.contentType,
+                        sizeBytes: Int64(att.sizeBytes),
+                        isCloudShare: true,
+                        localFileURL: localURL,
+                        inlinePayload: nil,
+                        draftAttachment: att,
+                        uploadedShareId: shareId
+                    )
+                )
+                continue
+            }
+
             let url = URL(fileURLWithPath: att.localPath)
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             let useCloud = att.isCloudShare
@@ -681,8 +728,9 @@ public struct ComposeMessageView: View {
         let nextCloud = !current.isCloudShare
         if !nextCloud {
             guard current.sizeBytes < engine.fileSharingConfig.thresholdBytes,
-                  let data = try? Data(contentsOf: current.localFileURL) else {
-                errorMessage = "'\(current.filename)' is too large to attach directly."
+                  let localURL = current.localFileURL,
+                  let data = try? Data(contentsOf: localURL) else {
+                errorMessage = "'\(current.filename)' is too large or unavailable locally to attach directly."
                 return
             }
             attachedFiles[idx].inlinePayload = CennadAPIClient.OutboundAttachmentPayload(
@@ -810,10 +858,11 @@ public struct ComposeMessageView: View {
             do {
                 for item in pendingCloud {
                     try Task.checkCancellation()
+                    guard let localURL = item.localFileURL else { continue }
                     uploadProgressLabel = "Uploading \"\(item.filename)\"…"
                     uploadProgressFraction = 0
                     let uploaded = try await engine.uploadFileShare(
-                        fileURL: item.localFileURL,
+                        fileURL: localURL,
                         filename: item.filename,
                         contentType: item.contentType
                     ) { frac in
@@ -823,6 +872,7 @@ public struct ComposeMessageView: View {
                     }
                     if let idx = attachedFiles.firstIndex(where: { $0.id == item.id }) {
                         attachedFiles[idx].uploadedShareId = uploaded.id
+                        attachedFiles[idx].draftAttachment?.uploadedShareId = uploaded.id
                     }
                 }
                 isUploadingCloudShares = false

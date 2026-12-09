@@ -1027,7 +1027,7 @@ public struct OutboxMessage: Codable, Sendable, Equatable, Hashable, Identifiabl
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public func toComposeDraft() -> ComposeDraft {
+    public func toComposeDraft(attachments: [DraftAttachment] = []) -> ComposeDraft {
         ComposeDraft(
             accountId: payload.accountId.isEmpty ? nil : payload.accountId,
             identityId: payload.identityId,
@@ -1040,7 +1040,8 @@ public struct OutboxMessage: Codable, Sendable, Equatable, Hashable, Identifiabl
             bodyText: payload.textBody,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
-            isReply: payload.inReplyTo != nil
+            isReply: payload.inReplyTo != nil,
+            attachments: attachments
         )
     }
 }
@@ -1377,9 +1378,10 @@ public struct DraftAttachment: Codable, Hashable, Sendable, Identifiable {
     public var localPath: String
     public var sizeBytes: Int
     public var isCloudShare: Bool
+    public var uploadedShareId: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, filename, contentType, localPath, sizeBytes, isCloudShare
+        case id, filename, contentType, localPath, sizeBytes, isCloudShare, uploadedShareId
     }
 
     public init(
@@ -1388,7 +1390,8 @@ public struct DraftAttachment: Codable, Hashable, Sendable, Identifiable {
         contentType: String,
         localPath: String,
         sizeBytes: Int,
-        isCloudShare: Bool = false
+        isCloudShare: Bool = false,
+        uploadedShareId: String? = nil
     ) {
         self.id = id
         self.filename = filename
@@ -1396,6 +1399,7 @@ public struct DraftAttachment: Codable, Hashable, Sendable, Identifiable {
         self.localPath = localPath
         self.sizeBytes = sizeBytes
         self.isCloudShare = isCloudShare
+        self.uploadedShareId = uploadedShareId
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1406,6 +1410,7 @@ public struct DraftAttachment: Codable, Hashable, Sendable, Identifiable {
         self.localPath = try c.decode(String.self, forKey: .localPath)
         self.sizeBytes = (try c.decodeIfPresent(Int.self, forKey: .sizeBytes)) ?? 0
         self.isCloudShare = (try c.decodeIfPresent(Bool.self, forKey: .isCloudShare)) ?? false
+        self.uploadedShareId = try c.decodeIfPresent(String.self, forKey: .uploadedShareId)
     }
 }
 

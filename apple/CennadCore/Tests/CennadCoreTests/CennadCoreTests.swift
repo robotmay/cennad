@@ -1951,6 +1951,89 @@ struct CennadCoreTests {
         #expect((try store.listOutboxMessages()).isEmpty)
     }
 
+    @Test("moveOutboxMessageToDraft restores inline and cloud-shared attachments")
+    @MainActor
+    func moveOutboxMessageToDraftRestoresAttachments() async throws {
+        let store = try MailStore()
+        try store.bindToUser("user-outbox-att-\(UUID().uuidString)")
+        let engine = SyncEngine(store: store, credentials: InMemoryCredentialStore())
+
+        let knownShare = FileShareDTO(
+            id: "share-known-1",
+            token: "tok-known",
+            filename: "large-video.mov",
+            contentType: "video/quicktime",
+            sizeBytes: 42_000_000,
+            shareURL: "https://files.example.com/s/tok-known",
+            downloadURL: "https://files.example.com/d/tok-known",
+            expiresAt: "2026-12-30T00:00:00Z"
+        )
+        engine.sharedFiles = [knownShare]
+
+        let pdfBytes = Data("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n".utf8)
+        let txtBytes = Data("Hello attachment notes\nLine 2".utf8)
+        let payload = CennadAPIClient.SendEmailPayload(
+            accountId: "acc-1",
+            to: ["alice@example.com"],
+            subject: "With Attachments",
+            textBody: "See attached.",
+            attachments: [
+                .init(filename: "report.pdf", contentType: "application/pdf", data: pdfBytes),
+                .init(filename: "notes.txt", contentType: "text/plain", data: txtBytes)
+            ],
+            sharedAttachmentIds: ["share-known-1", "share-unknown-2"]
+        )
+
+        let queued = engine.enqueueOutboundEmail(payload)
+        let restored = try #require(engine.moveOutboxMessageToDraft(id: queued.id))
+        #expect(engine.outboxMessages.isEmpty)
+        #expect(restored.attachments.count == 4)
+
+        let pdfAtt = try #require(restored.attachments.first(where: { $0.filename == "report.pdf" }))
+        #expect(pdfAtt.contentType == "application/pdf")
+        #expect(pdfAtt.sizeBytes == pdfBytes.count)
+        #expect(pdfAtt.isCloudShare == false)
+        #expect(pdfAtt.uploadedShareId == nil)
+        #expect(pdfAtt.localPath.contains(restored.id.uuidString.lowercased()))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: pdfAtt.localPath)) == pdfBytes)
+
+        let txtAtt = try #require(restored.attachments.first(where: { $0.filename == "notes.txt" }))
+        #expect(txtAtt.contentType == "text/plain")
+        #expect(txtAtt.sizeBytes == txtBytes.count)
+        #expect(txtAtt.isCloudShare == false)
+        #expect(txtAtt.uploadedShareId == nil)
+        #expect(txtAtt.localPath.contains(restored.id.uuidString.lowercased()))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: txtAtt.localPath)) == txtBytes)
+
+        let knownCloudAtt = try #require(restored.attachments.first(where: { $0.uploadedShareId == "share-known-1" }))
+        #expect(knownCloudAtt.isCloudShare == true)
+        #expect(knownCloudAtt.filename == "large-video.mov")
+        #expect(knownCloudAtt.contentType == "video/quicktime")
+        #expect(knownCloudAtt.sizeBytes == 42_000_000)
+
+        let unknownCloudAtt = try #require(restored.attachments.first(where: { $0.uploadedShareId == "share-unknown-2" }))
+        #expect(unknownCloudAtt.isCloudShare == true)
+        #expect(unknownCloudAtt.filename == "Shared attachment")
+        #expect(unknownCloudAtt.contentType == "application/octet-stream")
+        #expect(unknownCloudAtt.sizeBytes == 0)
+
+        let persistedDrafts = try store.listLocalDrafts()
+        let persisted = try #require(persistedDrafts.first(where: { $0.id == restored.id }))
+        #expect(persisted.attachments.count == 4)
+        #expect(persisted.attachments.first(where: { $0.filename == "report.pdf" })?.localPath == pdfAtt.localPath)
+        #expect(persisted.attachments.first(where: { $0.uploadedShareId == "share-known-1" })?.isCloudShare == true)
+        #expect(persisted.attachments.first(where: { $0.uploadedShareId == "share-unknown-2" })?.uploadedShareId == "share-unknown-2")
+
+        // Backwards compatibility: DraftAttachment without uploadedShareId decodes cleanly
+        let legacyJSON = #"{"id":"11111111-1111-1111-1111-111111111111","filename":"old.txt","contentType":"text/plain","localPath":"/tmp/old.txt","sizeBytes":12,"isCloudShare":false}"#
+        let decodedLegacy = try JSONDecoder().decode(DraftAttachment.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.uploadedShareId == nil)
+
+        engine.deleteDraft(id: restored.id)
+        #expect(!FileManager.default.fileExists(atPath: pdfAtt.localPath))
+        #expect(!FileManager.default.fileExists(atPath: txtAtt.localPath))
+    }
+
     @Test("messagesInThread returns full decompressed text and HTML bodies for all hydrated messages")
     func messagesInThreadReturnsFullBodies() throws {
         let store = try MailStore()

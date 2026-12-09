@@ -1805,7 +1805,40 @@ public final class SyncEngine {
     @discardableResult
     public func moveOutboxMessageToDraft(id: String) -> ComposeDraft? {
         guard let item = outboxMessages.first(where: { $0.id == id }) else { return nil }
-        let draft = item.toComposeDraft()
+        var draft = item.toComposeDraft()
+        var restoredAttachments: [DraftAttachment] = []
+
+        for att in item.payload.attachments {
+            guard let data = Data(base64Encoded: att.base64),
+                  let staged = try? store.stageDraftAttachmentData(
+                      draftId: draft.id,
+                      filename: att.filename,
+                      contentType: att.contentType,
+                      data: data,
+                      isCloudShare: false
+                  ) else {
+                continue
+            }
+            restoredAttachments.append(staged)
+        }
+
+        for shareId in item.payload.sharedAttachmentIds {
+            let trimmedId = shareId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedId.isEmpty else { continue }
+            let known = sharedFiles.first(where: { $0.id == trimmedId })
+            restoredAttachments.append(
+                DraftAttachment(
+                    filename: known?.filename ?? "Shared attachment",
+                    contentType: known?.contentType ?? "application/octet-stream",
+                    localPath: "",
+                    sizeBytes: Int(known?.sizeBytes ?? 0),
+                    isCloudShare: true,
+                    uploadedShareId: trimmedId
+                )
+            )
+        }
+
+        draft.attachments = restoredAttachments
         saveDraft(draft)
         deleteOutboxMessage(id: id)
         return draft

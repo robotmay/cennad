@@ -908,6 +908,12 @@ private struct OutboxRowView: View {
                             .foregroundStyle(.secondary)
                     }
 
+                    if !item.payload.attachments.isEmpty || !item.payload.sharedAttachmentIds.isEmpty {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+
                     Text(MailStore.formatListTimestamp(item.createdAt))
                         .font(.system(size: timestampFontSize))
                         .foregroundStyle(.secondary)

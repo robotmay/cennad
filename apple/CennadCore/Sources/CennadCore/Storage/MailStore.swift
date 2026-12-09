@@ -2592,25 +2592,15 @@ public final class MailStore: Sendable {
         attachmentCacheDirectory.appendingPathComponent("Drafts", isDirectory: true)
     }
 
-    public func stageDraftAttachment(
+    private func prepareDraftAttachmentTarget(
         draftId: UUID,
-        sourceURL: URL,
-        isCloudShare: Bool = false
-    ) throws -> DraftAttachment {
-        let scoped = sourceURL.startAccessingSecurityScopedResource()
-        defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
-
-        let resolvedURL = sourceURL.resolvingSymlinksInPath()
-        let resourceValues = try resolvedURL.resourceValues(forKeys: [.fileSizeKey])
-        let fileSize = resourceValues.fileSize
-            ?? ((try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)[.size] as? NSNumber)?.intValue ?? 0)
-
-        let rawName = resolvedURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
-        let safeName = (rawName.isEmpty ? "attachment" : rawName)
+        rawFilename: String
+    ) throws -> (attId: UUID, safeName: String, destURL: URL) {
+        let trimmed = rawFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = (trimmed.isEmpty ? "attachment" : trimmed)
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "\\", with: "_")
             .replacingOccurrences(of: "\0", with: "_")
-        let contentType = UTType(filenameExtension: resolvedURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
 
         let draftDir = draftAttachmentsRootDirectory.appendingPathComponent(draftId.uuidString.lowercased(), isDirectory: true)
         let fm = FileManager.default
@@ -2625,17 +2615,65 @@ public final class MailStore: Sendable {
         if fm.fileExists(atPath: destURL.path) {
             try? fm.removeItem(at: destURL)
         }
-        try fm.copyItem(at: resolvedURL, to: destURL)
+        return (attId, safeName, destURL)
+    }
+
+    public func stageDraftAttachment(
+        draftId: UUID,
+        sourceURL: URL,
+        isCloudShare: Bool = false
+    ) throws -> DraftAttachment {
+        let scoped = sourceURL.startAccessingSecurityScopedResource()
+        defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+
+        let resolvedURL = sourceURL.resolvingSymlinksInPath()
+        let resourceValues = try resolvedURL.resourceValues(forKeys: [.fileSizeKey])
+        let fileSize = resourceValues.fileSize
+            ?? ((try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)[.size] as? NSNumber)?.intValue ?? 0)
+
+        let target = try prepareDraftAttachmentTarget(draftId: draftId, rawFilename: resolvedURL.lastPathComponent)
+        let contentType = UTType(filenameExtension: resolvedURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+
+        let fm = FileManager.default
+        try fm.copyItem(at: resolvedURL, to: target.destURL)
         #if os(macOS)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destURL.path)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.destURL.path)
         #endif
 
         return DraftAttachment(
-            id: attId,
-            filename: safeName,
+            id: target.attId,
+            filename: target.safeName,
             contentType: contentType,
-            localPath: destURL.path,
+            localPath: target.destURL.path,
             sizeBytes: fileSize,
+            isCloudShare: isCloudShare
+        )
+    }
+
+    public func stageDraftAttachmentData(
+        draftId: UUID,
+        filename: String,
+        contentType: String,
+        data: Data,
+        isCloudShare: Bool = false
+    ) throws -> DraftAttachment {
+        let target = try prepareDraftAttachmentTarget(draftId: draftId, rawFilename: filename)
+        let trimmedType = contentType.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedContentType = trimmedType.isEmpty
+            ? (UTType(filenameExtension: URL(fileURLWithPath: target.safeName).pathExtension)?.preferredMIMEType ?? "application/octet-stream")
+            : trimmedType
+
+        try data.write(to: target.destURL, options: .atomic)
+        #if os(macOS)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.destURL.path)
+        #endif
+
+        return DraftAttachment(
+            id: target.attId,
+            filename: target.safeName,
+            contentType: resolvedContentType,
+            localPath: target.destURL.path,
+            sizeBytes: data.count,
             isCloudShare: isCloudShare
         )
     }
