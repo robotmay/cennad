@@ -150,24 +150,38 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
         #endif
     }
 
+    private static let measureHeightJS = """
+    (function() {
+      var root = document.getElementById('cennad-content');
+      var body = document.body;
+      var docEl = document.documentElement;
+      var vh = window.innerHeight || 0;
+      var measured = 0;
+      if (root) {
+        var r = root.getBoundingClientRect();
+        var bStyle = body ? window.getComputedStyle(body) : null;
+        var hStyle = docEl ? window.getComputedStyle(docEl) : null;
+        var bottomPad = (bStyle ? (parseFloat(bStyle.paddingBottom) || 0) : 0)
+          + (hStyle ? (parseFloat(hStyle.paddingBottom) || 0) : 0);
+        var contentBottom = Math.max(0, r.top) + Math.max(r.height, root.scrollHeight);
+        measured = Math.ceil(contentBottom + bottomPad);
+      }
+      var bodyOverflow = (body && body.scrollHeight > vh + 1) ? Math.ceil(body.scrollHeight) : 0;
+      var docOverflow = (docEl && docEl.scrollHeight > vh + 1) ? Math.ceil(docEl.scrollHeight) : 0;
+      if (measured === 0) {
+        var rectH = docEl ? Math.ceil(docEl.getBoundingClientRect().height) : 0;
+        var bodyScrollH = body ? Math.ceil(body.scrollHeight) : 0;
+        var docScrollH = docEl ? Math.ceil(docEl.scrollHeight) : 0;
+        return Math.max(rectH, bodyScrollH, docScrollH);
+      }
+      return Math.max(measured, bodyOverflow, docOverflow);
+    })()
+    """
+
     #if os(macOS)
     func measureMacContentHeight(of webView: WKWebView) {
         guard let onHeightChange else { return }
-        let js = """
-        (function() {
-          var content = document.getElementById('cennad-content');
-          if (content) {
-            return Math.ceil(content.getBoundingClientRect().height) + 32;
-          }
-          var docEl = document.documentElement;
-          var body = document.body;
-          var rectH = docEl ? Math.ceil(docEl.getBoundingClientRect().height) : 0;
-          var docScrollH = docEl ? Math.ceil(docEl.scrollHeight) : 0;
-          var bodyScrollH = body ? Math.ceil(body.scrollHeight) + 32 : 0;
-          return Math.max(rectH, docScrollH, bodyScrollH);
-        })()
-        """
-        webView.evaluateJavaScript(js, in: nil, in: .defaultClient) { [weak self] result in
+        webView.evaluateJavaScript(Self.measureHeightJS, in: nil, in: .defaultClient) { [weak self] result in
             guard let self,
                   case .success(let value) = result,
                   let raw = value as? NSNumber else { return }
@@ -219,7 +233,7 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
           if (!root) return;
 
           function reportHeight() {
-            var h = Math.ceil(root.getBoundingClientRect().height) + 32;
+            var h = \(Self.measureHeightJS);
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cennadHeight) {
               window.webkit.messageHandlers.cennadHeight.postMessage(h);
             }

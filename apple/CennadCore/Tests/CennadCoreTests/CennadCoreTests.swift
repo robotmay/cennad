@@ -236,6 +236,14 @@ struct CennadCoreTests {
         #expect(withPNG.contains("proof.jpg"))
         #expect(!withPNG.contains("evil.svg"))
 
+        let wrappedParagraphs = HardenedHTMLBuilder.wrapSanitizedBody(
+            "<p>Welcome</p><p><a href=\"https://example.com\">Confirm</a></p>"
+        )
+        #expect(!wrappedParagraphs.contains("html, body {"))
+        #expect(wrappedParagraphs.contains("html {\n      margin: 0;\n      padding: 0;\n    }"))
+        #expect(wrappedParagraphs.contains("body {\n      margin: 0;\n      padding: 16px 18px;"))
+        #expect(wrappedParagraphs.contains("#cennad-content {\n      display: flow-root;\n    }"))
+
         // AttachmentItem MIME type fallback for generic application/octet-stream attachments
         let octetPDF = AttachmentItem(partId: "2", filename: "invoice.pdf", contentType: "application/octet-stream", sizeBytes: 12000)
         #expect(octetPDF.isPDF == true)

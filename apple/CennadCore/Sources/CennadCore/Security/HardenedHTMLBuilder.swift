@@ -98,7 +98,11 @@ public enum HardenedHTMLBuilder {
           <style>
             :root { color-scheme: light dark; }
             * { box-sizing: border-box; }
-            html, body {
+            html {
+              margin: 0;
+              padding: 0;
+            }
+            body {
               margin: 0;
               padding: 16px 18px;
               font-family: -apple-system, BlinkMacSystemFont, sans-serif;
@@ -107,6 +111,11 @@ public enum HardenedHTMLBuilder {
               word-wrap: break-word;
               overflow-wrap: anywhere;
             }
+            #cennad-content {
+              display: flow-root;
+            }
+            #cennad-content > :first-child { margin-top: 0; }
+            #cennad-content > :last-child { margin-bottom: 0; }
             img, table { max-width: 100%; height: auto; }
             img { border-radius: 6px; }
             img[data-cennad-remote-url]:not([src]) {
