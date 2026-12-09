@@ -52,6 +52,7 @@ public struct ComposeMessageView: View {
     @State private var subject: String = ""
     @State private var bodyText: String = ""
     @State private var attachedFiles: [AttachedFileItem] = []
+    @State private var useCloudLinksForAll: Bool = false
 
     @State private var showFileImporter: Bool = false
     @State private var isDropTargeted: Bool = false
@@ -98,6 +99,16 @@ public struct ComposeMessageView: View {
     private var windowTitle: String {
         let trimmed = subject.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "New Message" : trimmed
+    }
+
+    private var allAttachmentsAreCloudShares: Bool {
+        !attachedFiles.isEmpty && attachedFiles.allSatisfy(\.isCloudShare)
+    }
+
+    private var canRevertAnyToInline: Bool {
+        attachedFiles.contains {
+            $0.localFileURL != nil && $0.sizeBytes < engine.fileSharingConfig.thresholdBytes
+        }
     }
 
     private var allEffectiveRecipients: [String] {
@@ -372,14 +383,47 @@ public struct ComposeMessageView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
-                        .padding(.bottom, attachedFiles.contains(where: \.isCloudShare) ? 2 : 8)
+                        .padding(.bottom, engine.fileSharingConfig.enabled ? 4 : 8)
                     }
-                    if attachedFiles.contains(where: \.isCloudShare) {
-                        Text("Large attachments upload to Cennad storage and send as \(engine.fileSharingConfig.defaultTtlDays)-day download links.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 6)
+                    if engine.fileSharingConfig.enabled {
+                        HStack(spacing: 8) {
+                            Toggle("Send all as cloud links", isOn: Binding(
+                                get: { allAttachmentsAreCloudShares },
+                                set: { setAllCloudLinks($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .disabled(allAttachmentsAreCloudShares && !canRevertAnyToInline)
+
+                            Text("Send all as cloud links")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(allAttachmentsAreCloudShares ? .primary : .secondary)
+                                .onTapGesture {
+                                    guard !(allAttachmentsAreCloudShares && !canRevertAnyToInline) else { return }
+                                    setAllCloudLinks(!allAttachmentsAreCloudShares)
+                                }
+
+                            Spacer(minLength: 8)
+
+                            let totalBytes = attachedFiles.reduce(Int64(0)) { $0 + $1.sizeBytes }
+                            let totalLabel = totalBytes > 0
+                                ? ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+                                : nil
+                            if attachedFiles.contains(where: \.isCloudShare) {
+                                Text(totalLabel.map { "\($0) · \(engine.fileSharingConfig.defaultTtlDays)-day links" } ?? "\(engine.fileSharingConfig.defaultTtlDays)-day links")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            } else if let totalLabel {
+                                Text("\(totalLabel) attached")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 7)
                     }
                 }
                 Divider()
@@ -641,6 +685,9 @@ public struct ComposeMessageView: View {
             )
         }
         attachedFiles = hydratedAttachments
+        useCloudLinksForAll = !hydratedAttachments.isEmpty
+            && hydratedAttachments.allSatisfy(\.isCloudShare)
+            && hydratedAttachments.contains(where: { $0.sizeBytes < engine.fileSharingConfig.thresholdBytes })
 
         DispatchQueue.main.async {
             if initialDraft.isReply && !initialDraft.toRecipients.isEmpty {
@@ -727,12 +774,17 @@ public struct ComposeMessageView: View {
         let current = attachedFiles[idx]
         let nextCloud = !current.isCloudShare
         if !nextCloud {
+            let existingInline = attachedFiles
+                .filter { !$0.isCloudShare && $0.id != id }
+                .reduce(Int64(0)) { $0 + $1.sizeBytes }
             guard current.sizeBytes < engine.fileSharingConfig.thresholdBytes,
+                  (existingInline + current.sizeBytes) <= engine.fileSharingConfig.thresholdBytes,
                   let localURL = current.localFileURL,
                   let data = try? Data(contentsOf: localURL) else {
                 errorMessage = "'\(current.filename)' is too large or unavailable locally to attach directly."
                 return
             }
+            useCloudLinksForAll = false
             attachedFiles[idx].inlinePayload = CennadAPIClient.OutboundAttachmentPayload(
                 filename: current.filename,
                 contentType: current.contentType,
@@ -743,6 +795,43 @@ public struct ComposeMessageView: View {
         }
         attachedFiles[idx].isCloudShare = nextCloud
         attachedFiles[idx].draftAttachment?.isCloudShare = nextCloud
+        scheduleAutoSaveDraft()
+    }
+
+    private func setAllCloudLinks(_ enabled: Bool) {
+        useCloudLinksForAll = enabled
+        errorMessage = nil
+        if enabled {
+            for idx in attachedFiles.indices {
+                attachedFiles[idx].isCloudShare = true
+                attachedFiles[idx].inlinePayload = nil
+                attachedFiles[idx].draftAttachment?.isCloudShare = true
+            }
+        } else {
+            var runningInlineBytes: Int64 = 0
+            let threshold = engine.fileSharingConfig.thresholdBytes
+            for idx in attachedFiles.indices {
+                let item = attachedFiles[idx]
+                if !item.isCloudShare {
+                    runningInlineBytes += item.sizeBytes
+                    continue
+                }
+                guard item.sizeBytes < threshold,
+                      (runningInlineBytes + item.sizeBytes) <= threshold,
+                      let localURL = item.localFileURL,
+                      let data = try? Data(contentsOf: localURL) else {
+                    continue
+                }
+                attachedFiles[idx].inlinePayload = CennadAPIClient.OutboundAttachmentPayload(
+                    filename: item.filename,
+                    contentType: item.contentType,
+                    data: data
+                )
+                attachedFiles[idx].isCloudShare = false
+                attachedFiles[idx].draftAttachment?.isCloudShare = false
+                runningInlineBytes += item.sizeBytes
+            }
+        }
         scheduleAutoSaveDraft()
     }
 
@@ -781,7 +870,7 @@ public struct ComposeMessageView: View {
             }
 
             let shouldCloudShare = fsCfg.enabled
-                && (rawSize >= fsCfg.thresholdBytes || (runningInlineBytes + rawSize) > fsCfg.thresholdBytes)
+                && (useCloudLinksForAll || rawSize >= fsCfg.thresholdBytes || (runningInlineBytes + rawSize) > fsCfg.thresholdBytes)
 
             do {
                 let staged = try engine.stageDraftAttachment(
