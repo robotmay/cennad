@@ -13,7 +13,7 @@ public final class MCPSocketServer: @unchecked Sendable {
     private var serverFD: Int32 = -1
     private var isRunningFlag: Bool = false
 
-    private static let maxLineBytes = 1_048_576
+    private static let maxLineBytes = 16_777_216
 
     public init(
         socketPath: String = MCPConfigInstaller.defaultSocketURL.path,
@@ -183,7 +183,7 @@ public final class MCPSocketServer: @unchecked Sendable {
             if readCount > 0 {
                 buffer.append(contentsOf: chunk[0..<readCount])
                 if buffer.count > maxLineBytes {
-                    let errLine = #"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Request line exceeds 1 MB limit"}}"# + "\n"
+                    let errLine = #"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Request line exceeds 16 MB limit"}}"# + "\n"
                     _ = writeAll(fd: clientFD, data: Data(errLine.utf8))
                     return
                 }
@@ -231,6 +231,7 @@ private final class OfflineMCPLocalStubBackend: MCPBackend, @unchecked Sendable 
     func getMessageMetadata(id: String) async throws -> StoredMessage? { nil }
     func hydrateAndLoadMessage(id: String) async throws -> StoredMessage? { nil }
     func downloadAttachment(messageId: String, partId: String, filename: String) async throws -> Data { Data() }
+    func resolveRemoteImages(for messageId: String, fetchIfNeeded: Bool) async -> [String: String] { [:] }
     func createDraft(_ input: MCPDraftInput) async throws -> MCPCreatedDraftResult {
         throw NSError(domain: "CennadMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "Cennad is not currently running."])
     }
@@ -397,7 +398,7 @@ public enum MCPSocketClient {
                 if byte != 0x0D {
                     line.append(byte)
                 }
-                if line.count > 1_048_576 {
+                if line.count > 16_777_216 {
                     return line
                 }
             } else if n == 0 {

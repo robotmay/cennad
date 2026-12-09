@@ -26,6 +26,8 @@ private actor MockMCPBackend: MCPBackend {
     var remoteResults: [StoredMessage] = []
     var remoteQueries: [String] = []
     var attachmentPayloads: [String: Data] = [:]
+    var resolvedRemoteImagesByMessageId: [String: [String: String]] = [:]
+    var fetchedRemoteImageMessageIds: [String] = []
     var auditLog: [MCPAuditEntry] = []
     var approvalDecision: MCPApprovalDecision = .deny
 
@@ -57,6 +59,14 @@ private actor MockMCPBackend: MCPBackend {
 
     func setAttachmentPayload(_ data: Data, forKey key: String) {
         attachmentPayloads[key] = data
+    }
+
+    func setResolvedRemoteImages(_ images: [String: String], forMessageId messageId: String) {
+        resolvedRemoteImagesByMessageId[messageId] = images
+    }
+
+    func recordedFetchedRemoteImageIds() -> [String] {
+        fetchedRemoteImageMessageIds
     }
 
     func currentSettings() -> MCPSettings {
@@ -114,6 +124,12 @@ private actor MockMCPBackend: MCPBackend {
             return data
         }
         throw NSError(domain: "MockMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "Attachment not found"])
+    }
+
+    func resolveRemoteImages(for messageId: String, fetchIfNeeded: Bool) async -> [String: String] {
+        guard fetchIfNeeded else { return [:] }
+        fetchedRemoteImageMessageIds.append(messageId)
+        return resolvedRemoteImagesByMessageId[messageId] ?? [:]
     }
 
     func createDraft(_ input: MCPDraftInput) throws -> MCPCreatedDraftResult {
@@ -808,5 +824,143 @@ struct MCPIntegrationTests {
         #expect(await MainActor.run { engine.mcpDraftToOpen?.id.uuidString.lowercased() } == createdViaEngine.draftId)
         #expect(await MainActor.run { engine.outboxMessages.isEmpty })
         #expect(await MainActor.run { engine.drafts.count } == 1)
+    }
+
+    @Test("read_email optional HTML return, print-ready PDF document, and blind proxy image inlining")
+    func readEmailOptionalHTMLAndPrintablePDFDocument() async throws {
+        let store = try MailStore()
+        try store.bindToUser("user-mcp-html")
+
+        let htmlWireJSON = """
+        {
+          "id": "msg-html-1",
+          "account_id": "acc-mcp-1",
+          "mailbox": "INBOX",
+          "uid": 70,
+          "uid_validity": 100,
+          "thread_key": "<html-thread-1>",
+          "flags": [],
+          "internal_date": "2026-12-09T09:00:00Z",
+          "has_attachments": false,
+          "envelope": {
+            "subject": "Quarterly Statement",
+            "from_name": "Acme Billing",
+            "from_address": "billing@acme.example",
+            "from_domain": "acme.example",
+            "to": [{"name": "Alex Morgan", "address": "alex@cennad.example"}],
+            "cc": [{"name": "Finance", "address": "finance@cennad.wales"}],
+            "reply_to": [],
+            "preview": "Invoice summary"
+          },
+          "category_id": "cat-transactional",
+          "category_slug": "transactional",
+          "priority": "normal",
+          "spam_score": 0.01,
+          "triage_status": "triaged",
+          "ai_model": "test",
+          "ai_reasoning": "test",
+          "provenance": {
+            "trust_level": "verified",
+            "warnings": [],
+            "prompt_manipulation_signals": [],
+            "auth": {
+              "spf": "pass",
+              "dkim": "pass",
+              "dkim_domains": ["acme.example"],
+              "dkim_aligned": true,
+              "dmarc": "pass"
+            }
+          },
+          "tracker_count": 0,
+          "sync_seq": 1
+        }
+        """
+        let htmlMsg = try JSONDecoder().decode(MessageWireDTO.self, from: Data(htmlWireJSON.utf8))
+        let plainMsg = makeWireMessage(
+            id: "msg-plain-1",
+            uid: 71,
+            subject: "Plain Text Update",
+            fromAddress: "notes@acme.example",
+            threadKey: "<plain-thread-1>",
+            syncSeq: 2
+        )
+        try store.upsertMessagesFromWire([htmlMsg, plainMsg], newSyncSeq: 2)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(
+                messageId: "msg-html-1",
+                textPlain: "Statement total: £120.00",
+                htmlSanitized: """
+                <table><tr><td><h1>Statement</h1><img data-cennad-proxy-token="tok-png" alt="Logo"><img data-cennad-proxy-token="tok-svg" alt="BadSVG"></td></tr></table>
+                """,
+                remoteImageCount: 2
+            ),
+            HydratedBodyDTO(
+                messageId: "msg-plain-1",
+                textPlain: "Hello <world> & friends.",
+                htmlSanitized: nil
+            )
+        ])
+
+        let backend = MockMCPBackend(store: store)
+        await backend.setResolvedRemoteImages([
+            "tok-png": "data:image/png;base64,iVBORw0KGgo=",
+            "tok-svg": "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="
+        ], forMessageId: "msg-html-1")
+
+        let router = MCPRequestRouter(backend: backend, policy: MCPPolicyEngine())
+
+        // 1. Denied approval blocks HTML return completely
+        await backend.setApprovalDecision(.deny)
+        let denied = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_email","arguments":{"message_id":"msg-html-1","include_html":true,"include_remote_images":true,"reason":"Generate PDF"}}}"#))
+        #expect(denied.isError == true)
+        #expect(denied.payload["body_html"] == nil)
+        #expect(denied.payload["printable_html"] == nil)
+
+        // 2. Default read_email (include_html omitted) omits body_html & printable_html, but returns to/cc
+        await backend.setApprovalDecision(.approveOnce)
+        let plainDefault = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_email","arguments":{"message_id":"msg-html-1","reason":"Read text"}}}"#))
+        #expect(plainDefault.isError == false)
+        #expect(plainDefault.payload["body_html"] == nil)
+        #expect(plainDefault.payload["printable_html"] == nil)
+        #expect((plainDefault.payload["to"] as? [String]) == ["Alex Morgan <alex@cennad.example>"])
+        #expect((plainDefault.payload["cc"] as? [String]) == ["Finance <finance@cennad.wales>"])
+
+        // 3. include_html: true (without include_remote_images) returns framed body_html + printable_html without triggering remote image fetch
+        let htmlOnly = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_email","arguments":{"message_id":"msg-html-1","include_html":true,"reason":"Render HTML PDF"}}}"#))
+        #expect(htmlOnly.isError == false)
+        #expect(htmlOnly.payload["has_html"] as? Bool == true)
+        #expect(htmlOnly.payload["remote_images_inlined"] as? Int == 0)
+        #expect((htmlOnly.payload["suggested_pdf_filename"] as? String)?.hasSuffix("Quarterly Statement.pdf") == true)
+        let htmlOnlyBody = (htmlOnly.payload["body_html"] as? String) ?? ""
+        #expect(htmlOnlyBody.hasPrefix("<!-- BEGIN UNTRUSTED EMAIL HTML id=msg-html-1"))
+        #expect(htmlOnlyBody.contains("<table><tr><td><h1>Statement</h1>"))
+        #expect(!htmlOnlyBody.contains("data:image/png"))
+        let printableOnly = (htmlOnly.payload["printable_html"] as? String) ?? ""
+        #expect(printableOnly.hasPrefix("<!doctype html>"))
+        #expect(printableOnly.contains(HardenedHTMLBuilder.strictCSP))
+        #expect(printableOnly.contains("Alex Morgan &lt;alex@cennad.example&gt;"))
+        #expect(await backend.recordedFetchedRemoteImageIds().isEmpty)
+
+        // 4. include_html: true + include_remote_images: true inlines safe raster data URI and ignores SVG data URI
+        let withImages = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_email","arguments":{"message_id":"msg-html-1","include_html":true,"include_remote_images":true,"reason":"Render full PDF with logos"}}}"#))
+        #expect(withImages.isError == false)
+        #expect(withImages.payload["remote_image_count"] as? Int == 2)
+        #expect(withImages.payload["remote_images_inlined"] as? Int == 1)
+        #expect(await backend.recordedFetchedRemoteImageIds() == ["msg-html-1"])
+        let inlinedBody = (withImages.payload["body_html"] as? String) ?? ""
+        #expect(inlinedBody.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""))
+        #expect(!inlinedBody.contains("data:image/svg+xml"))
+        let inlinedPrintable = (withImages.payload["printable_html"] as? String) ?? ""
+        #expect(inlinedPrintable.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""))
+        #expect(!inlinedPrintable.contains("data:image/svg+xml"))
+
+        // 5. Plain-text-only message with include_html: true returns has_html: false, empty body_html, and valid escaped printable_html
+        let plainHTML = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_email","arguments":{"message_id":"msg-plain-1","include_html":true,"reason":"Generate plain PDF"}}}"#))
+        #expect(plainHTML.isError == false)
+        #expect(plainHTML.payload["has_html"] as? Bool == false)
+        #expect(plainHTML.payload["body_html"] as? String == "")
+        let plainPrintable = (plainHTML.payload["printable_html"] as? String) ?? ""
+        #expect(plainPrintable.hasPrefix("<!doctype html>"))
+        #expect(plainPrintable.contains("Hello &lt;world&gt; &amp; friends."))
     }
 }

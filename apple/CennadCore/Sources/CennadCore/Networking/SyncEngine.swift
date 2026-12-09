@@ -3536,6 +3536,14 @@ private final class SyncEngineMCPBackend: MCPBackend, @unchecked Sendable {
         return try await engine.downloadAttachment(messageId: messageId, partId: partId, filename: filename)
     }
 
+    func resolveRemoteImages(for messageId: String, fetchIfNeeded: Bool) async -> [String: String] {
+        guard let engine = await MainActor.run(body: { self.engine }) else { return [:] }
+        if fetchIfNeeded {
+            await engine.loadRemoteImages(for: messageId)
+        }
+        return await MainActor.run { engine.loadedRemoteImages[messageId] ?? [:] }
+    }
+
     func createDraft(_ input: MCPDraftInput) async throws -> MCPCreatedDraftResult {
         try await MainActor.run {
             guard let engine else { throw CennadAPIError.unauthorized }

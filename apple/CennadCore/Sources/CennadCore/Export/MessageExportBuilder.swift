@@ -95,12 +95,7 @@ public enum MessageExportBuilder {
         let bodyFragment: String
         let rawHTML = (message.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !rawHTML.isEmpty {
-            var substituted = rawHTML
-            for (token, dataURI) in resolvedProxyDataURIs where dataURI.hasPrefix("data:image/") && !dataURI.hasPrefix("data:image/svg") {
-                let needle = "data-cennad-proxy-token=\"\(token)\""
-                let replacement = "src=\"\(escapeHTML(dataURI))\" \(needle)"
-                substituted = substituted.replacingOccurrences(of: needle, with: replacement)
-            }
+            let substituted = Self.inlineSafeProxyImages(in: rawHTML, resolvedProxyDataURIs: resolvedProxyDataURIs).html
             bodyFragment = "<div id=\"cennad-content\">\(substituted)</div>"
         } else {
             let plain = message.readablePlainTextBody
@@ -258,7 +253,25 @@ public enum MessageExportBuilder {
         return Data(lines.joined(separator: "\r\n").utf8)
     }
 
-    private static func formattedAddress(name: String?, address: String) -> String {
+    /// Replaces `data-cennad-proxy-token` placeholders with safe raster `data:image/*` URIs (blocking SVG).
+    public static func inlineSafeProxyImages(
+        in html: String,
+        resolvedProxyDataURIs: [String: String]
+    ) -> (html: String, inlinedCount: Int) {
+        var substituted = html
+        var inlinedCount = 0
+        for (token, dataURI) in resolvedProxyDataURIs where dataURI.hasPrefix("data:image/") && !dataURI.hasPrefix("data:image/svg") {
+            let needle = "data-cennad-proxy-token=\"\(token)\""
+            if substituted.contains(needle) {
+                let replacement = "src=\"\(escapeHTML(dataURI))\" \(needle)"
+                substituted = substituted.replacingOccurrences(of: needle, with: replacement)
+                inlinedCount += 1
+            }
+        }
+        return (substituted, inlinedCount)
+    }
+
+    public static func formattedAddress(name: String?, address: String) -> String {
         let cleanAddr = sanitizeHeaderValue(address)
         let cleanName = sanitizeHeaderValue(name ?? "")
         if cleanName.isEmpty || cleanName.lowercased() == cleanAddr.lowercased() {
