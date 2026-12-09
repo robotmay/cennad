@@ -555,6 +555,10 @@ public struct ComposeMessageView: View {
             bodyText = "\n\n\(rawSig)"
         } else if initialDraft.bodyText.hasPrefix("\n") {
             bodyText = "\n\n\(rawSig)\(initialDraft.bodyText)"
+        } else if initialDraft.isReply, let quoteIdx = initialDraft.bodyText.range(of: "\n\nOn ") {
+            var updated = initialDraft.bodyText
+            updated.insert(contentsOf: "\n\n\(rawSig)", at: quoteIdx.lowerBound)
+            bodyText = updated
         } else {
             bodyText = "\(initialDraft.bodyText)\n\n\(rawSig)"
         }

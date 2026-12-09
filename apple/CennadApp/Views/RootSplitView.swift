@@ -284,7 +284,11 @@ private struct MCPApprovalSheetView: View {
         case .readEmail: return "Read Email Content"
         case .readAttachment: return "Read Attachment Content"
         case .searchEmails: return "Search Email Metadata"
-        case .createDraft: return "Create Draft Email (Will Not Send)"
+        case .createDraft:
+            if request.replyTargetSubject != nil {
+                return request.isReplyAll ? "Create Reply-All Draft (Will Not Send)" : "Create Reply Draft (Will Not Send)"
+            }
+            return "Create Draft Email (Will Not Send)"
         }
     }
 
@@ -327,6 +331,22 @@ private struct MCPApprovalSheetView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 if request.kind == .createDraft {
+                    if let targetSubj = request.replyTargetSubject, !targetSubj.isEmpty {
+                        let senderLabel = (request.replyTargetSender ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        LabeledContent("Replying To") {
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text(targetSubj)
+                                    .fontWeight(.medium)
+                                    .lineLimit(1)
+                                if !senderLabel.isEmpty {
+                                    Text(senderLabel)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
                     if let from = request.draftFromAddress, !from.isEmpty {
                         LabeledContent("From") {
                             Text(from)
@@ -485,7 +505,10 @@ private struct MCPApprovalSheetView: View {
                     .buttonStyle(.bordered)
                 }
 
-                Button(request.kind == .createDraft ? "Create Draft" : "Approve Once") {
+                let primaryLabel = request.kind == .createDraft
+                    ? (request.replyTargetSubject != nil ? "Create Reply Draft" : "Create Draft")
+                    : "Approve Once"
+                Button(primaryLabel) {
                     engine.resolveMCPApproval(requestId: request.id, decision: .approveOnce)
                 }
                 .buttonStyle(.borderedProminent)

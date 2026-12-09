@@ -57,6 +57,34 @@ public struct MCPDraftAttachmentPreview: Sendable, Equatable, Hashable, Identifi
     }
 }
 
+public struct MCPReplyPreview: Sendable, Equatable {
+    public let fromAddress: String?
+    public let to: [String]
+    public let cc: [String]
+    public let subject: String
+    public let inReplyTo: String?
+    public let originalSubject: String
+    public let originalSender: String
+
+    public init(
+        fromAddress: String?,
+        to: [String],
+        cc: [String],
+        subject: String,
+        inReplyTo: String?,
+        originalSubject: String,
+        originalSender: String
+    ) {
+        self.fromAddress = fromAddress
+        self.to = to
+        self.cc = cc
+        self.subject = subject
+        self.inReplyTo = inReplyTo
+        self.originalSubject = originalSubject
+        self.originalSender = originalSender
+    }
+}
+
 public struct MCPDraftInput: Sendable, Equatable {
     public let to: [String]
     public let cc: [String]
@@ -65,6 +93,8 @@ public struct MCPDraftInput: Sendable, Equatable {
     public let bodyText: String
     public let fromAddress: String?
     public let replyToMessageId: String?
+    public let replyAll: Bool
+    public let includeQuote: Bool
     public let attachmentPaths: [String]
     public let openInComposer: Bool
 
@@ -76,6 +106,8 @@ public struct MCPDraftInput: Sendable, Equatable {
         bodyText: String,
         fromAddress: String? = nil,
         replyToMessageId: String? = nil,
+        replyAll: Bool = false,
+        includeQuote: Bool = false,
         attachmentPaths: [String] = [],
         openInComposer: Bool = true
     ) {
@@ -86,6 +118,8 @@ public struct MCPDraftInput: Sendable, Equatable {
         self.bodyText = bodyText
         self.fromAddress = fromAddress
         self.replyToMessageId = replyToMessageId
+        self.replyAll = replyAll
+        self.includeQuote = includeQuote
         self.attachmentPaths = attachmentPaths
         self.openInComposer = openInComposer
     }
@@ -100,6 +134,9 @@ public struct MCPCreatedDraftResult: Sendable, Equatable {
     public let subject: String
     public let attachments: [DraftAttachment]
     public let openedInComposer: Bool
+    public let isReply: Bool
+    public let inReplyTo: String?
+    public let includedQuote: Bool
 
     public init(
         draftId: String,
@@ -109,7 +146,10 @@ public struct MCPCreatedDraftResult: Sendable, Equatable {
         bcc: [String],
         subject: String,
         attachments: [DraftAttachment],
-        openedInComposer: Bool
+        openedInComposer: Bool,
+        isReply: Bool = false,
+        inReplyTo: String? = nil,
+        includedQuote: Bool = false
     ) {
         self.draftId = draftId
         self.fromAddress = fromAddress
@@ -119,6 +159,9 @@ public struct MCPCreatedDraftResult: Sendable, Equatable {
         self.subject = subject
         self.attachments = attachments
         self.openedInComposer = openedInComposer
+        self.isReply = isReply
+        self.inReplyTo = inReplyTo
+        self.includedQuote = includedQuote
     }
 }
 
@@ -146,6 +189,9 @@ public struct MCPApprovalRequest: Identifiable, Sendable, Equatable {
     public let draftBccRecipients: [String]
     public let draftBodyPreview: String?
     public let draftAttachments: [MCPDraftAttachmentPreview]
+    public let replyTargetSubject: String?
+    public let replyTargetSender: String?
+    public let isReplyAll: Bool
     public let requestedAt: Date
 
     public init(
@@ -172,6 +218,9 @@ public struct MCPApprovalRequest: Identifiable, Sendable, Equatable {
         draftBccRecipients: [String] = [],
         draftBodyPreview: String? = nil,
         draftAttachments: [MCPDraftAttachmentPreview] = [],
+        replyTargetSubject: String? = nil,
+        replyTargetSender: String? = nil,
+        isReplyAll: Bool = false,
         requestedAt: Date = Date()
     ) {
         self.id = id
@@ -197,6 +246,9 @@ public struct MCPApprovalRequest: Identifiable, Sendable, Equatable {
         self.draftBccRecipients = draftBccRecipients
         self.draftBodyPreview = draftBodyPreview
         self.draftAttachments = draftAttachments
+        self.replyTargetSubject = replyTargetSubject
+        self.replyTargetSender = replyTargetSender
+        self.isReplyAll = isReplyAll
         self.requestedAt = requestedAt
     }
 }

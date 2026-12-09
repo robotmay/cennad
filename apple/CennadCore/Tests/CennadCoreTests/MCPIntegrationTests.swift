@@ -28,6 +28,8 @@ private actor MockMCPBackend: MCPBackend {
     var attachmentPayloads: [String: Data] = [:]
     var resolvedRemoteImagesByMessageId: [String: [String: String]] = [:]
     var fetchedRemoteImageMessageIds: [String] = []
+    var accounts: [MailAccountRecord] = []
+    var myAddresses: Set<String> = ["alex@cennad.example", "alex@studio.example"]
     var auditLog: [MCPAuditEntry] = []
     var approvalDecision: MCPApprovalDecision = .deny
 
@@ -132,6 +134,44 @@ private actor MockMCPBackend: MCPBackend {
         return resolvedRemoteImagesByMessageId[messageId] ?? [:]
     }
 
+    func prepareReplyPreview(
+        messageId: String,
+        replyAll: Bool,
+        overrideFromAddress: String?,
+        overrideTo: [String]?,
+        extraCc: [String],
+        overrideSubject: String?
+    ) throws -> MCPReplyPreview? {
+        guard let msg = try store.getMessage(id: messageId) else { return nil }
+        let base = replyAll
+            ? ComposeDraft.replyAll(to: msg, myAddresses: myAddresses, accounts: accounts, includeQuote: false)
+            : ComposeDraft.reply(to: msg, accounts: accounts, includeQuote: false)
+
+        let resolvedFrom = (overrideFromAddress?.isEmpty == false) ? overrideFromAddress : (base.fromAddress ?? "alex@cennad.example")
+        let resolvedTo = (overrideTo?.isEmpty == false) ? overrideTo! : base.toRecipients
+        let resolvedSubject = (overrideSubject?.isEmpty == false) ? overrideSubject! : base.subject
+
+        var mergedCc: [String] = []
+        var seen = Set(resolvedTo.map { $0.lowercased() })
+        for addr in base.ccRecipients + extraCc {
+            let trimmed = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed.lowercased()).inserted {
+                mergedCc.append(trimmed)
+            }
+        }
+
+        let origSender = msg.fromName.flatMap { !$0.isEmpty ? "\($0) <\(msg.fromAddress)>" : nil } ?? msg.fromAddress
+        return MCPReplyPreview(
+            fromAddress: resolvedFrom,
+            to: resolvedTo,
+            cc: mergedCc,
+            subject: resolvedSubject,
+            inReplyTo: base.inReplyTo,
+            originalSubject: msg.cleanSubject,
+            originalSender: origSender
+        )
+    }
+
     func createDraft(_ input: MCPDraftInput) throws -> MCPCreatedDraftResult {
         let draftId = UUID()
         var staged: [DraftAttachment] = []
@@ -145,6 +185,22 @@ private actor MockMCPBackend: MCPBackend {
         }
 
         let replyMsg = input.replyToMessageId.flatMap { try? store.getMessage(id: $0) }
+        let finalBody: String
+        let didIncludeQuote: Bool
+        if input.includeQuote, let replyMsg {
+            let senderLabel = replyMsg.fromName ?? replyMsg.fromAddress
+            let dateStr = replyMsg.envelope?.dateRaw ?? "earlier"
+            let quoted = replyMsg.readablePlainTextBody
+                .components(separatedBy: .newlines)
+                .map { "> \($0)" }
+                .joined(separator: "\n")
+            finalBody = "\(input.bodyText)\n\nOn \(dateStr), \(senderLabel) wrote:\n\(quoted)"
+            didIncludeQuote = true
+        } else {
+            finalBody = input.bodyText
+            didIncludeQuote = false
+        }
+
         let draft = ComposeDraft(
             id: draftId,
             accountId: replyMsg?.accountId ?? "acc-mcp-1",
@@ -153,7 +209,7 @@ private actor MockMCPBackend: MCPBackend {
             ccRecipients: input.cc,
             bccRecipients: input.bcc,
             subject: input.subject,
-            bodyText: input.bodyText,
+            bodyText: finalBody,
             inReplyTo: replyMsg?.threadKey,
             references: replyMsg?.threadKey.map { [$0] } ?? [],
             isReply: replyMsg != nil,
@@ -169,7 +225,10 @@ private actor MockMCPBackend: MCPBackend {
             bcc: draft.bccRecipients,
             subject: draft.subject,
             attachments: staged,
-            openedInComposer: input.openInComposer
+            openedInComposer: input.openInComposer,
+            isReply: replyMsg != nil,
+            inReplyTo: replyMsg?.threadKey,
+            includedQuote: didIncludeQuote
         )
     }
 
@@ -339,15 +398,15 @@ struct MCPIntegrationTests {
         let pingResp = decodeJSON(await router.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#))
         #expect(pingResp["result"] != nil)
 
-        // 3. tools/list exposes the 5 read-only tools + approval-gated create_draft (no send/delete/move)
+        // 3. tools/list exposes the 5 read-only tools + approval-gated create_draft & create_reply_draft (no send/delete/move)
         let toolsResp = decodeJSON(await router.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#))
         let tools = ((toolsResp["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
         let toolNames = Set(tools.compactMap { $0["name"] as? String })
-        #expect(toolNames == Set(["search_emails", "get_thread_outline", "list_categories", "read_email", "read_attachment", "create_draft"]))
+        #expect(toolNames == Set(["search_emails", "get_thread_outline", "list_categories", "read_email", "read_attachment", "create_draft", "create_reply_draft"]))
         for t in tools {
             let name = t["name"] as? String
             let ann = t["annotations"] as? [String: Any]
-            if name == "create_draft" {
+            if name == "create_draft" || name == "create_reply_draft" {
                 #expect(ann?["readOnlyHint"] as? Bool == false)
                 #expect(ann?["destructiveHint"] as? Bool == false)
             } else {
@@ -810,17 +869,15 @@ struct MCPIntegrationTests {
         defer {
             Task { @MainActor in try? engine.logout() }
         }
-        let createdViaEngine = try await MainActor.run {
-            try engine.mcpCreateDraft(
-                MCPDraftInput(
-                    to: ["friend@example.com"],
-                    subject: "Hello from SyncEngine",
-                    bodyText: "Checking in.",
-                    attachmentPaths: [pdfFile.path],
-                    openInComposer: true
-                )
+        let createdViaEngine = try await engine.mcpCreateDraft(
+            MCPDraftInput(
+                to: ["friend@example.com"],
+                subject: "Hello from SyncEngine",
+                bodyText: "Checking in.",
+                attachmentPaths: [pdfFile.path],
+                openInComposer: true
             )
-        }
+        )
         #expect(await MainActor.run { engine.mcpDraftToOpen?.id.uuidString.lowercased() } == createdViaEngine.draftId)
         #expect(await MainActor.run { engine.outboxMessages.isEmpty })
         #expect(await MainActor.run { engine.drafts.count } == 1)
@@ -962,5 +1019,167 @@ struct MCPIntegrationTests {
         let plainPrintable = (plainHTML.payload["printable_html"] as? String) ?? ""
         #expect(plainPrintable.hasPrefix("<!doctype html>"))
         #expect(plainPrintable.contains("Hello &lt;world&gt; &amp; friends."))
+    }
+
+    @Test("create_reply_draft resolves Reply-To, Reply-All Cc, Re: subject, quoting, attachments, excluded categories, and never sends")
+    func createReplyDraftEndToEnd() async throws {
+        let store = try MailStore()
+        try store.bindToUser("user-mcp-reply")
+
+        let wireJSON = """
+        {
+          "id": "reply-target-1",
+          "account_id": "acc-mcp-1",
+          "mailbox": "INBOX",
+          "uid": 91,
+          "uid_validity": 100,
+          "thread_key": "<thread-reply-91@partner.com>",
+          "flags": [],
+          "internal_date": "2026-12-09T08:00:00Z",
+          "has_attachments": false,
+          "envelope": {
+            "subject": "Re: Project Timeline",
+            "from_name": "Alice Partner",
+            "from_address": "alice@partner.com",
+            "from_domain": "partner.com",
+            "to": [
+              {"name": "Rob", "address": "alex@cennad.example"},
+              {"name": "Bob Team", "address": "bob@partner.com"}
+            ],
+            "cc": [
+              {"name": "Carol", "address": "carol@partner.com"},
+              {"name": "Alex Alias", "address": "alex+tag@studio.example"}
+            ],
+            "reply_to": [{"name": "Alice Direct", "address": "alice-direct@partner.com"}],
+            "date_raw": "Tue, 9 Dec 2026 08:00:00 +0000",
+            "preview": "Can you send the updated PDF?"
+          },
+          "category_id": "cat-personal",
+          "category_slug": "personal",
+          "priority": "normal",
+          "spam_score": 0.01,
+          "triage_status": "triaged",
+          "ai_model": "test",
+          "ai_reasoning": "test",
+          "provenance": {
+            "trust_level": "verified",
+            "warnings": [],
+            "prompt_manipulation_signals": [],
+            "auth": {"spf": "pass", "dkim": "pass", "dkim_domains": ["partner.com"], "dkim_aligned": true, "dmarc": "pass"}
+          },
+          "tracker_count": 0,
+          "sync_seq": 1
+        }
+        """
+        let targetMsg = try JSONDecoder().decode(MessageWireDTO.self, from: Data(wireJSON.utf8))
+        let secMsg = makeWireMessage(
+            id: "reply-sec-1",
+            uid: 92,
+            subject: "Security Code",
+            fromAddress: "security@bank.example",
+            categorySlug: "security",
+            syncSeq: 2
+        )
+        try store.upsertMessagesFromWire([targetMsg, secMsg], newSyncSeq: 2)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(messageId: "reply-target-1", textPlain: "Line one of original.\nLine two of original.", htmlSanitized: nil)
+        ])
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mcp-reply-att-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let attFile = tmpDir.appendingPathComponent("schedule.pdf")
+        try Data("%PDF-1.4\nSchedule".utf8).write(to: attFile)
+
+        let backend = MockMCPBackend(store: store)
+        let router = MCPRequestRouter(backend: backend, policy: MCPPolicyEngine())
+
+        // 1. Missing message_id returns error cleanly
+        await backend.setApprovalDecision(.approveOnce)
+        let missingResp = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_reply_draft","arguments":{"message_id":"does-not-exist","body_text":"Hello","reason":"Reply"}}}"#))
+        #expect(missingResp.isError == true)
+
+        // 2. Excluded security category blocked cleanly before approval prompt
+        let beforeSec = await backend.approvalCount()
+        let secBlocked = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_reply_draft","arguments":{"message_id":"reply-sec-1","body_text":"No","reason":"Reply security"}}}"#))
+        #expect(secBlocked.isError == true)
+        #expect(await backend.approvalCount() == beforeSec)
+        #expect(try store.listMCPAuditEntries().contains(where: { $0.toolName == "create_reply_draft" && $0.outcome == "excluded" }))
+
+        // 3. Denial blocks creation cleanly and saves 0 drafts
+        await backend.setApprovalDecision(.deny)
+        let deniedResp = toolPayload(from: await router.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_reply_draft","arguments":{"message_id":"reply-target-1","body_text":"Thanks","reason":"Reply to Alice"}}}"#))
+        #expect(deniedResp.isError == true)
+        #expect(try store.listLocalDrafts().isEmpty)
+        #expect(try store.listMCPAuditEntries().contains(where: { $0.toolName == "create_reply_draft" && $0.outcome == "denied" }))
+
+        // 4. Approve single reply (defaults to Reply-To, Re: subject without doubling, quoted text + staged attachment)
+        await backend.setApprovalDecision(.approveOnce)
+        let replyReq: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": [
+                "name": "create_reply_draft",
+                "arguments": [
+                    "message_id": "reply-target-1",
+                    "body_text": "Thanks Alice, please see the updated schedule attached.",
+                    "attachment_paths": [attFile.path],
+                    "reason": "Draft reply with updated schedule PDF"
+                ]
+            ]
+        ]
+        let replyLine = String(data: try JSONSerialization.data(withJSONObject: replyReq), encoding: .utf8)!
+        let replyOut = toolPayload(from: await router.handleLine(replyLine))
+        #expect(replyOut.isError == false)
+        #expect(replyOut.payload["status"] as? String == "draft_saved")
+        #expect(replyOut.payload["sent"] as? Bool == false)
+        #expect(replyOut.payload["is_reply"] as? Bool == true)
+        #expect(replyOut.payload["included_quote"] as? Bool == true)
+        #expect(replyOut.payload["subject"] as? String == "Re: Project Timeline")
+        #expect((replyOut.payload["to"] as? [String]) == ["alice-direct@partner.com"])
+        #expect((replyOut.payload["cc"] as? [String])?.isEmpty == true)
+        #expect(replyOut.payload["in_reply_to"] as? String == "<thread-reply-91@partner.com>")
+
+        let draftsAfterSingle = try store.listLocalDrafts()
+        #expect(draftsAfterSingle.count == 1)
+        let savedSingle = draftsAfterSingle[0]
+        #expect(savedSingle.isReply == true)
+        #expect(savedSingle.inReplyTo == "<thread-reply-91@partner.com>")
+        #expect(savedSingle.references == ["<thread-reply-91@partner.com>"])
+        #expect(savedSingle.bodyText.contains("Thanks Alice, please see the updated schedule attached."))
+        #expect(savedSingle.bodyText.contains("> Line one of original."))
+        #expect(savedSingle.attachments.count == 1)
+        #expect(try store.listOutboxMessages().isEmpty)
+
+        // 5. reply_all: true populates Cc excluding own addresses (+ subaddress) & include_quote: false omits quote block
+        let replyAllReq: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": [
+                "name": "create_reply_draft",
+                "arguments": [
+                    "message_id": "reply-target-1",
+                    "body_text": "Looping everyone in without quoting.",
+                    "reply_all": true,
+                    "include_quote": false,
+                    "cc": ["bob@partner.com", "extra@partner.com"],
+                    "reason": "Reply all without quote"
+                ]
+            ]
+        ]
+        let replyAllLine = String(data: try JSONSerialization.data(withJSONObject: replyAllReq), encoding: .utf8)!
+        let replyAllOut = toolPayload(from: await router.handleLine(replyAllLine))
+        #expect(replyAllOut.isError == false)
+        #expect(replyAllOut.payload["included_quote"] as? Bool == false)
+        #expect(replyAllOut.payload["reply_all"] as? Bool == true)
+        #expect((replyAllOut.payload["cc"] as? [String]) == ["bob@partner.com", "carol@partner.com", "extra@partner.com"])
+
+        let allDrafts = try store.listLocalDrafts()
+        let savedReplyAll = allDrafts.first(where: { $0.id.uuidString.lowercased() == (replyAllOut.payload["draft_id"] as? String) })
+        #expect(savedReplyAll?.bodyText == "Looping everyone in without quoting.")
+        #expect(try store.listOutboxMessages().isEmpty)
+        #expect(try store.listMCPAuditEntries().contains(where: { $0.toolName == "create_reply_draft" && $0.outcome == "draft_created" }))
     }
 }

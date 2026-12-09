@@ -232,6 +232,7 @@ private final class OfflineMCPLocalStubBackend: MCPBackend, @unchecked Sendable 
     func hydrateAndLoadMessage(id: String) async throws -> StoredMessage? { nil }
     func downloadAttachment(messageId: String, partId: String, filename: String) async throws -> Data { Data() }
     func resolveRemoteImages(for messageId: String, fetchIfNeeded: Bool) async -> [String: String] { [:] }
+    func prepareReplyPreview(messageId: String, replyAll: Bool, overrideFromAddress: String?, overrideTo: [String]?, extraCc: [String], overrideSubject: String?) async throws -> MCPReplyPreview? { nil }
     func createDraft(_ input: MCPDraftInput) async throws -> MCPCreatedDraftResult {
         throw NSError(domain: "CennadMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "Cennad is not currently running."])
     }

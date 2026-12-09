@@ -3423,7 +3423,62 @@ public extension SyncEngine {
         return out
     }
 
-    internal func mcpCreateDraft(_ input: MCPDraftInput) throws -> MCPCreatedDraftResult {
+    internal func mcpPrepareReplyPreview(
+        messageId: String,
+        replyAll: Bool,
+        overrideFromAddress: String?,
+        overrideTo: [String]?,
+        extraCc: [String],
+        overrideSubject: String?
+    ) throws -> MCPReplyPreview? {
+        guard let msg = try store.getMessage(id: messageId) else { return nil }
+        let base = replyAll
+            ? ComposeDraft.replyAll(to: msg, myAddresses: allMyEmailAddresses, accounts: accounts, includeQuote: false)
+            : ComposeDraft.reply(to: msg, accounts: accounts, includeQuote: false)
+
+        let resolvedFrom: String? = {
+            if let raw = overrideFromAddress?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+            return base.fromAddress
+        }()
+
+        let resolvedTo = (overrideTo?.isEmpty == false) ? overrideTo! : base.toRecipients
+        let resolvedSubject = (overrideSubject?.isEmpty == false) ? overrideSubject! : base.subject
+
+        var mergedCc: [String] = []
+        var seen = Set(resolvedTo.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        for addr in base.ccRecipients + extraCc {
+            let trimmed = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = trimmed.lowercased()
+            if !trimmed.isEmpty && seen.insert(norm).inserted {
+                mergedCc.append(trimmed)
+            }
+        }
+
+        let originalSender: String = {
+            let name = (msg.fromName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty || name.lowercased() == msg.fromAddress.lowercased() {
+                return msg.fromAddress
+            }
+            return "\(name) <\(msg.fromAddress)>"
+        }()
+
+        return MCPReplyPreview(
+            fromAddress: resolvedFrom,
+            to: resolvedTo,
+            cc: mergedCc,
+            subject: resolvedSubject,
+            inReplyTo: base.inReplyTo,
+            originalSubject: msg.cleanSubject,
+            originalSender: originalSender
+        )
+    }
+
+    internal func mcpCreateDraft(_ input: MCPDraftInput) async throws -> MCPCreatedDraftResult {
+        if let replyId = input.replyToMessageId, input.includeQuote {
+            await ensureMessageHydrated(replyId)
+        }
         let replyMsg: StoredMessage? = input.replyToMessageId.flatMap { try? store.getMessage(id: $0) }
 
         let resolvedAccountId: String?
@@ -3450,12 +3505,35 @@ public extension SyncEngine {
         var stagedAttachments: [DraftAttachment] = []
         do {
             for path in input.attachmentPaths {
-                let att = try store.stageDraftAttachment(draftId: draftId, sourceURL: URL(fileURLWithPath: path))
+                let sourceURL = URL(fileURLWithPath: path)
+                let sizeBytes = ((try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                let shouldCloud = fileSharingConfig.enabled && Int64(sizeBytes) >= fileSharingConfig.thresholdBytes
+                let att = try store.stageDraftAttachment(
+                    draftId: draftId,
+                    sourceURL: sourceURL,
+                    isCloudShare: shouldCloud
+                )
                 stagedAttachments.append(att)
             }
         } catch {
             store.cleanupDraftAttachments(draftId: draftId)
             throw error
+        }
+
+        let finalBody: String
+        let didIncludeQuote: Bool
+        if input.includeQuote, let replyMsg {
+            let senderLabel = replyMsg.fromName ?? replyMsg.fromAddress
+            let dateStr = replyMsg.envelope?.dateRaw ?? "earlier"
+            let quoted = replyMsg.readablePlainTextBody
+                .components(separatedBy: .newlines)
+                .map { "> \($0)" }
+                .joined(separator: "\n")
+            finalBody = "\(input.bodyText)\n\nOn \(dateStr), \(senderLabel) wrote:\n\(quoted)"
+            didIncludeQuote = true
+        } else {
+            finalBody = input.bodyText
+            didIncludeQuote = false
         }
 
         let effectiveIdentityId: String? = {
@@ -3473,7 +3551,7 @@ public extension SyncEngine {
             ccRecipients: input.cc,
             bccRecipients: input.bcc,
             subject: input.subject,
-            bodyText: input.bodyText,
+            bodyText: finalBody,
             inReplyTo: replyMsg?.threadKey,
             references: replyMsg?.threadKey.map { [$0] } ?? [],
             isReply: replyMsg != nil,
@@ -3493,7 +3571,10 @@ public extension SyncEngine {
             bcc: draft.bccRecipients,
             subject: draft.subject,
             attachments: stagedAttachments,
-            openedInComposer: input.openInComposer
+            openedInComposer: input.openInComposer,
+            isReply: replyMsg != nil,
+            inReplyTo: replyMsg?.threadKey,
+            includedQuote: didIncludeQuote
         )
     }
 }
@@ -3591,11 +3672,32 @@ private final class SyncEngineMCPBackend: MCPBackend, @unchecked Sendable {
         return await MainActor.run { engine.loadedRemoteImages[messageId] ?? [:] }
     }
 
-    func createDraft(_ input: MCPDraftInput) async throws -> MCPCreatedDraftResult {
+    func prepareReplyPreview(
+        messageId: String,
+        replyAll: Bool,
+        overrideFromAddress: String?,
+        overrideTo: [String]?,
+        extraCc: [String],
+        overrideSubject: String?
+    ) async throws -> MCPReplyPreview? {
         try await MainActor.run {
-            guard let engine else { throw CennadAPIError.unauthorized }
-            return try engine.mcpCreateDraft(input)
+            guard let engine else { return nil }
+            return try engine.mcpPrepareReplyPreview(
+                messageId: messageId,
+                replyAll: replyAll,
+                overrideFromAddress: overrideFromAddress,
+                overrideTo: overrideTo,
+                extraCc: extraCc,
+                overrideSubject: overrideSubject
+            )
         }
+    }
+
+    func createDraft(_ input: MCPDraftInput) async throws -> MCPCreatedDraftResult {
+        guard let engine = await MainActor.run(body: { self.engine }) else {
+            throw CennadAPIError.unauthorized
+        }
+        return try await engine.mcpCreateDraft(input)
     }
 
     func requestApproval(_ request: MCPApprovalRequest) async -> MCPApprovalDecision {

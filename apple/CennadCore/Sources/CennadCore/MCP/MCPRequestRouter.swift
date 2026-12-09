@@ -27,6 +27,14 @@ public protocol MCPBackend: Sendable {
     func hydrateAndLoadMessage(id: String) async throws -> StoredMessage?
     func downloadAttachment(messageId: String, partId: String, filename: String) async throws -> Data
     func resolveRemoteImages(for messageId: String, fetchIfNeeded: Bool) async -> [String: String]
+    func prepareReplyPreview(
+        messageId: String,
+        replyAll: Bool,
+        overrideFromAddress: String?,
+        overrideTo: [String]?,
+        extraCc: [String],
+        overrideSubject: String?
+    ) async throws -> MCPReplyPreview?
     func createDraft(_ input: MCPDraftInput) async throws -> MCPCreatedDraftResult
     func requestApproval(_ request: MCPApprovalRequest) async -> MCPApprovalDecision
     func recordAudit(_ entry: MCPAuditEntry) async
@@ -178,6 +186,35 @@ public actor MCPRequestRouter {
                 "idempotentHint": false,
                 "openWorldHint": false
             ]
+        ],
+        [
+            "name": "create_reply_draft",
+            "description": "Create a properly threaded draft reply (or reply-all) to a specific email in Cennad, automatically resolving Reply-To/To/Cc recipients, Re: subject, matching sender identity, In-Reply-To/References threading headers, optional quoted original message, and optional local file attachments. Saves a draft only and NEVER sends the email. Always requires explicit user approval in Cennad.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "message_id": ["type": "string", "description": "Cennad message UUID to reply to."],
+                    "body_text": ["type": "string", "description": "Plain-text reply body (placed above quoted original message when include_quote is true)."],
+                    "reason": ["type": "string", "description": "Clear user-facing explanation of why this reply draft is being created."],
+                    "reply_all": ["type": "boolean", "description": "Include original To/Cc participants (excluding your own Cennad addresses) in cc (default false)."],
+                    "include_quote": ["type": "boolean", "description": "Append quoted original message below body_text (default true)."],
+                    "to": ["type": "array", "items": ["type": "string"], "description": "Optional override for primary recipients (defaults to original Reply-To or From)."],
+                    "cc": ["type": "array", "items": ["type": "string"], "description": "Optional additional CC recipients (merged with reply_all recipients if enabled)."],
+                    "bcc": ["type": "array", "items": ["type": "string"], "description": "Optional BCC recipient email addresses."],
+                    "subject": ["type": "string", "description": "Optional override subject line (defaults to Re: <original subject> without duplicating Re:)."],
+                    "from_address": ["type": "string", "description": "Optional override sender email/alias (defaults to matching Cennad reply identity)."],
+                    "attachment_paths": ["type": "array", "items": ["type": "string"], "description": "Optional absolute or ~-prefixed local file paths to attach (max 10 files, 20 MB each, 25 MB total). Sensitive credential files are blocked."],
+                    "open_in_composer": ["type": "boolean", "description": "Open the saved reply draft in Cennad's Compose window after approval (default true)."]
+                ],
+                "required": ["message_id", "body_text", "reason"],
+                "additionalProperties": false
+            ],
+            "annotations": [
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            ]
         ]
     ] }
 
@@ -271,6 +308,8 @@ public actor MCPRequestRouter {
             return await handleReadAttachment(args: args, settings: settings)
         case "create_draft":
             return await handleCreateDraft(args: args, settings: settings)
+        case "create_reply_draft":
+            return await handleCreateReplyDraft(args: args, settings: settings)
         default:
             await recordAudit(tool: name, summary: "Unknown tool", outcome: "error", reason: nil)
             return mcpTextResult(
@@ -860,11 +899,195 @@ public actor MCPRequestRouter {
             openInComposer: openInComposer
         )
 
+        return await executeCreateDraft(toolName: "create_draft", input: input, reason: reason)
+    }
+
+    private func handleCreateReplyDraft(args: [String: Any], settings: MCPSettings) async -> [String: Any] {
+        guard let rawMessageId = args["message_id"] as? String else {
+            return mcpTextResult(payload: ["error": "message_id is required"], isError: true)
+        }
+        let messageId = rawMessageId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !messageId.isEmpty else {
+            return mcpTextResult(payload: ["error": "message_id is required"], isError: true)
+        }
+
+        let reason = (args["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !reason.isEmpty else {
+            return mcpTextResult(payload: ["error": "reason is required"], isError: true)
+        }
+
+        guard let bodyText = args["body_text"] as? String else {
+            return mcpTextResult(payload: ["error": "body_text is required"], isError: true)
+        }
+
+        let replyAll = (args["reply_all"] as? Bool) ?? false
+        let includeQuote = (args["include_quote"] as? Bool) ?? true
+        let openInComposer = (args["open_in_composer"] as? Bool) ?? true
+
+        let overrideSubject: String?
+        if let rawSubject = args["subject"] as? String {
+            guard !rawSubject.contains("\r") && !rawSubject.contains("\n") else {
+                return mcpTextResult(payload: ["error": "subject must not contain newline characters"], isError: true)
+            }
+            let trimmed = rawSubject.trimmingCharacters(in: .whitespacesAndNewlines)
+            overrideSubject = trimmed.isEmpty ? nil : trimmed
+        } else {
+            overrideSubject = nil
+        }
+
+        let overrideTo: [String]?
+        let extraCc: [String]
+        let bcc: [String]
+        do {
+            if args["to"] != nil {
+                overrideTo = try Self.validateEmailList(args["to"], fieldName: "to", required: true)
+            } else {
+                overrideTo = nil
+            }
+            extraCc = try Self.validateEmailList(args["cc"], fieldName: "cc", required: false)
+            bcc = try Self.validateEmailList(args["bcc"], fieldName: "bcc", required: false)
+        } catch {
+            return mcpTextResult(payload: ["error": error.localizedDescription], isError: true)
+        }
+
+        let fromAddressRaw = (args["from_address"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let overrideFromAddress: String?
+        if let raw = fromAddressRaw, !raw.isEmpty {
+            guard Self.isValidEmailAddress(raw) else {
+                return mcpTextResult(payload: ["error": "Invalid from_address '\(raw)'"], isError: true)
+            }
+            overrideFromAddress = raw
+        } else {
+            overrideFromAddress = nil
+        }
+
+        let attachmentPreviews: [MCPDraftAttachmentPreview]
+        let resolvedPaths: [String]
+        do {
+            let rawPaths: [String]
+            if let rawAny = args["attachment_paths"] {
+                guard let arr = rawAny as? [String] else {
+                    return mcpTextResult(payload: ["error": "attachment_paths must be an array of file paths"], isError: true)
+                }
+                rawPaths = arr
+            } else {
+                rawPaths = []
+            }
+            let validated = try Self.validateAttachmentPaths(rawPaths)
+            attachmentPreviews = validated.previews
+            resolvedPaths = validated.resolvedPaths
+        } catch {
+            await recordAudit(
+                tool: "create_reply_draft",
+                summary: "Blocked reply draft on \(messageId): \(error.localizedDescription)",
+                outcome: "error",
+                reason: reason
+            )
+            return mcpTextResult(payload: ["error": error.localizedDescription], isError: true)
+        }
+
+        let excluded = policy.effectiveExcludedCategories(for: settings)
+        let meta: StoredMessage
+        do {
+            guard let found = try await backend.getMessageMetadata(id: messageId) else {
+                await recordAudit(tool: "create_reply_draft", summary: "Message \(messageId) not found", outcome: "not_found", reason: reason)
+                return mcpTextResult(payload: ["error": "Message not found: \(messageId)"], isError: true)
+            }
+            meta = found
+        } catch {
+            return mcpTextResult(payload: ["error": error.localizedDescription], isError: true)
+        }
+
+        if excluded.contains(meta.categorySlug.lowercased()) {
+            await recordAudit(
+                tool: "create_reply_draft",
+                summary: "Blocked reply draft in excluded category '\(meta.categorySlug)' for \(meta.cleanSubject)",
+                outcome: "excluded",
+                reason: reason
+            )
+            return mcpTextResult(
+                payload: ["error": "Category '\(meta.categorySlug)' is excluded from AI/MCP access in Cennad Settings."],
+                isError: true
+            )
+        }
+
+        let preview: MCPReplyPreview
+        do {
+            guard let built = try await backend.prepareReplyPreview(
+                messageId: messageId,
+                replyAll: replyAll,
+                overrideFromAddress: overrideFromAddress,
+                overrideTo: overrideTo,
+                extraCc: extraCc,
+                overrideSubject: overrideSubject
+            ) else {
+                return mcpTextResult(payload: ["error": "Message not found: \(messageId)"], isError: true)
+            }
+            preview = built
+        } catch {
+            return mcpTextResult(payload: ["error": error.localizedDescription], isError: true)
+        }
+
+        guard !preview.to.isEmpty else {
+            return mcpTextResult(payload: ["error": "Could not resolve any reply recipient for message \(messageId)."], isError: true)
+        }
+
+        let trimmedBodyPreview = String(bodyText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(600))
+        let req = MCPApprovalRequest(
+            kind: .createDraft,
+            clientName: clientName,
+            reason: reason,
+            messageId: messageId,
+            threadKey: preview.inReplyTo,
+            subject: preview.subject,
+            draftFromAddress: preview.fromAddress,
+            draftToRecipients: preview.to,
+            draftCcRecipients: preview.cc,
+            draftBccRecipients: bcc,
+            draftBodyPreview: trimmedBodyPreview,
+            draftAttachments: attachmentPreviews,
+            replyTargetSubject: preview.originalSubject,
+            replyTargetSender: preview.originalSender,
+            isReplyAll: replyAll
+        )
+
+        let decision = await backend.requestApproval(req)
+        if decision == .deny {
+            await recordAudit(
+                tool: "create_reply_draft",
+                summary: "Denied reply draft \"\(preview.subject)\" to \(preview.to.joined(separator: ", "))",
+                outcome: "denied",
+                reason: reason
+            )
+            return mcpTextResult(
+                payload: ["error": "User denied creating this reply draft in Cennad."],
+                isError: true
+            )
+        }
+
+        let input = MCPDraftInput(
+            to: preview.to,
+            cc: preview.cc,
+            bcc: bcc,
+            subject: preview.subject,
+            bodyText: bodyText,
+            fromAddress: preview.fromAddress,
+            replyToMessageId: messageId,
+            replyAll: replyAll,
+            includeQuote: includeQuote,
+            attachmentPaths: resolvedPaths,
+            openInComposer: openInComposer
+        )
+
+        return await executeCreateDraft(toolName: "create_reply_draft", input: input, reason: reason)
+    }
+
+    private func executeCreateDraft(toolName: String, input: MCPDraftInput, reason: String) async -> [String: Any] {
         do {
             let created = try await backend.createDraft(input)
             await recordAudit(
-                tool: "create_draft",
-                summary: "Created draft \"\(created.subject)\" to \(created.to.joined(separator: ", ")) (\(created.attachments.count) attachment(s))",
+                tool: toolName,
+                summary: "Created \(created.isReply ? "reply " : "")draft \"\(created.subject)\" to \(created.to.joined(separator: ", ")) (\(created.attachments.count) attachment(s))",
                 outcome: "draft_created",
                 reason: reason
             )
@@ -875,24 +1098,29 @@ public actor MCPRequestRouter {
                     "size_bytes": att.sizeBytes
                 ]
             }
-            return mcpTextResult(
-                payload: [
-                    "draft_id": created.draftId,
-                    "status": "draft_saved",
-                    "sent": false,
-                    "opened_in_composer": created.openedInComposer,
-                    "from_address": created.fromAddress ?? "",
-                    "to": created.to,
-                    "cc": created.cc,
-                    "bcc": created.bcc,
-                    "subject": created.subject,
-                    "attachments": attPayload
-                ],
-                isError: false
-            )
+            var payload: [String: Any] = [
+                "draft_id": created.draftId,
+                "status": "draft_saved",
+                "sent": false,
+                "is_reply": created.isReply,
+                "opened_in_composer": created.openedInComposer,
+                "from_address": created.fromAddress ?? "",
+                "to": created.to,
+                "cc": created.cc,
+                "bcc": created.bcc,
+                "subject": created.subject,
+                "attachments": attPayload
+            ]
+            if created.isReply {
+                payload["reply_to_message_id"] = input.replyToMessageId ?? ""
+                payload["in_reply_to"] = created.inReplyTo ?? ""
+                payload["reply_all"] = input.replyAll
+                payload["included_quote"] = created.includedQuote
+            }
+            return mcpTextResult(payload: payload, isError: false)
         } catch {
             await recordAudit(
-                tool: "create_draft",
+                tool: toolName,
                 summary: "Draft creation failed: \(error.localizedDescription)",
                 outcome: "error",
                 reason: reason
