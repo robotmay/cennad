@@ -14,7 +14,16 @@ config :cennad,
 config :cennad, Oban,
   engine: Oban.Engines.Basic,
   queues: [triage_retry: 10, maintenance: 5, backfill: 2],
+  plugins: [
+    {Oban.Plugins.Cron, crontab: [{"0 * * * *", Cennad.Workers.ExpireSharedAttachmentsWorker}]}
+  ],
   repo: Cennad.Repo
+
+config :cennad, :file_sharing,
+  threshold_bytes: 15_728_640,
+  max_file_bytes: 2_147_483_648,
+  part_size_bytes: 16_777_216,
+  default_ttl_days: 30
 
 config :cennad, :ai,
   provider_name: "openai_compatible",

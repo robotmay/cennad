@@ -48,6 +48,64 @@ default_port = if config_env() == :prod, do: "4000", else: "4050"
 config :cennad, CennadWeb.Endpoint,
   http: [port: String.to_integer(System.get_env("PORT", default_port))]
 
+env_non_empty = fn key ->
+  case System.get_env(key) do
+    val when is_binary(val) ->
+      trimmed = String.trim(val)
+      if trimmed == "", do: nil, else: trimmed
+
+    _ ->
+      nil
+  end
+end
+
+env_pos_int = fn key ->
+  case env_non_empty.(key) do
+    nil ->
+      nil
+
+    raw ->
+      case Integer.parse(raw) do
+        {n, ""} when n > 0 -> n
+        _ -> nil
+      end
+  end
+end
+
+if config_env() != :test do
+  s3_region = env_non_empty.("S3_REGION") || env_non_empty.("HETZNER_S3_REGION") || "nbg1"
+
+  s3_endpoint =
+    env_non_empty.("S3_ENDPOINT") || env_non_empty.("HETZNER_S3_ENDPOINT")
+
+  s3_public_endpoint =
+    env_non_empty.("S3_PUBLIC_ENDPOINT") || env_non_empty.("HETZNER_S3_PUBLIC_ENDPOINT") ||
+      s3_endpoint
+
+  s3_bucket = env_non_empty.("S3_BUCKET") || env_non_empty.("HETZNER_S3_BUCKET")
+  s3_access_key = env_non_empty.("S3_ACCESS_KEY") || env_non_empty.("HETZNER_S3_ACCESS_KEY")
+  s3_secret_key = env_non_empty.("S3_SECRET_KEY") || env_non_empty.("HETZNER_S3_SECRET_KEY")
+
+  if Enum.all?([s3_endpoint, s3_bucket, s3_access_key, s3_secret_key], &is_binary/1) do
+    config :cennad, :storage,
+      endpoint: s3_endpoint,
+      public_endpoint: s3_public_endpoint || s3_endpoint,
+      region: s3_region,
+      bucket: s3_bucket,
+      access_key_id: s3_access_key,
+      secret_access_key: s3_secret_key
+  end
+
+  file_share_cfg = [
+    threshold_bytes: env_pos_int.("FILE_SHARE_THRESHOLD_BYTES") || 15_728_640,
+    max_file_bytes: env_pos_int.("FILE_SHARE_MAX_BYTES") || 2_147_483_648,
+    part_size_bytes: 16_777_216,
+    default_ttl_days: env_pos_int.("FILE_SHARE_TTL_DAYS") || 30
+  ]
+
+  config :cennad, :file_sharing, file_share_cfg
+end
+
 if config_env() == :prod do
   database_url =
     System.get_env("DATABASE_URL") ||

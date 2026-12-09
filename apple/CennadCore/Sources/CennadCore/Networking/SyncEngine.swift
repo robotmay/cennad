@@ -131,6 +131,8 @@ public final class SyncEngine {
     public var mcpActiveGrantCount: Int = 0
     public var mcpServerRunning: Bool = false
     public var mcpDraftToOpen: ComposeDraft? = nil
+    public var fileSharingConfig = FileSharingConfigDTO()
+    public var sharedFiles: [FileShareDTO] = []
 
     /// Off-main-thread attachment byte cache (`@ObservationIgnored` so background attachment downloads
     /// never trigger global `@Observable` UI re-renders or block `@MainActor`).
@@ -561,6 +563,8 @@ public final class SyncEngine {
         playbook = nil
         blockingRules = []
         privacyStats = PrivacyStatsResponse()
+        fileSharingConfig = FileSharingConfigDTO()
+        sharedFiles = []
         contactHmacKeyBase64 = nil
         lastUploadedContactsFingerprint = nil
     }
@@ -627,6 +631,9 @@ public final class SyncEngine {
         }
         if let hmacKey = boot.contactHmacKey, !hmacKey.isEmpty {
             contactHmacKeyBase64 = hmacKey
+        }
+        if let fs = boot.fileSharing {
+            fileSharingConfig = fs
         }
         if let prefs = boot.preferences {
             await reconcilePreferencesOnSync(prefs, client: client, token: token)
@@ -2463,8 +2470,48 @@ public final class SyncEngine {
         }
     }
 
-    public func stageDraftAttachment(draftId: UUID, sourceURL: URL) throws -> DraftAttachment {
-        try store.stageDraftAttachment(draftId: draftId, sourceURL: sourceURL)
+    public func stageDraftAttachment(
+        draftId: UUID,
+        sourceURL: URL,
+        isCloudShare: Bool = false
+    ) throws -> DraftAttachment {
+        try store.stageDraftAttachment(draftId: draftId, sourceURL: sourceURL, isCloudShare: isCloudShare)
+    }
+
+    public func uploadFileShare(
+        fileURL: URL,
+        filename: String,
+        contentType: String,
+        ttlDays: Int? = nil,
+        progressHandler: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> FileShareDTO {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        let uploaded = try await client.uploadFileShare(
+            token: token,
+            fileURL: fileURL,
+            filename: filename,
+            contentType: contentType,
+            ttlDays: ttlDays,
+            progressHandler: progressHandler
+        )
+        sharedFiles.removeAll { $0.id == uploaded.id }
+        sharedFiles.insert(uploaded, at: 0)
+        return uploaded
+    }
+
+    public func refreshFileShares() async {
+        guard let token = currentToken, let client = try? makeClient() else { return }
+        if let list = try? await client.listFileShares(token: token) {
+            sharedFiles = list
+        }
+    }
+
+    public func deleteFileShare(id: String) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        try await client.deleteFileShare(token: token, shareId: id)
+        sharedFiles.removeAll { $0.id == id }
     }
 
     public func saveDraft(_ draft: ComposeDraft) {

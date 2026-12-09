@@ -7,7 +7,7 @@ defmodule CennadWeb.ApiController do
   use CennadWeb, :controller
   require Logger
 
-  alias Cennad.{Accounts, Ingest, Mail, Privacy, Runtime, SMTP, Triage}
+  alias Cennad.{Accounts, FileShares, Ingest, Mail, Privacy, Runtime, SMTP, Triage}
   alias Cennad.Mail.Message
   alias Cennad.Privacy.ImageProxy
   alias Cennad.Workers.ImapExpungeWorker
@@ -195,7 +195,8 @@ defmodule CennadWeb.ApiController do
       drafts: drafts,
       contacts: contacts,
       blocking_rules: blocking_rules,
-      contact_hmac_key: Base.encode64(Cennad.Vault.device_contact_hmac_key(user_id))
+      contact_hmac_key: Base.encode64(Cennad.Vault.device_contact_hmac_key(user_id)),
+      file_sharing: FileShares.public_config()
     })
   end
 
@@ -1281,6 +1282,11 @@ defmodule CennadWeb.ApiController do
         |> put_status(:unprocessable_entity)
         |> json(%{error: "invalid_attachment_base64"})
 
+      {:error, :invalid_shared_attachment} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "One or more shared attachments are invalid, expired, or still uploading."})
+
       {:error, reason} ->
         Logger.warning("SMTP send failed account_id=#{account_id} reason=#{inspect(reason)}")
 
@@ -1659,6 +1665,106 @@ defmodule CennadWeb.ApiController do
       send_resp(conn, 204, "")
     else
       _ -> conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  # --- Large File Sharing (S3-Backed Mail Drop) ---
+
+  def init_file_share(conn, params) do
+    user_id = conn.assigns.user_id
+
+    case FileShares.init_upload(user_id, params) do
+      {:ok, reply} ->
+        json(conn, reply)
+
+      {:error, :file_sharing_not_configured} ->
+        conn
+        |> put_status(:service_unavailable)
+        |> json(%{error: "Large file sharing S3 storage is not configured on this server."})
+
+      {:error, :file_too_large} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "File exceeds the maximum allowed shared attachment size."})
+
+      {:error, reason} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "Could not initialize file share: #{inspect(reason)}"})
+    end
+  end
+
+  def presign_file_share_parts(conn, %{
+        "id" => share_id,
+        "from_part" => from_part,
+        "to_part" => to_part
+      }) do
+    user_id = conn.assigns.user_id
+
+    case FileShares.presign_parts(user_id, share_id, from_part, to_part) do
+      {:ok, part_urls} ->
+        json(conn, %{part_urls: part_urls})
+
+      {:error, :not_found} ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+
+      {:error, _reason} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "Could not presign multipart upload range."})
+    end
+  end
+
+  def presign_file_share_parts(conn, _params) do
+    conn
+    |> put_status(:unprocessable_entity)
+    |> json(%{error: "from_part and to_part are required"})
+  end
+
+  def complete_file_share(conn, %{"id" => share_id} = params) do
+    user_id = conn.assigns.user_id
+    parts = if is_list(params["parts"]), do: params["parts"], else: []
+
+    case FileShares.complete_upload(user_id, share_id, parts) do
+      {:ok, share} ->
+        json(conn, %{share: FileShares.serialize_share(share)})
+
+      {:error, :not_found} ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+
+      {:error, :not_found_in_storage} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "Uploaded file object was not found in storage."})
+
+      {:error, reason} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "Could not complete upload: #{inspect(reason)}"})
+    end
+  end
+
+  def abort_file_share(conn, %{"id" => share_id}) do
+    case FileShares.abort_upload(conn.assigns.user_id, share_id) do
+      {:ok, _share} -> send_resp(conn, 204, "")
+      {:error, :not_found} -> conn |> put_status(:not_found) |> json(%{error: "not_found"})
+      {:error, _} -> conn |> put_status(:unprocessable_entity) |> json(%{error: "abort_failed"})
+    end
+  end
+
+  def list_file_shares(conn, _params) do
+    shares =
+      FileShares.list_shares(conn.assigns.user_id)
+      |> Enum.map(&FileShares.serialize_share/1)
+
+    json(conn, %{shares: shares})
+  end
+
+  def delete_file_share(conn, %{"id" => share_id}) do
+    case FileShares.delete_share(conn.assigns.user_id, share_id) do
+      {:ok, _share} -> send_resp(conn, 204, "")
+      {:error, :not_found} -> conn |> put_status(:not_found) |> json(%{error: "not_found"})
+      {:error, _} -> conn |> put_status(:unprocessable_entity) |> json(%{error: "delete_failed"})
     end
   end
 

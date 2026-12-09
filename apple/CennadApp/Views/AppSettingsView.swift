@@ -1,5 +1,10 @@
 import SwiftUI
 import CennadCore
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 #if os(macOS)
 private enum MacSettingsSection: String, CaseIterable, Identifiable, Hashable {
@@ -246,6 +251,7 @@ private struct ComposingSettingsSections: View {
     @Bindable var engine: SyncEngine
     @State private var signatureDraft: String = ""
     @State private var debounceTask: Task<Void, Never>?
+    @State private var copiedShareId: String? = nil
 
     var body: some View {
         Section {
@@ -303,6 +309,71 @@ private struct ComposingSettingsSections: View {
             debounceTask?.cancel()
             if engine.defaultSignature != signatureDraft {
                 engine.defaultSignature = signatureDraft
+            }
+        }
+
+        if engine.fileSharingConfig.enabled {
+            Section {
+                HStack {
+                    Text("Auto-Link Threshold")
+                    Spacer()
+                    Text(ByteCountFormatter.string(fromByteCount: engine.fileSharingConfig.thresholdBytes, countStyle: .file))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    Text("Link Expiry")
+                    Spacer()
+                    Text("\(engine.fileSharingConfig.defaultTtlDays) days")
+                        .foregroundStyle(.secondary)
+                }
+
+                if engine.sharedFiles.isEmpty {
+                    Text("No active shared attachment links.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(engine.sharedFiles) { share in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(share.filename)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                let sizeStr = ByteCountFormatter.string(fromByteCount: share.sizeBytes, countStyle: .file)
+                                let expStr = share.parsedExpiresAt?.formatted(date: .abbreviated, time: .omitted) ?? share.expiresAt
+                                Text("\(sizeStr) · \(share.downloadCount) downloads · Expires \(expStr)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(copiedShareId == share.id ? "Copied" : "Copy Link") {
+                                #if os(macOS)
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(share.shareURL, forType: .string)
+                                #else
+                                UIPasteboard.general.string = share.shareURL
+                                #endif
+                                copiedShareId = share.id
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button("Revoke", role: .destructive) {
+                                Task { try? await engine.deleteFileShare(id: share.id) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            } header: {
+                Text("Large File Sharing")
+            } footer: {
+                Text("Attachments above the threshold upload to Cennad storage before sending and embed a secure download link.")
+            }
+            .task {
+                await engine.refreshFileShares()
             }
         }
     }

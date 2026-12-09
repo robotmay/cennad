@@ -6,7 +6,7 @@ defmodule Cennad.SMTP do
 
   require Logger
 
-  alias Cennad.{Mail, MIME, Runtime}
+  alias Cennad.{FileShares, Mail, MIME, Runtime}
   alias Cennad.Privacy.ImageProxy
 
   @spec send_email(Ecto.UUID.t(), Ecto.UUID.t(), map(), keyword()) ::
@@ -36,6 +36,17 @@ defmodule Cennad.SMTP do
            normalize_and_validate_recipients(attrs[:bcc] || attrs["bcc"], :optional),
          {:ok, decoded_atts} <-
            decode_outbound_attachments(attrs[:attachments] || attrs["attachments"] || []),
+         {:ok, shared_atts} <-
+           FileShares.get_ready_shares_for_send(
+             user_id,
+             attrs[:shared_attachment_ids] || attrs["shared_attachment_ids"] || []
+           ),
+         {final_text_body, final_html_body} =
+           FileShares.append_email_share_blocks(
+             attrs[:text_body] || attrs["text_body"] || "",
+             attrs[:html_body] || attrs["html_body"],
+             shared_atts
+           ),
          {:ok, raw_rfc5322, msg_id} <-
            MIME.encode_outbound(%{
              from_address: sender.email,
@@ -44,8 +55,8 @@ defmodule Cennad.SMTP do
              to: to_addrs,
              cc: cc_addrs,
              subject: attrs[:subject] || attrs["subject"] || "",
-             text_body: attrs[:text_body] || attrs["text_body"] || "",
-             html_body: attrs[:html_body] || attrs["html_body"],
+             text_body: final_text_body,
+             html_body: final_html_body,
              in_reply_to: attrs[:in_reply_to] || attrs["in_reply_to"],
              references: attrs[:references] || attrs["references"] || [],
              attachments: decoded_atts

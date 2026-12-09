@@ -1376,19 +1376,36 @@ public struct DraftAttachment: Codable, Hashable, Sendable, Identifiable {
     public var contentType: String
     public var localPath: String
     public var sizeBytes: Int
+    public var isCloudShare: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, filename, contentType, localPath, sizeBytes, isCloudShare
+    }
 
     public init(
         id: UUID = UUID(),
         filename: String,
         contentType: String,
         localPath: String,
-        sizeBytes: Int
+        sizeBytes: Int,
+        isCloudShare: Bool = false
     ) {
         self.id = id
         self.filename = filename
         self.contentType = contentType
         self.localPath = localPath
         self.sizeBytes = sizeBytes
+        self.isCloudShare = isCloudShare
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.filename = try c.decode(String.self, forKey: .filename)
+        self.contentType = (try c.decodeIfPresent(String.self, forKey: .contentType)) ?? "application/octet-stream"
+        self.localPath = try c.decode(String.self, forKey: .localPath)
+        self.sizeBytes = (try c.decodeIfPresent(Int.self, forKey: .sizeBytes)) ?? 0
+        self.isCloudShare = (try c.decodeIfPresent(Bool.self, forKey: .isCloudShare)) ?? false
     }
 }
 
@@ -1852,5 +1869,87 @@ public struct ActiveSessionDTO: Codable, Sendable, Equatable, Identifiable {
         case isCurrent = "is_current"
         case lastUsedAt = "last_used_at"
         case insertedAt = "inserted_at"
+    }
+}
+
+public struct FileSharingConfigDTO: Codable, Sendable, Equatable {
+    public var enabled: Bool
+    public var thresholdBytes: Int64
+    public var maxFileBytes: Int64
+    public var partSizeBytes: Int
+    public var defaultTtlDays: Int
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case thresholdBytes = "threshold_bytes"
+        case maxFileBytes = "max_file_bytes"
+        case partSizeBytes = "part_size_bytes"
+        case defaultTtlDays = "default_ttl_days"
+    }
+
+    public init(
+        enabled: Bool = false,
+        thresholdBytes: Int64 = 15_728_640,
+        maxFileBytes: Int64 = 2_147_483_648,
+        partSizeBytes: Int = 16_777_216,
+        defaultTtlDays: Int = 30
+    ) {
+        self.enabled = enabled
+        self.thresholdBytes = thresholdBytes
+        self.maxFileBytes = maxFileBytes
+        self.partSizeBytes = partSizeBytes
+        self.defaultTtlDays = defaultTtlDays
+    }
+}
+
+public struct FileShareDTO: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let token: String
+    public let filename: String
+    public let contentType: String
+    public let sizeBytes: Int64
+    public let shareURL: String
+    public let downloadURL: String
+    public let expiresAt: String
+    public let downloadCount: Int
+    public let status: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, token, filename
+        case contentType = "content_type"
+        case sizeBytes = "size_bytes"
+        case shareURL = "share_url"
+        case downloadURL = "download_url"
+        case expiresAt = "expires_at"
+        case downloadCount = "download_count"
+        case status
+    }
+
+    public init(
+        id: String,
+        token: String,
+        filename: String,
+        contentType: String = "application/octet-stream",
+        sizeBytes: Int64,
+        shareURL: String,
+        downloadURL: String,
+        expiresAt: String,
+        downloadCount: Int = 0,
+        status: String = "ready"
+    ) {
+        self.id = id
+        self.token = token
+        self.filename = filename
+        self.contentType = contentType
+        self.sizeBytes = sizeBytes
+        self.shareURL = shareURL
+        self.downloadURL = downloadURL
+        self.expiresAt = expiresAt
+        self.downloadCount = downloadCount
+        self.status = status
+    }
+
+    public var parsedExpiresAt: Date? {
+        StoredMessage.parseWireDate(iso: expiresAt, rfc2822: nil)
     }
 }

@@ -2592,12 +2592,19 @@ public final class MailStore: Sendable {
         attachmentCacheDirectory.appendingPathComponent("Drafts", isDirectory: true)
     }
 
-    public func stageDraftAttachment(draftId: UUID, sourceURL: URL) throws -> DraftAttachment {
+    public func stageDraftAttachment(
+        draftId: UUID,
+        sourceURL: URL,
+        isCloudShare: Bool = false
+    ) throws -> DraftAttachment {
         let scoped = sourceURL.startAccessingSecurityScopedResource()
         defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
 
         let resolvedURL = sourceURL.resolvingSymlinksInPath()
-        let data = try Data(contentsOf: resolvedURL)
+        let resourceValues = try resolvedURL.resourceValues(forKeys: [.fileSizeKey])
+        let fileSize = resourceValues.fileSize
+            ?? ((try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)[.size] as? NSNumber)?.intValue ?? 0)
+
         let rawName = resolvedURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeName = (rawName.isEmpty ? "attachment" : rawName)
             .replacingOccurrences(of: "/", with: "_")
@@ -2606,17 +2613,21 @@ public final class MailStore: Sendable {
         let contentType = UTType(filenameExtension: resolvedURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
 
         let draftDir = draftAttachmentsRootDirectory.appendingPathComponent(draftId.uuidString.lowercased(), isDirectory: true)
-        try FileManager.default.createDirectory(at: draftDir, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: draftDir, withIntermediateDirectories: true)
         #if os(macOS)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: draftAttachmentsRootDirectory.path)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: draftDir.path)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: draftAttachmentsRootDirectory.path)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: draftDir.path)
         #endif
 
         let attId = UUID()
         let destURL = draftDir.appendingPathComponent("\(attId.uuidString.lowercased())_\(safeName)", isDirectory: false)
-        try data.write(to: destURL, options: .atomic)
+        if fm.fileExists(atPath: destURL.path) {
+            try? fm.removeItem(at: destURL)
+        }
+        try fm.copyItem(at: resolvedURL, to: destURL)
         #if os(macOS)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destURL.path)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destURL.path)
         #endif
 
         return DraftAttachment(
@@ -2624,7 +2635,8 @@ public final class MailStore: Sendable {
             filename: safeName,
             contentType: contentType,
             localPath: destURL.path,
-            sizeBytes: data.count
+            sizeBytes: fileSize,
+            isCloudShare: isCloudShare
         )
     }
 

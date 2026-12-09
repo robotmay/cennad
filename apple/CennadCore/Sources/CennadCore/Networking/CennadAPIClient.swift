@@ -33,6 +33,7 @@ public struct BootstrapResponse: Codable, Sendable {
     public let contacts: [String]?
     public let blockingRules: [BlockingRuleDTO]?
     public let contactHmacKey: String?
+    public let fileSharing: FileSharingConfigDTO?
 
     enum CodingKeys: String, CodingKey {
         case user
@@ -44,6 +45,7 @@ public struct BootstrapResponse: Codable, Sendable {
         case contacts
         case blockingRules = "blocking_rules"
         case contactHmacKey = "contact_hmac_key"
+        case fileSharing = "file_sharing"
     }
 }
 
@@ -719,6 +721,7 @@ public final class CennadAPIClient: Sendable {
         public let inReplyTo: String?
         public let references: [String]
         public let attachments: [OutboundAttachmentPayload]
+        public let sharedAttachmentIds: [String]
 
         enum CodingKeys: String, CodingKey {
             case accountId = "account_id"
@@ -733,6 +736,7 @@ public final class CennadAPIClient: Sendable {
             case inReplyTo = "in_reply_to"
             case references
             case attachments
+            case sharedAttachmentIds = "shared_attachment_ids"
         }
 
         public init(
@@ -747,7 +751,8 @@ public final class CennadAPIClient: Sendable {
             textBody: String,
             inReplyTo: String? = nil,
             references: [String] = [],
-            attachments: [OutboundAttachmentPayload] = []
+            attachments: [OutboundAttachmentPayload] = [],
+            sharedAttachmentIds: [String] = []
         ) {
             self.accountId = accountId
             self.identityId = identityId
@@ -761,7 +766,307 @@ public final class CennadAPIClient: Sendable {
             self.inReplyTo = inReplyTo
             self.references = references
             self.attachments = attachments
+            self.sharedAttachmentIds = sharedAttachmentIds
         }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.accountId = try c.decode(String.self, forKey: .accountId)
+            self.identityId = try c.decodeIfPresent(String.self, forKey: .identityId)
+            self.fromAddress = try c.decodeIfPresent(String.self, forKey: .fromAddress)
+            self.fromName = try c.decodeIfPresent(String.self, forKey: .fromName)
+            self.to = (try c.decodeIfPresent([String].self, forKey: .to)) ?? []
+            self.cc = (try c.decodeIfPresent([String].self, forKey: .cc)) ?? []
+            self.bcc = (try c.decodeIfPresent([String].self, forKey: .bcc)) ?? []
+            self.subject = (try c.decodeIfPresent(String.self, forKey: .subject)) ?? ""
+            self.textBody = (try c.decodeIfPresent(String.self, forKey: .textBody)) ?? ""
+            self.inReplyTo = try c.decodeIfPresent(String.self, forKey: .inReplyTo)
+            self.references = (try c.decodeIfPresent([String].self, forKey: .references)) ?? []
+            self.attachments = (try c.decodeIfPresent([OutboundAttachmentPayload].self, forKey: .attachments)) ?? []
+            self.sharedAttachmentIds = (try c.decodeIfPresent([String].self, forKey: .sharedAttachmentIds)) ?? []
+        }
+    }
+
+    public struct FileSharePartURLDTO: Decodable, Sendable, Equatable {
+        public let partNumber: Int
+        public let url: String
+
+        enum CodingKeys: String, CodingKey {
+            case partNumber = "part_number"
+            case url
+        }
+    }
+
+    public struct FileShareInitResponse: Decodable, Sendable, Equatable {
+        public let share: FileShareDTO
+        public let uploadMode: String
+        public let uploadURL: String?
+        public let partSizeBytes: Int
+        public let totalParts: Int
+        public let partURLs: [FileSharePartURLDTO]
+
+        enum CodingKeys: String, CodingKey {
+            case share
+            case uploadMode = "upload_mode"
+            case uploadURL = "upload_url"
+            case partSizeBytes = "part_size_bytes"
+            case totalParts = "total_parts"
+            case partURLs = "part_urls"
+        }
+    }
+
+    public struct FileShareCompletedPart: Encodable, Sendable, Equatable {
+        public let partNumber: Int
+        public let etag: String
+
+        enum CodingKeys: String, CodingKey {
+            case partNumber = "part_number"
+            case etag
+        }
+
+        public init(partNumber: Int, etag: String) {
+            self.partNumber = partNumber
+            self.etag = etag
+        }
+    }
+
+    public func initFileShare(
+        token: String,
+        filename: String,
+        contentType: String,
+        sizeBytes: Int64,
+        ttlDays: Int? = nil
+    ) async throws -> FileShareInitResponse {
+        struct Body: Encodable {
+            let filename: String
+            let content_type: String
+            let size_bytes: Int64
+            let ttl_days: Int?
+        }
+        return try await requestJSON(
+            method: "POST",
+            path: "/api/v1/file_shares/init",
+            token: token,
+            body: Body(filename: filename, content_type: contentType, size_bytes: sizeBytes, ttl_days: ttlDays)
+        )
+    }
+
+    public func presignFileShareParts(
+        token: String,
+        shareId: String,
+        fromPart: Int,
+        toPart: Int
+    ) async throws -> [FileSharePartURLDTO] {
+        struct Body: Encodable {
+            let from_part: Int
+            let to_part: Int
+        }
+        struct Resp: Decodable { let part_urls: [FileSharePartURLDTO] }
+        let res: Resp = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/file_shares/\(Self.encodePathSegment(shareId))/presign_parts",
+            token: token,
+            body: Body(from_part: fromPart, to_part: toPart)
+        )
+        return res.part_urls
+    }
+
+    public func completeFileShare(
+        token: String,
+        shareId: String,
+        parts: [FileShareCompletedPart] = []
+    ) async throws -> FileShareDTO {
+        struct Body: Encodable { let parts: [FileShareCompletedPart] }
+        struct Resp: Decodable { let share: FileShareDTO }
+        let res: Resp = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/file_shares/\(Self.encodePathSegment(shareId))/complete",
+            token: token,
+            body: Body(parts: parts)
+        )
+        return res.share
+    }
+
+    public func abortFileShare(token: String, shareId: String) async throws {
+        _ = try await rawRequest(
+            method: "POST",
+            path: "/api/v1/file_shares/\(Self.encodePathSegment(shareId))/abort",
+            token: token
+        )
+    }
+
+    public func listFileShares(token: String) async throws -> [FileShareDTO] {
+        struct Resp: Decodable { let shares: [FileShareDTO] }
+        let res: Resp = try await requestJSON(method: "GET", path: "/api/v1/file_shares", token: token)
+        return res.shares
+    }
+
+    public func deleteFileShare(token: String, shareId: String) async throws {
+        _ = try await rawRequest(
+            method: "DELETE",
+            path: "/api/v1/file_shares/\(Self.encodePathSegment(shareId))",
+            token: token
+        )
+    }
+
+    /// Streams a local file directly to S3-compatible object storage using single presigned PUT or
+    /// chunked multipart uploads (`FileHandle`), reporting fractional progress `0.0...1.0`.
+    public func uploadFileShare(
+        token: String,
+        fileURL: URL,
+        filename: String,
+        contentType: String,
+        ttlDays: Int? = nil,
+        progressHandler: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> FileShareDTO {
+        let scoped = fileURL.startAccessingSecurityScopedResource()
+        defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+
+        let resolvedURL = fileURL.resolvingSymlinksInPath()
+        let attrs = try FileManager.default.attributesOfItem(atPath: resolvedURL.path)
+        let sizeBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard sizeBytes > 0 else {
+            throw CennadAPIError.serverError(400, "Cannot upload an empty file.")
+        }
+
+        let initRes = try await initFileShare(
+            token: token,
+            filename: filename,
+            contentType: contentType,
+            sizeBytes: sizeBytes,
+            ttlDays: ttlDays
+        )
+
+        do {
+            try Task.checkCancellation()
+            if initRes.uploadMode == "single" {
+                guard let uploadURLStr = initRes.uploadURL, let uploadURL = URL(string: uploadURLStr) else {
+                    throw CennadAPIError.serverError(500, "Missing S3 upload URL.")
+                }
+                progressHandler?(0.05)
+                var req = URLRequest(url: uploadURL)
+                req.httpMethod = "PUT"
+                req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+                let immutableReq = req
+                _ = try await uploadWithRetry {
+                    let (data, resp) = try await self.session.upload(for: immutableReq, fromFile: resolvedURL)
+                    guard let http = resp as? HTTPURLResponse else {
+                        throw CennadAPIError.serverError(0, "Non-HTTP storage upload response")
+                    }
+                    guard (200...299).contains(http.statusCode) else {
+                        let body = String(data: data, encoding: .utf8) ?? ""
+                        throw CennadAPIError.serverError(http.statusCode, "Storage upload failed (HTTP \(http.statusCode)): \(body)")
+                    }
+                    return http
+                }
+                progressHandler?(0.95)
+                let completed = try await completeFileShare(token: token, shareId: initRes.share.id)
+                progressHandler?(1.0)
+                return completed
+            } else {
+                let handle = try FileHandle(forReadingFrom: resolvedURL)
+                defer { try? handle.close() }
+
+                let partSize = max(initRes.partSizeBytes, 1)
+                var partURLMap: [Int: URL] = [:]
+                for entry in initRes.partURLs {
+                    if let url = URL(string: entry.url) {
+                        partURLMap[entry.partNumber] = url
+                    }
+                }
+
+                var completedParts: [FileShareCompletedPart] = []
+                var bytesUploaded: Int64 = 0
+                let totalParts = max(initRes.totalParts, 1)
+
+                for partNum in 1...totalParts {
+                    try Task.checkCancellation()
+
+                    if partURLMap[partNum] == nil {
+                        let endPart = min(totalParts, partNum + 99)
+                        let batch = try await presignFileShareParts(
+                            token: token,
+                            shareId: initRes.share.id,
+                            fromPart: partNum,
+                            toPart: endPart
+                        )
+                        for entry in batch {
+                            if let url = URL(string: entry.url) {
+                                partURLMap[entry.partNumber] = url
+                            }
+                        }
+                    }
+
+                    guard let partURL = partURLMap[partNum] else {
+                        throw CennadAPIError.serverError(500, "Missing presigned URL for part \(partNum).")
+                    }
+                    guard let chunk = try handle.read(upToCount: partSize), !chunk.isEmpty else {
+                        throw CennadAPIError.serverError(500, "Unexpected EOF reading part \(partNum).")
+                    }
+
+                    var req = URLRequest(url: partURL)
+                    req.httpMethod = "PUT"
+                    let immutablePartReq = req
+                    let httpResp = try await uploadWithRetry {
+                        let (data, resp) = try await self.session.upload(for: immutablePartReq, from: chunk)
+                        guard let http = resp as? HTTPURLResponse else {
+                            throw CennadAPIError.serverError(0, "Non-HTTP part upload response")
+                        }
+                        guard (200...299).contains(http.statusCode) else {
+                            let body = String(data: data, encoding: .utf8) ?? ""
+                            throw CennadAPIError.serverError(http.statusCode, "Part \(partNum) upload failed (HTTP \(http.statusCode)): \(body)")
+                        }
+                        return http
+                    }
+
+                    let rawETag = httpResp.value(forHTTPHeaderField: "ETag") ?? ""
+                    let cleanETag = rawETag.trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+                    guard !cleanETag.isEmpty else {
+                        throw CennadAPIError.serverError(500, "Storage did not return an ETag for part \(partNum).")
+                    }
+                    completedParts.append(FileShareCompletedPart(partNumber: partNum, etag: cleanETag))
+                    bytesUploaded += Int64(chunk.count)
+                    let fraction = min(0.95, Double(bytesUploaded) / Double(sizeBytes))
+                    progressHandler?(fraction)
+                }
+
+                let completed = try await completeFileShare(
+                    token: token,
+                    shareId: initRes.share.id,
+                    parts: completedParts
+                )
+                progressHandler?(1.0)
+                return completed
+            }
+        } catch {
+            try? await abortFileShare(token: token, shareId: initRes.share.id)
+            throw error
+        }
+    }
+
+    private func uploadWithRetry<T>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        var lastError: Error?
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            do {
+                return try await operation()
+            } catch {
+                lastError = error
+                let isRetryable: Bool = {
+                    if error is URLError { return true }
+                    if case .serverError(let code, _) = error as? CennadAPIError {
+                        return code >= 500 || code == 429 || code == 0
+                    }
+                    return false
+                }()
+                if !isRetryable || attempt == 2 {
+                    throw error
+                }
+                let backoffNs = UInt64(300_000_000) << attempt
+                try await Task.sleep(nanoseconds: backoffNs)
+            }
+        }
+        throw lastError ?? CennadAPIError.serverError(500, "Upload failed")
     }
 
     public func sendMessage(token: String, payload: SendEmailPayload) async throws -> String {

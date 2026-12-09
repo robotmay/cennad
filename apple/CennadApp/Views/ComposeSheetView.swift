@@ -17,9 +17,13 @@ private enum ComposeFocusField: Hashable {
 private struct AttachedFileItem: Identifiable, Sendable {
     let id = UUID()
     let filename: String
-    let sizeBytes: Int
-    let payload: CennadAPIClient.OutboundAttachmentPayload
-    let draftAttachment: DraftAttachment?
+    let contentType: String
+    let sizeBytes: Int64
+    var isCloudShare: Bool
+    let localFileURL: URL
+    var inlinePayload: CennadAPIClient.OutboundAttachmentPayload?
+    var draftAttachment: DraftAttachment?
+    var uploadedShareId: String?
 }
 
 /// Apple Mail-style borderless message composer.
@@ -52,6 +56,10 @@ public struct ComposeMessageView: View {
     @State private var showFileImporter: Bool = false
     @State private var isDropTargeted: Bool = false
     @State private var isSending: Bool = false
+    @State private var isUploadingCloudShares: Bool = false
+    @State private var uploadProgressLabel: String = ""
+    @State private var uploadProgressFraction: Double = 0
+    @State private var cloudUploadTask: Task<Void, Never>? = nil
     @State private var didDiscardOrSend: Bool = false
     @State private var didHydrateDraft: Bool = false
     @State private var bodyFocusToken: Int = 0
@@ -102,7 +110,7 @@ public struct ComposeMessageView: View {
     }
 
     private var canSend: Bool {
-        !isSending && !selectedAccountId.isEmpty && !allEffectiveRecipients.isEmpty
+        !isSending && !isUploadingCloudShares && !selectedAccountId.isEmpty && !allEffectiveRecipients.isEmpty
     }
 
     private var canvasBackground: Color {
@@ -283,38 +291,94 @@ public struct ComposeMessageView: View {
                 Divider()
             }
 
+            // Inline cloud upload progress banner
+            if isUploadingCloudShares {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "icloud.and.arrow.up")
+                            .foregroundStyle(Color.accentColor)
+                        Text(uploadProgressLabel)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(Int(uploadProgressFraction * 100))%")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        Button("Cancel", role: .cancel) {
+                            cloudUploadTask?.cancel()
+                            isUploadingCloudShares = false
+                        }
+                        .font(.system(size: 12))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    ProgressView(value: uploadProgressFraction)
+                        .progressViewStyle(.linear)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.08))
+                Divider()
+            }
+
             // Inline attachment strip (only shown when files are attached)
             if !attachedFiles.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(attachedFiles) { file in
-                            HStack(spacing: 6) {
-                                Image(systemName: "doc.fill")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                                Text(file.filename)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .lineLimit(1)
-                                Text(ByteCountFormatter.string(fromByteCount: Int64(file.sizeBytes), countStyle: .file))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                Button {
-                                    attachedFiles.removeAll { $0.id == file.id }
-                                    scheduleAutoSaveDraft()
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
+                VStack(alignment: .leading, spacing: 4) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(attachedFiles) { file in
+                                HStack(spacing: 6) {
+                                    Image(systemName: file.isCloudShare ? "icloud.and.arrow.up" : "doc.fill")
                                         .font(.system(size: 12))
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(file.isCloudShare ? Color.accentColor : Color.secondary)
+                                    Text(file.filename)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .lineLimit(1)
+                                    let sizeLabel = ByteCountFormatter.string(fromByteCount: file.sizeBytes, countStyle: .file)
+                                    Text(file.isCloudShare ? "Link · \(sizeLabel)" : sizeLabel)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(file.isCloudShare ? Color.accentColor : Color.secondary)
+                                    Button {
+                                        attachedFiles.removeAll { $0.id == file.id }
+                                        scheduleAutoSaveDraft()
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    file.isCloudShare ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.12),
+                                    in: RoundedRectangle(cornerRadius: 6)
+                                )
+                                .contextMenu {
+                                    if engine.fileSharingConfig.enabled && file.sizeBytes < engine.fileSharingConfig.thresholdBytes {
+                                        Button(file.isCloudShare ? "Attach Directly to Email" : "Send as Download Link") {
+                                            toggleCloudShare(for: file.id)
+                                        }
+                                    }
+                                    Button("Remove", role: .destructive) {
+                                        attachedFiles.removeAll { $0.id == file.id }
+                                        scheduleAutoSaveDraft()
+                                    }
+                                }
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, attachedFiles.contains(where: \.isCloudShare) ? 2 : 8)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    if attachedFiles.contains(where: \.isCloudShare) {
+                        Text("Large attachments upload to Cennad storage and send as \(engine.fileSharingConfig.defaultTtlDays)-day download links.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 6)
+                    }
                 }
                 Divider()
             }
@@ -445,6 +509,7 @@ public struct ComposeMessageView: View {
         .onChange(of: ccTokens) { _, _ in scheduleAutoSaveDraft() }
         .onChange(of: bccTokens) { _, _ in scheduleAutoSaveDraft() }
         .onDisappear {
+            cloudUploadTask?.cancel()
             draftSaveTask?.cancel()
             flushAutoSaveDraft()
         }
@@ -498,17 +563,28 @@ public struct ComposeMessageView: View {
         var hydratedAttachments: [AttachedFileItem] = []
         for att in initialDraft.attachments {
             let url = URL(fileURLWithPath: att.localPath)
-            guard let data = try? Data(contentsOf: url) else { continue }
-            let payload = CennadAPIClient.OutboundAttachmentPayload(
-                filename: att.filename,
-                contentType: att.contentType,
-                data: data
-            )
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            let useCloud = att.isCloudShare
+                || (engine.fileSharingConfig.enabled && Int64(att.sizeBytes) >= engine.fileSharingConfig.thresholdBytes)
+            let payload: CennadAPIClient.OutboundAttachmentPayload?
+            if useCloud {
+                payload = nil
+            } else {
+                guard let data = try? Data(contentsOf: url) else { continue }
+                payload = CennadAPIClient.OutboundAttachmentPayload(
+                    filename: att.filename,
+                    contentType: att.contentType,
+                    data: data
+                )
+            }
             hydratedAttachments.append(
                 AttachedFileItem(
                     filename: att.filename,
-                    sizeBytes: data.count,
-                    payload: payload,
+                    contentType: att.contentType,
+                    sizeBytes: Int64(att.sizeBytes),
+                    isCloudShare: useCloud,
+                    localFileURL: url,
+                    inlinePayload: payload,
                     draftAttachment: att
                 )
             )
@@ -588,37 +664,106 @@ public struct ComposeMessageView: View {
     }
 
     private func discardDraft() {
+        cloudUploadTask?.cancel()
         didDiscardOrSend = true
         draftSaveTask?.cancel()
         engine.deleteDraft(id: initialDraft.id)
         dismiss()
     }
 
+    private func toggleCloudShare(for id: UUID) {
+        guard let idx = attachedFiles.firstIndex(where: { $0.id == id }) else { return }
+        let current = attachedFiles[idx]
+        let nextCloud = !current.isCloudShare
+        if !nextCloud {
+            guard current.sizeBytes < engine.fileSharingConfig.thresholdBytes,
+                  let data = try? Data(contentsOf: current.localFileURL) else {
+                errorMessage = "'\(current.filename)' is too large to attach directly."
+                return
+            }
+            attachedFiles[idx].inlinePayload = CennadAPIClient.OutboundAttachmentPayload(
+                filename: current.filename,
+                contentType: current.contentType,
+                data: data
+            )
+        } else {
+            attachedFiles[idx].inlinePayload = nil
+        }
+        attachedFiles[idx].isCloudShare = nextCloud
+        attachedFiles[idx].draftAttachment?.isCloudShare = nextCloud
+        scheduleAutoSaveDraft()
+    }
+
     private func attachURLs(_ urls: [URL]) {
         var didAttach = false
+        var runningInlineBytes: Int64 = attachedFiles
+            .filter { !$0.isCloudShare }
+            .reduce(0) { $0 + $1.sizeBytes }
+        let inlineLimitFallback: Int64 = 20 * 1024 * 1024
+
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url) {
-                let staged = try? engine.stageDraftAttachment(draftId: initialDraft.id, sourceURL: url)
-                let name = staged?.filename ?? url.lastPathComponent
-                let mime = staged?.contentType
-                    ?? UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-                    ?? "application/octet-stream"
-                let payload = CennadAPIClient.OutboundAttachmentPayload(
-                    filename: name,
-                    contentType: mime,
-                    data: data
+
+            let resolvedURL = url.resolvingSymlinksInPath()
+            let resourceValues = try? resolvedURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            let rawSize = Int64(resourceValues?.fileSize
+                ?? ((try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)[.size] as? NSNumber)?.intValue ?? 0))
+            let name = resolvedURL.lastPathComponent
+
+            guard rawSize > 0 else {
+                errorMessage = "Cannot attach empty file '\(name)'."
+                continue
+            }
+
+            let fsCfg = engine.fileSharingConfig
+            if fsCfg.enabled {
+                if rawSize > fsCfg.maxFileBytes {
+                    let limitStr = ByteCountFormatter.string(fromByteCount: fsCfg.maxFileBytes, countStyle: .file)
+                    errorMessage = "'\(name)' exceeds the maximum file share limit (\(limitStr))."
+                    continue
+                }
+            } else if rawSize > inlineLimitFallback {
+                errorMessage = "'\(name)' exceeds the 20 MB email limit and server file sharing is not enabled."
+                continue
+            }
+
+            let shouldCloudShare = fsCfg.enabled
+                && (rawSize >= fsCfg.thresholdBytes || (runningInlineBytes + rawSize) > fsCfg.thresholdBytes)
+
+            do {
+                let staged = try engine.stageDraftAttachment(
+                    draftId: initialDraft.id,
+                    sourceURL: resolvedURL,
+                    isCloudShare: shouldCloudShare
                 )
+                let stagedURL = URL(fileURLWithPath: staged.localPath)
+                let inlinePayload: CennadAPIClient.OutboundAttachmentPayload?
+                if shouldCloudShare {
+                    inlinePayload = nil
+                } else {
+                    let data = try Data(contentsOf: stagedURL)
+                    inlinePayload = CennadAPIClient.OutboundAttachmentPayload(
+                        filename: staged.filename,
+                        contentType: staged.contentType,
+                        data: data
+                    )
+                    runningInlineBytes += rawSize
+                }
                 attachedFiles.append(
                     AttachedFileItem(
-                        filename: name,
-                        sizeBytes: data.count,
-                        payload: payload,
+                        filename: staged.filename,
+                        contentType: staged.contentType,
+                        sizeBytes: Int64(staged.sizeBytes),
+                        isCloudShare: shouldCloudShare,
+                        localFileURL: stagedURL,
+                        inlinePayload: inlinePayload,
                         draftAttachment: staged
                     )
                 )
                 didAttach = true
+            } catch {
+                errorMessage = "Failed to attach '\(name)': \(error.localizedDescription)"
             }
         }
         if didAttach {
@@ -646,9 +791,52 @@ public struct ComposeMessageView: View {
 
     private func sendNow() {
         commitPendingInputs()
-        guard !toTokens.isEmpty || !ccTokens.isEmpty || !bccTokens.isEmpty else { return }
+        guard !isUploadingCloudShares,
+              !toTokens.isEmpty || !ccTokens.isEmpty || !bccTokens.isEmpty else { return }
 
         errorMessage = nil
+        let pendingCloud = attachedFiles.filter { $0.isCloudShare && $0.uploadedShareId == nil }
+        if pendingCloud.isEmpty {
+            enqueueAndClose()
+            return
+        }
+
+        isUploadingCloudShares = true
+        cloudUploadTask = Task { @MainActor in
+            do {
+                for item in pendingCloud {
+                    try Task.checkCancellation()
+                    uploadProgressLabel = "Uploading \"\(item.filename)\"…"
+                    uploadProgressFraction = 0
+                    let uploaded = try await engine.uploadFileShare(
+                        fileURL: item.localFileURL,
+                        filename: item.filename,
+                        contentType: item.contentType
+                    ) { frac in
+                        Task { @MainActor in
+                            uploadProgressFraction = frac
+                        }
+                    }
+                    if let idx = attachedFiles.firstIndex(where: { $0.id == item.id }) {
+                        attachedFiles[idx].uploadedShareId = uploaded.id
+                    }
+                }
+                isUploadingCloudShares = false
+                enqueueAndClose()
+            } catch is CancellationError {
+                isUploadingCloudShares = false
+                uploadProgressLabel = ""
+                uploadProgressFraction = 0
+            } catch {
+                isUploadingCloudShares = false
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func enqueueAndClose() {
+        let inlinePayloads = attachedFiles.filter { !$0.isCloudShare }.compactMap(\.inlinePayload)
+        let sharedIds = attachedFiles.filter { $0.isCloudShare }.compactMap(\.uploadedShareId)
 
         let payload = CennadAPIClient.SendEmailPayload(
             accountId: selectedAccountId,
@@ -662,7 +850,8 @@ public struct ComposeMessageView: View {
             textBody: bodyText,
             inReplyTo: initialDraft.inReplyTo,
             references: initialDraft.references,
-            attachments: attachedFiles.map(\.payload)
+            attachments: inlinePayloads,
+            sharedAttachmentIds: sharedIds
         )
 
         didDiscardOrSend = true

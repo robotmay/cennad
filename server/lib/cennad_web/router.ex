@@ -18,6 +18,19 @@ defmodule CennadWeb.Router do
     plug CennadWeb.Plugs.AuthRateLimiter, scope: :sensitive_mutation
   end
 
+  pipeline :public_share do
+    plug :accepts, ["html"]
+    plug CennadWeb.Plugs.TrustedProxyIp
+    plug CennadWeb.Plugs.AuthRateLimiter, scope: :public_share, max_requests: 60
+  end
+
+  scope "/d", CennadWeb do
+    pipe_through :public_share
+
+    get "/:token", FileShareController, :show
+    get "/:token/download", FileShareController, :download
+  end
+
   scope "/api/v1", CennadWeb do
     pipe_through :api
 
@@ -38,6 +51,7 @@ defmodule CennadWeb.Router do
     post "/accounts", ApiController, :create_account
     put "/accounts/:id", ApiController, :update_account
     post "/messages/send", ApiController, :send_message
+    post "/file_shares/init", ApiController, :init_file_share
     post "/triage/playbook/distill", ApiController, :distill_playbook
     post "/preferences/test_llm", ApiController, :test_llm
   end
@@ -82,6 +96,12 @@ defmodule CennadWeb.Router do
     get "/drafts", ApiController, :list_drafts
     post "/drafts", ApiController, :upsert_draft
     delete "/drafts/:id", ApiController, :delete_draft
+
+    get "/file_shares", ApiController, :list_file_shares
+    post "/file_shares/:id/presign_parts", ApiController, :presign_file_share_parts
+    post "/file_shares/:id/complete", ApiController, :complete_file_share
+    post "/file_shares/:id/abort", ApiController, :abort_file_share
+    delete "/file_shares/:id", ApiController, :delete_file_share
     get "/contacts", ApiController, :list_contacts
     post "/contacts/blind_sync", ApiController, :sync_blind_contacts
 
