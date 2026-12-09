@@ -48,6 +48,7 @@ defmodule CennadWeb.Endpoint do
   plug Plug.Parsers,
     parsers: [:urlencoded, :multipart, :json],
     pass: ["*/*"],
+    length: 25_000_000,
     json_decoder: Phoenix.json_library()
 
   plug Plug.MethodOverride
