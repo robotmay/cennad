@@ -107,6 +107,8 @@ public final class SyncEngine {
 
     /// Per-message resolved proxy image Data URIs (`[messageId: [proxyToken: dataURI]]`).
     public var loadedRemoteImages: [String: [String: String]] = [:]
+    /// Per-message cached translations keyed by `"\(messageId)|\(effectiveLanguageCode)"`.
+    public var translatedMessages: [String: MessageTranslationResult] = [:]
     /// Per-sender persisted HTML vs Plain Text reader preference (`[normalizedEmail: preferPlainText]`).
     public var senderPlainTextPreferences: [String: Bool] = [:]
     /// General cross-device client preferences (`[key: value]`).
@@ -203,6 +205,10 @@ public final class SyncEngine {
     public typealias OnDeviceClassifierHandler = @Sendable (StoredMessage, [CategoryRecord], String?) async throws -> OnDeviceTriageResult
     @ObservationIgnored
     public var onDeviceClassifierOverride: OnDeviceClassifierHandler? = nil
+
+    public typealias TranslationHandler = @Sendable (StoredMessage, String) async throws -> MessageTranslationResult
+    @ObservationIgnored
+    public var translationHandlerOverride: TranslationHandler? = nil
 
     public var onDeviceAIAvailability: OnDeviceAIAvailability {
         OnDeviceTriageClassifier.currentAvailability()
@@ -555,6 +561,7 @@ public final class SyncEngine {
         outboxMessages = []
         activeSessions = []
         loadedRemoteImages = [:]
+        translatedMessages = [:]
         let cache = attachmentCache
         Task { await cache.clear() }
         senderPlainTextPreferences = [:]
@@ -1361,6 +1368,29 @@ public final class SyncEngine {
     public var defaultMessageFormat: String {
         get { generalPreference(forKey: "default_message_format") == "plain" ? "plain" : "html" }
         set { setGeneralPreference(newValue == "plain" ? "plain" : "html", forKey: "default_message_format") }
+    }
+
+    /// Synced target language for reader translation (`"system"` follows OS locale).
+    public var translationTargetLanguage: String {
+        get {
+            TranslationLanguageOption.normalizeSettingValue(generalPreference(forKey: "translation_target_language"))
+        }
+        set {
+            let clean = TranslationLanguageOption.normalizeSettingValue(newValue)
+            setGeneralPreference(clean == "system" ? nil : clean, forKey: "translation_target_language")
+        }
+    }
+
+    public var effectiveTranslationLanguageCode: String {
+        TranslationLanguageOption.effectiveLanguageCode(for: translationTargetLanguage)
+    }
+
+    public var effectiveTranslationLanguageDisplayName: String {
+        TranslationLanguageOption.displayName(for: translationTargetLanguage)
+    }
+
+    public func cachedTranslation(for messageId: String) -> MessageTranslationResult? {
+        translatedMessages["\(messageId)|\(effectiveTranslationLanguageCode)"]
     }
 
     public var remoteImagePolicy: String {
@@ -2501,6 +2531,79 @@ public final class SyncEngine {
                 lastErrorMessage = error.localizedDescription
             }
         }
+    }
+
+    public func translateMessage(_ message: StoredMessage) async throws -> MessageTranslationResult {
+        let langCode = effectiveTranslationLanguageCode
+        let cacheKey = "\(message.id)|\(langCode)"
+        if let cached = translatedMessages[cacheKey] {
+            return cached
+        }
+
+        if !message.isHydrated {
+            await ensureMessageHydrated(message.id)
+        }
+        let currentMsg = (try? store.getMessage(id: message.id)) ?? message
+        let plainBody = currentMsg.readablePlainTextBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plainBody.isEmpty else {
+            throw EmailTranslationError.emptyBody
+        }
+
+        let targetDisplay = effectiveTranslationLanguageDisplayName
+        let targetLLM = TranslationLanguageOption.llmTargetLanguageName(for: translationTargetLanguage)
+
+        if let handler = translationHandlerOverride {
+            let overridden = try await handler(currentMsg, targetDisplay)
+            translatedMessages[cacheKey] = overridden
+            return overridden
+        }
+
+        let mode = llmSettings.mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if mode == "disabled" {
+            throw EmailTranslationError.aiDisabled
+        }
+
+        if mode == "on_device" {
+            if onDeviceAIAvailability.isAvailable {
+                do {
+                    let localResult = try await EmailTranslator.translateOnDevice(
+                        subject: currentMsg.cleanSubject,
+                        bodyText: plainBody,
+                        targetLanguage: targetLLM,
+                        displayTargetLanguage: targetDisplay
+                    )
+                    translatedMessages[cacheKey] = localResult
+                    return localResult
+                } catch {
+                    if !(llmSettings.serverLlmAvailable && currentToken != nil) {
+                        throw error
+                    }
+                }
+            } else if !(llmSettings.serverLlmAvailable && currentToken != nil) {
+                throw EmailTranslationError.onDeviceUnavailable(onDeviceAIAvailability.statusSummary)
+            }
+        }
+
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        let rawResult = try await client.translateMessage(
+            token: token,
+            messageId: currentMsg.id,
+            targetLanguage: targetLLM,
+            subject: currentMsg.cleanSubject,
+            bodyText: plainBody
+        )
+        let normalized = MessageTranslationResult(
+            translatedSubject: rawResult.translatedSubject,
+            translatedBody: rawResult.translatedBody,
+            detectedLanguage: rawResult.detectedLanguage,
+            targetLanguage: rawResult.targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? targetDisplay
+                : rawResult.targetLanguage,
+            modelUsed: rawResult.modelUsed
+        )
+        translatedMessages[cacheKey] = normalized
+        return normalized
     }
 
     public func stageDraftAttachment(

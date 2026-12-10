@@ -156,6 +156,21 @@ private struct ReadingSettingsSections: View {
         }
 
         Section {
+            Picker("Translate Into", selection: $engine.translationTargetLanguage) {
+                Text("Automatic (\(TranslationLanguageOption.displayName(for: "system")))")
+                    .tag("system")
+                Divider()
+                ForEach(TranslationLanguageOption.manualOptions) { option in
+                    Text(option.label).tag(option.code)
+                }
+            }
+        } header: {
+            Text("Translation")
+        } footer: {
+            Text("Defaults to your device's primary language. Translations use your configured AI provider (Server AI, Custom Provider, or Apple Intelligence when offline).")
+        }
+
+        Section {
             Picker("Remote Images", selection: $engine.remoteImagePolicy) {
                 Text("Ask Before Loading").tag("ask")
                 Text("Load Automatically via Proxy").tag("auto_proxy")

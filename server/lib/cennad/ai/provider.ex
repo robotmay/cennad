@@ -27,6 +27,16 @@ defmodule Cennad.AI.Provider do
   @callback distill_playbook(map(), map()) ::
               {:ok, %{markdown: String.t(), model_used: String.t()}} | {:error, term()}
 
+  @callback translate_email(map(), map()) ::
+              {:ok,
+               %{
+                 translated_subject: String.t(),
+                 translated_body: String.t(),
+                 detected_language: String.t(),
+                 model_used: String.t()
+               }}
+              | {:error, term()}
+
   @doc """
   Returns true when this Cennad server has a server-wide LLM API key configured, allowing
   users in `"server_default"` mode to get AI sorting without supplying their own key.

@@ -1,6 +1,9 @@
 import Foundation
 import Observation
 import Testing
+#if canImport(WebKit)
+import WebKit
+#endif
 @testable import CennadCore
 
 // MARK: - Deterministic URLProtocol Mock Server for Full SyncEngine Integration
@@ -2118,6 +2121,227 @@ struct CennadCoreTests {
         #expect(interleavedSplit.hasQuotedContent == true)
         #expect(interleavedSplit.primaryText.contains("Inline answer here."))
         #expect(interleavedSplit.quotedLines.last?.text == "> Trailing history")
+
+        // German attribution ("Am ... schrieb ...:") with unprefixed quoted reply body & 2-line wrap
+        let germanUnprefixed = """
+        Vielen Dank für Ihre Nachricht, wir schicken Ihnen einen neuen Lüfter.
+
+        Am 09.12.2026 um 12:57 schrieb Alex Morgan <alex@example.com>:
+        Hallo Support,
+        der VRM-Lüfter ist leider defekt.
+        """
+        let germanSplit = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(germanUnprefixed)
+        #expect(germanSplit.hasQuotedContent == true)
+        #expect(germanSplit.primaryText == "Vielen Dank für Ihre Nachricht, wir schicken Ihnen einen neuen Lüfter.")
+        #expect(germanSplit.quotedLines.first?.text.contains("schrieb Alex Morgan") == true)
+        #expect(germanSplit.quotedLines.last?.text.contains("defekt.") == true)
+
+        // German Outlook header block
+        let germanOutlook = """
+        Alles klar, vielen Dank!
+
+        Von: ARCTIC Support <service@arctic.de>
+        Gesendet: Mittwoch, 9. Dezember 2026 11:57
+        Betreff: Re: Faulty VRM fan
+
+        Vorherige Nachricht im Verlauf.
+        """
+        let germanOutlookSplit = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(germanOutlook)
+        #expect(germanOutlookSplit.hasQuotedContent == true)
+        #expect(germanOutlookSplit.primaryText == "Alles klar, vielen Dank!")
+        #expect(germanOutlookSplit.quotedLines.first?.text.hasPrefix("Von: ARCTIC") == true)
+
+        // Zendesk plain-text multi-comment thread (with boilerplate header + dashed dividers)
+        let zendeskThread = """
+        ##- Please type your reply above this line -##
+
+        ----------------------------------------------
+
+        ARCTIC Support, Dec 10, 2026, 03:15 UTC:
+        Please send us your invoice and shipping address so we can send a replacement fan.
+
+        ----------------------------------------------
+
+        Alex Morgan, Dec 9, 2026, 11:57 UTC:
+        My Liquid Freezer VRM fan is clicking loudly.
+        """
+        let zendeskSplit = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(zendeskThread)
+        #expect(zendeskSplit.hasQuotedContent == true)
+        #expect(zendeskSplit.primaryText.contains("replacement fan."))
+        #expect(!zendeskSplit.primaryText.contains("Alex Morgan"))
+        #expect(zendeskSplit.quotedLines.contains { $0.text.contains("Alex Morgan") })
+        #expect(zendeskSplit.quotedLines.last?.text.contains("clicking loudly.") == true)
+    }
+
+    #if canImport(WebKit)
+    @MainActor
+    @Test("HardenedHTMLBuilder.quoteCollapseJavaScript collapses Zendesk threads, nested blockquotes, and German Outlook while preserving newsletter pull-quotes")
+    func htmlQuoteCollapsingDOMBehavior() async throws {
+        @MainActor
+        final class NavWaiter: NSObject, WKNavigationDelegate {
+            var continuation: CheckedContinuation<Void, Never>?
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                continuation?.resume()
+                continuation = nil
+            }
+        }
+
+        func runQuoteScript(bodyHTML: String) async throws -> [String: Any] {
+            let cfg = WKWebViewConfiguration()
+            cfg.websiteDataStore = .nonPersistent()
+            let prefs = WKWebpagePreferences()
+            prefs.allowsContentJavaScript = false
+            cfg.defaultWebpagePreferences = prefs
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 640, height: 600), configuration: cfg)
+            let delegate = NavWaiter()
+            wv.navigationDelegate = delegate
+            let doc = HardenedHTMLBuilder.wrapSanitizedBody(bodyHTML)
+            await withCheckedContinuation { cont in
+                delegate.continuation = cont
+                wv.loadHTMLString(doc, baseURL: nil)
+            }
+            let js = """
+            (function() {
+              var root = document.getElementById('cennad-content') || document.body;
+              var collapsed = (\(HardenedHTMLBuilder.quoteCollapseJavaScript))(root) || [];
+              var details = root.querySelector('details.cennad-quoted-reply');
+              var clone = root.cloneNode(true);
+              clone.querySelectorAll('details.cennad-quoted-reply, tr.cennad-quoted-row').forEach(function(el) { el.remove(); });
+              return {
+                collapsedCount: collapsed.length,
+                visibleText: clone.textContent.replace(/\\s+/g, ' ').trim(),
+                hiddenText: details ? details.textContent.replace(/\\s+/g, ' ').trim() : '',
+                insideTr: Boolean(root.querySelector('tr.cennad-quoted-row details.cennad-quoted-reply'))
+              };
+            })()
+            """
+            let raw = try await wv.evaluateJavaScript(js, in: nil, contentWorld: .defaultClient)
+            return try #require(raw as? [String: Any])
+        }
+
+        // 1. Arctic / Zendesk multi-comment HTML thread (both .zd-comment table rows and nested div blocks)
+        let zendeskHTML = """
+        <p>##- Please type your reply above this line -##</p>
+        <table><tbody>
+          <tr><td><div class="zd-comment"><p>Latest Arctic response: please share your address.</p></div></td></tr>
+          <tr><td><hr/></td></tr>
+          <tr><td><div class="zd-comment"><p>Previous Alex message about clicking fan.</p></div></td></tr>
+          <tr><td><div class="zd-comment"><p>Initial ticket submission.</p></div></td></tr>
+        </tbody></table>
+        """
+        let zRes = try await runQuoteScript(bodyHTML: zendeskHTML)
+        #expect((zRes["collapsedCount"] as? Int) == 1)
+        #expect((zRes["insideTr"] as? Bool) == true)
+        #expect((zRes["visibleText"] as? String)?.contains("Latest Arctic response") == true)
+        #expect((zRes["visibleText"] as? String)?.contains("Previous Alex message") == false)
+        #expect((zRes["hiddenText"] as? String)?.contains("Initial ticket submission") == true)
+
+        // 2. Multi-level nested blockquotes: collapse outermost blockquote, NOT only blockquotes[length - 1]
+        let nestedBlockquoteHTML = """
+        <p>Thanks, we have dispatched the replacement.</p>
+        <div>On 9 Dec 2026, Alex Morgan &lt;alex@example.com&gt; wrote:</div>
+        <blockquote>
+          <p>First quoted reply from Alex.</p>
+          <blockquote><p>Deepest original ticket.</p></blockquote>
+        </blockquote>
+        """
+        let bRes = try await runQuoteScript(bodyHTML: nestedBlockquoteHTML)
+        #expect((bRes["collapsedCount"] as? Int) == 1)
+        #expect((bRes["visibleText"] as? String)?.contains("Thanks, we have dispatched") == true)
+        #expect((bRes["visibleText"] as? String)?.contains("First quoted reply from Alex") == false)
+        #expect((bRes["hiddenText"] as? String)?.contains("First quoted reply from Alex") == true)
+        #expect((bRes["hiddenText"] as? String)?.contains("Deepest original ticket") == true)
+
+        // 3. German Outlook border-top block without id="divRplyFwdMsg"
+        let germanOutlookHTML = """
+        <p>Gerne senden wir Ihnen Ersatz.</p>
+        <div style="border-top:solid #E1E1E1 1.0pt;padding:3pt 0 0 0">
+          <p><b>Von:</b> Alex Morgan &lt;alex@example.com&gt;<br><b>Gesendet:</b> Mittwoch, 9. Dezember 2026 11:57<br><b>Betreff:</b> Re: Faulty VRM fan</p>
+        </div>
+        <div><p>Original question about the fan noise.</p></div>
+        """
+        let oRes = try await runQuoteScript(bodyHTML: germanOutlookHTML)
+        #expect((oRes["collapsedCount"] as? Int) == 1)
+        #expect((oRes["visibleText"] as? String)?.contains("Gerne senden") == true)
+        #expect((oRes["visibleText"] as? String)?.contains("Original question") == false)
+        #expect((oRes["hiddenText"] as? String)?.contains("Original question") == true)
+
+        // 4. Newsletter mid-article pull-quote must NOT collapse when substantial article prose follows it
+        let newsletterHTML = """
+        <p>Welcome to this week's issue with lots of updates.</p>
+        <blockquote>A short inspirational quote highlighted mid-article.</blockquote>
+        <p>\(String(repeating: "Following editorial paragraph discussing photography techniques and camera lenses in detail. ", count: 3))</p>
+        """
+        let nRes = try await runQuoteScript(bodyHTML: newsletterHTML)
+        #expect((nRes["collapsedCount"] as? Int) == 0)
+        #expect((nRes["visibleText"] as? String)?.contains("inspirational quote") == true)
+    }
+    #endif
+
+    @Test("Translation language detection, manual settings sync, and cached per-language SyncEngine translation")
+    @MainActor
+    func emailTranslationSettingsAndCaching() async throws {
+        #expect(TranslationLanguageOption.detectSystemLanguageCode(preferredLanguages: ["cy-GB", "en-GB"]) == "cy-GB")
+        #expect(TranslationLanguageOption.effectiveLanguageCode(for: "system", preferredLanguages: ["fr-FR"]) == "fr-FR")
+        #expect(TranslationLanguageOption.effectiveLanguageCode(for: "de", preferredLanguages: ["en-GB"]) == "de")
+        #expect(TranslationLanguageOption.displayName(for: "de", preferredLanguages: ["en-GB"]) == "German")
+        #expect(TranslationLanguageOption.llmTargetLanguageName(for: "de", preferredLanguages: ["en-GB"]) == "German")
+
+        let store = try MailStore()
+        try store.bindToUser("user-translate-test")
+        let wire = sampleWireMessage(id: "m-tr-1", uid: 41, subject: "Rechnung Nr. 42", categorySlug: "transactional", syncSeq: 1)
+        try store.upsertMessagesFromWire([wire], newSyncSeq: 1)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(messageId: "m-tr-1", textPlain: "Hallo Alex,\n\nIhr Paket wurde versandt.", htmlSanitized: nil)
+        ])
+
+        let engine = SyncEngine(store: store, credentials: InMemoryCredentialStore())
+        #expect(engine.translationTargetLanguage == "system")
+
+        engine.translationTargetLanguage = "de"
+        #expect(engine.translationTargetLanguage == "de")
+        #expect(engine.effectiveTranslationLanguageCode == "de")
+
+        final class CounterBox: @unchecked Sendable {
+            var count = 0
+        }
+        let callCounter = CounterBox()
+        engine.translationHandlerOverride = { msg, targetDisplay in
+            callCounter.count += 1
+            return MessageTranslationResult(
+                translatedSubject: "Translated (\(targetDisplay)): \(msg.cleanSubject)",
+                translatedBody: "Translated body into \(targetDisplay)",
+                detectedLanguage: "German",
+                targetLanguage: targetDisplay,
+                modelUsed: "mock-model"
+            )
+        }
+
+        let msg = try #require(try store.getMessage(id: "m-tr-1"))
+        let first = try await engine.translateMessage(msg)
+        #expect(first.detectedLanguage == "German")
+        #expect(first.targetLanguage == "German")
+        #expect(callCounter.count == 1)
+
+        // Second request for the same language uses cache
+        let second = try await engine.translateMessage(msg)
+        #expect(second == first)
+        #expect(callCounter.count == 1)
+
+        // Switching target language invalidates the lookup key cleanly
+        engine.translationTargetLanguage = "fr"
+        #expect(engine.cachedTranslation(for: "m-tr-1") == nil)
+        let french = try await engine.translateMessage(msg)
+        #expect(french.targetLanguage == "French")
+        #expect(callCounter.count == 2)
+
+        // Disabled AI mode throws explicit error when override is cleared
+        engine.translationHandlerOverride = nil
+        engine.translationTargetLanguage = "es"
+        engine.llmSettings = SyncedLLMSettingsDTO(mode: "disabled")
+        await #expect(throws: EmailTranslationError.self) {
+            _ = try await engine.translateMessage(msg)
+        }
     }
 
     @Test("SyncEngine hydrationRevision bumps and messagesInThread reflects newly hydrated bodies")

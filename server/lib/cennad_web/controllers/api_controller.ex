@@ -1153,6 +1153,147 @@ defmodule CennadWeb.ApiController do
     end
   end
 
+  def translate_message(conn, %{"id" => msg_id} = params) do
+    user_id = conn.assigns.user_id
+
+    target_language =
+      case params["target_language"] do
+        t when is_binary(t) ->
+          trimmed = String.trim(t)
+          if trimmed == "", do: "English", else: String.slice(trimmed, 0, 80)
+
+        _ ->
+          "English"
+      end
+
+    with {:ok, _} <- Ecto.UUID.cast(msg_id),
+         %Message{} = msg <- Mail.get_message(user_id, msg_id) do
+      env = msg.encrypted_envelope || %{}
+
+      subject =
+        case params["subject"] do
+          s when is_binary(s) ->
+            trimmed = String.trim(s)
+            if trimmed != "", do: String.slice(trimmed, 0, 500), else: env["subject"] || ""
+
+          _ ->
+            env["subject"] || ""
+        end
+
+      body_text = resolve_translatable_body(user_id, msg, params["body_text"])
+
+      if body_text == "" do
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "Message has no translatable text."})
+      else
+        case resolve_translation_provider(user_id) do
+          {:error, error_msg} ->
+            conn
+            |> put_status(:unprocessable_entity)
+            |> json(%{error: error_msg})
+
+          {:ok, mod, ai_cfg} ->
+            case mod.translate_email(
+                   %{
+                     subject: subject,
+                     body_text: body_text,
+                     target_language: target_language
+                   },
+                   ai_cfg
+                 ) do
+              {:ok, res} ->
+                json(conn, %{
+                  translation: %{
+                    translated_subject: res.translated_subject,
+                    translated_body: res.translated_body,
+                    detected_language: res.detected_language,
+                    target_language: target_language,
+                    model_used: res.model_used
+                  }
+                })
+
+              {:error, :missing_ai_api_key} ->
+                conn
+                |> put_status(:unprocessable_entity)
+                |> json(%{error: "Configure an AI API key before translating."})
+
+              {:error, _reason} ->
+                conn
+                |> put_status(:bad_gateway)
+                |> json(%{error: "Translation failed; try again shortly."})
+            end
+        end
+      end
+    else
+      _ ->
+        conn |> put_status(:not_found) |> json(%{error: "not_found"})
+    end
+  end
+
+  defp resolve_translatable_body(user_id, msg, supplied_body) do
+    supplied =
+      if is_binary(supplied_body) do
+        String.trim(supplied_body)
+      else
+        ""
+      end
+
+    raw =
+      if supplied != "" do
+        supplied
+      else
+        case Ingest.hydrate_for_client(user_id, [msg.id]) do
+          {:ok, [hydrated | _]} ->
+            text = to_string(hydrated[:text_plain] || hydrated["text_plain"] || "") |> String.trim()
+
+            if text != "" do
+              text
+            else
+              html = to_string(hydrated[:html_sanitized] || hydrated["html_sanitized"] || "")
+
+              html
+              |> String.replace(~r/<style\b[^>]*>[\s\S]*?<\/style>/i, "")
+              |> String.replace(~r/<script\b[^>]*>[\s\S]*?<\/script>/i, "")
+              |> String.replace(~r/<br\s*\/?>/i, "\n")
+              |> String.replace(~r/<\/(p|div|tr|li|h[1-6])>/i, "\n")
+              |> String.replace(~r/<[^>]+>/, " ")
+              |> String.replace(~r/[ \t]+/, " ")
+              |> String.replace(~r/\n{3,}/, "\n\n")
+              |> String.trim()
+            end
+
+          _ ->
+            ""
+        end
+      end
+
+    String.slice(raw, 0, 14_000)
+  end
+
+  defp resolve_translation_provider(user_id) do
+    {mod, cfg} = Cennad.AI.Provider.resolve_for_user(user_id)
+
+    cond do
+      Map.get(cfg, :disabled) ->
+        {:error, "AI is turned off in Settings."}
+
+      Map.get(cfg, :missing_custom_key) ->
+        {:error, "Configure an API key for your Custom AI Provider in Settings."}
+
+      Map.get(cfg, :on_device) ->
+        if Cennad.AI.Provider.server_llm_available?() do
+          {srv_mod, srv_cfg} = Cennad.AI.Provider.resolve(%{})
+          {:ok, srv_mod, srv_cfg}
+        else
+          {:error, "No server AI provider configured for translation."}
+        end
+
+      true ->
+        {:ok, mod, cfg}
+    end
+  end
+
   defp sync_junk_mailbox_transition(user_id, acct, updated, target_cat, junk_box, opts \\ []) do
     allow_move_to_junk? = Keyword.get(opts, :allow_move_to_junk?, true)
 

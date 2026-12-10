@@ -346,6 +346,9 @@ private struct ThreadMessageCardView: View {
     @State private var showProvenanceDetails: Bool = false
     @State private var unsubscribeStatus: String?
     @State private var showQuotedReply: Bool = false
+    @State private var showingTranslation: Bool = false
+    @State private var isTranslating: Bool = false
+    @State private var translationError: String? = nil
 
     private var hasHTMLBody: Bool {
         !(message.htmlSanitized ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -389,6 +392,81 @@ private struct ThreadMessageCardView: View {
     private var plainBodyDisplayText: String {
         let full = message.readablePlainTextBody
         return full.isEmpty ? "(Empty message body)" : full
+    }
+
+    private func toggleTranslation() {
+        if showingTranslation {
+            showingTranslation = false
+            return
+        }
+        if engine.cachedTranslation(for: message.id) != nil {
+            translationError = nil
+            showingTranslation = true
+            return
+        }
+        guard !isTranslating else { return }
+        translationError = nil
+        isTranslating = true
+        Task { @MainActor in
+            defer { isTranslating = false }
+            do {
+                _ = try await engine.translateMessage(message)
+                showingTranslation = true
+            } catch {
+                translationError = error.localizedDescription
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func plainTextBodyBlock(_ rawText: String) -> some View {
+        let split = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(rawText)
+        VStack(alignment: .leading, spacing: 10) {
+            Text(split.primaryText)
+                .font(.system(size: CGFloat(engine.readerTextSize)))
+                .lineSpacing(4)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if split.hasQuotedContent {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showQuotedReply.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("•••")
+                            .font(.system(size: 11, weight: .bold))
+                        Text(showQuotedReply ? "Hide quoted text" : "Show quoted text")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.quaternary.opacity(0.6), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if showQuotedReply {
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(Color.secondary.opacity(0.35))
+                            .frame(width: 2)
+
+                        Text(quotedAttributedText(from: split.quotedLines))
+                            .font(.system(size: CGFloat(engine.readerTextSize)))
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
     }
 
     private func quotedAttributedText(from lines: [PlainTextQuoteParser.ClassifiedLine]) -> AttributedString {
@@ -458,10 +536,14 @@ private struct ThreadMessageCardView: View {
                     hasHTMLBody: hasHTMLBody,
                     showingPlainText: showingPlainText,
                     hasUnloadedRemoteImages: message.remoteImageCount > 0 && resolvedImages.isEmpty && !showingPlainText,
+                    isTranslating: isTranslating,
+                    showingTranslation: showingTranslation,
+                    translatedSubject: showingTranslation ? engine.cachedTranslation(for: message.id)?.translatedSubject : nil,
                     preferPlainText: effectivePlainTextBinding,
                     showDetails: $showProvenanceDetails,
                     unsubscribeStatus: $unsubscribeStatus,
                     onReclassify: onReclassify,
+                    onToggleTranslation: toggleTranslation,
                     showSubject: !isInThread,
                     onQuickReply: isInThread ? onReply : nil,
                     onToggleCollapse: isInThread ? onToggleCollapse : nil
@@ -478,61 +560,68 @@ private struct ThreadMessageCardView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 48)
-                } else if showingPlainText {
-                    let split = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(plainBodyDisplayText)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(split.primaryText)
-                            .font(.system(size: CGFloat(engine.readerTextSize)))
-                            .lineSpacing(4)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if split.hasQuotedContent {
+                } else {
+                    if let translationError {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.orange)
+                            Text(translationError)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 6)
                             Button {
-                                withAnimation(.easeInOut(duration: 0.15)) {
-                                    showQuotedReply.toggle()
-                                }
+                                self.translationError = nil
                             } label: {
-                                HStack(spacing: 6) {
-                                    Text("•••")
-                                        .font(.system(size: 11, weight: .bold))
-                                    Text(showQuotedReply ? "Hide quoted text" : "Show quoted text")
-                                        .font(.system(size: 12, weight: .medium))
-                                }
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(.quaternary.opacity(0.6), in: Capsule())
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
-
-                            if showQuotedReply {
-                                HStack(alignment: .top, spacing: 10) {
-                                    RoundedRectangle(cornerRadius: 1)
-                                        .fill(Color.secondary.opacity(0.35))
-                                        .frame(width: 2)
-
-                                    Text(quotedAttributedText(from: split.quotedLines))
-                                        .font(.system(size: CGFloat(engine.readerTextSize)))
-                                        .lineSpacing(4)
-                                        .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .padding(.top, 2)
-                            }
                         }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .background(Color.orange.opacity(0.08))
+
+                        Divider()
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 16)
-                } else if let html = message.htmlSanitized {
-                    HardenedWebView(
-                        sanitizedHTML: html,
-                        resolvedProxyImages: resolvedImages,
-                        fontSizePx: engine.readerTextSize,
-                        embedsInOuterScrollView: true
-                    )
+
+                    if showingTranslation, let translation = engine.cachedTranslation(for: message.id) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "translate")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text("Translated from \(translation.detectedLanguage) to \(translation.targetLanguage)")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 6)
+                            Button("Show Original") {
+                                showingTranslation = false
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .background(Color.accentColor.opacity(0.06))
+
+                        Divider()
+
+                        plainTextBodyBlock(translation.translatedBody)
+                    } else if showingPlainText {
+                        plainTextBodyBlock(plainBodyDisplayText)
+                    } else if let html = message.htmlSanitized {
+                        HardenedWebView(
+                            sanitizedHTML: html,
+                            resolvedProxyImages: resolvedImages,
+                            fontSizePx: engine.readerTextSize,
+                            embedsInOuterScrollView: true
+                        )
+                    }
                 }
 
                 if message.isHydrated && !message.attachments.isEmpty {
@@ -570,6 +659,13 @@ private struct ThreadMessageCardView: View {
         }
         .task(id: message.id) {
             showQuotedReply = false
+            showingTranslation = false
+            isTranslating = false
+            translationError = nil
+        }
+        .onChange(of: engine.translationTargetLanguage) { _, _ in
+            showingTranslation = false
+            translationError = nil
         }
         .task(id: "\(message.id)-\(message.isHydrated)") {
             if !message.isHydrated {
@@ -594,10 +690,14 @@ private struct MessageHeaderView: View {
     let hasHTMLBody: Bool
     let showingPlainText: Bool
     let hasUnloadedRemoteImages: Bool
+    let isTranslating: Bool
+    let showingTranslation: Bool
+    let translatedSubject: String?
     @Binding var preferPlainText: Bool
     @Binding var showDetails: Bool
     @Binding var unsubscribeStatus: String?
     let onReclassify: () -> Void
+    let onToggleTranslation: () -> Void
     var showSubject: Bool = true
     var onQuickReply: (() -> Void)? = nil
     var onToggleCollapse: (() -> Void)? = nil
@@ -696,7 +796,14 @@ private struct MessageHeaderView: View {
 
             // Tier 2: Full-Width Subject Headline
             if showSubject {
-                Text(message.cleanSubject)
+                let effectiveSubject: String = {
+                    if let translated = translatedSubject?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !translated.isEmpty {
+                        return translated
+                    }
+                    return message.cleanSubject
+                }()
+                Text(effectiveSubject)
                     .font(.system(size: subjectFontSize, weight: .semibold))
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
@@ -732,21 +839,46 @@ private struct MessageHeaderView: View {
 
                 Spacer(minLength: 6)
 
-                if hasHTMLBody {
-                    Button {
-                        preferPlainText.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: showingPlainText ? "richtext.page" : "doc.plaintext")
-                                .font(.system(size: 11.5))
-                            Text(showingPlainText ? "HTML" : "Plain")
-                                .font(.system(size: 12, weight: .medium))
+                HStack(spacing: 12) {
+                    if message.isHydrated {
+                        Button(action: onToggleTranslation) {
+                            HStack(spacing: 4) {
+                                if isTranslating {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "translate")
+                                        .font(.system(size: 11.5))
+                                }
+                                Text(showingTranslation ? "Original" : "Translate")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundStyle(showingTranslation ? Color.accentColor : .secondary)
+                            .fixedSize()
                         }
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
+                        .buttonStyle(.plain)
+                        .disabled(isTranslating)
+                        .help(showingTranslation
+                              ? "Show original message"
+                              : "Translate message into \(engine.effectiveTranslationLanguageDisplayName)")
                     }
-                    .buttonStyle(.plain)
-                    .help(showingPlainText ? "Switch to HTML view for \(message.fromAddress)" : "Switch to Plain Text view for \(message.fromAddress)")
+
+                    if hasHTMLBody {
+                        Button {
+                            preferPlainText.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: showingPlainText ? "richtext.page" : "doc.plaintext")
+                                    .font(.system(size: 11.5))
+                                Text(showingPlainText ? "HTML" : "Plain")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        }
+                        .buttonStyle(.plain)
+                        .help(showingPlainText ? "Switch to HTML view for \(message.fromAddress)" : "Switch to Plain Text view for \(message.fromAddress)")
+                    }
                 }
             }
 

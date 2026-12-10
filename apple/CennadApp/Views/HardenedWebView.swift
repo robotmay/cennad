@@ -239,70 +239,13 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
             }
           }
 
-          var marker = root.querySelector('#divRplyFwdMsg, #appendonsend, #mail-editor-reference-message-container, .gmail_quote, .gmail_extra, .yahoo_quoted, blockquote[type="cite"]');
-          if (!marker) {
-            var blockquotes = root.querySelectorAll('blockquote');
-            if (blockquotes.length > 0) {
-              marker = blockquotes[blockquotes.length - 1];
-            }
-          }
-
-          if (marker && !marker.closest('details.cennad-quoted-reply')) {
-            var nodes = [marker];
-            var prev = marker.previousElementSibling;
-            if (prev) {
-              var prevTag = prev.tagName ? prev.tagName.toLowerCase() : '';
-              var prevText = (prev.textContent || '').trim();
-              var looksLikeAttr = (prevTag === 'hr') || (prevText.length > 0 && prevText.length < 220 && (/wrote:\\s*$/i.test(prevText) || /^from:\\s*/i.test(prevText) || /^-{3,}.*original message/i.test(prevText) || /^_{5,}$/.test(prevText)));
-              if (looksLikeAttr) {
-                nodes.unshift(prev);
-              }
-            }
-
-            if (marker.id === 'divRplyFwdMsg' || marker.id === 'appendonsend') {
-              var sib = marker.nextElementSibling;
-              while (sib) {
-                nodes.push(sib);
-                sib = sib.nextElementSibling;
-              }
-            }
-
-            var firstNode = nodes[0];
-            var parent = firstNode.parentNode;
-            if (parent) {
-              var hasLeadingText = false;
-              var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-              var textNode;
-              while ((textNode = walker.nextNode())) {
-                if (nodes.some(function(n) { return n.contains(textNode); })) continue;
-                if ((textNode.nodeValue || '').trim().length > 0) {
-                  hasLeadingText = true;
-                  break;
-                }
-              }
-
-              if (hasLeadingText) {
-                var details = document.createElement('details');
-                details.className = 'cennad-quoted-reply';
-
-                var summary = document.createElement('summary');
-                summary.className = 'cennad-quote-toggle';
-                summary.innerHTML = '<span class="cennad-quote-dots">•••</span><span class="cennad-quote-label-show">Show quoted text</span><span class="cennad-quote-label-hide">Hide quoted text</span>';
-                details.appendChild(summary);
-
-                var bodyWrap = document.createElement('div');
-                bodyWrap.className = 'cennad-quoted-body';
-                parent.insertBefore(details, firstNode);
-                nodes.forEach(function(n) { bodyWrap.appendChild(n); });
-                details.appendChild(bodyWrap);
-
-                details.addEventListener('toggle', function() {
-                  requestAnimationFrame(reportHeight);
-                  setTimeout(reportHeight, 40);
-                });
-              }
-            }
-          }
+          var collapsedDetails = (\(HardenedHTMLBuilder.quoteCollapseJavaScript))(root) || [];
+          collapsedDetails.forEach(function(details) {
+            details.addEventListener('toggle', function() {
+              requestAnimationFrame(reportHeight);
+              setTimeout(reportHeight, 40);
+            });
+          });
 
           if (typeof ResizeObserver !== 'undefined') {
             new ResizeObserver(function() { reportHeight(); }).observe(root);

@@ -91,6 +91,7 @@ defmodule CennadWeb.Router do
     post "/messages/:id/flags", ApiController, :update_flags
     post "/messages/:id/feedback", ApiController, :submit_feedback
     post "/messages/:id/reclassify_wrong_category", ApiController, :reclassify_wrong_category
+    post "/messages/:id/translate", ApiController, :translate_message
     post "/messages/:id/unsubscribe", ApiController, :one_click_unsubscribe
 
     get "/drafts", ApiController, :list_drafts

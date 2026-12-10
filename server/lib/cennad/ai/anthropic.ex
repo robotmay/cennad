@@ -82,9 +82,32 @@ defmodule Cennad.AI.Anthropic do
     end
   end
 
+  @impl true
+  def translate_email(bundle, config) do
+    model = non_empty(Map.get(config, :chat_model)) || @default_chat_model
+    {system_prompt, user_prompt} = Prompts.build_translation_prompts(bundle)
+
+    payload = %{
+      model: model,
+      max_tokens: 4096,
+      temperature: 0.1,
+      system: system_prompt,
+      messages: [
+        %{role: "user", content: user_prompt}
+      ]
+    }
+
+    with {:ok, resp_body} <- post_json("/messages", payload, config, receive_timeout: 60_000),
+         {:ok, content} <- extract_message_text(resp_body) do
+      used_model = to_string(resp_body["model"] || model)
+      Prompts.parse_translation_response(content, used_model)
+    end
+  end
+
   @max_llm_response_bytes 2 * 1024 * 1024
 
-  defp post_json(path, payload, config) do
+  defp post_json(path, payload, config, opts \\ []) do
+    timeout_ms = Keyword.get(opts, :receive_timeout, 25_000)
     base_url =
       (non_empty(Map.get(config, :base_url)) || @default_base_url)
       |> String.trim_trailing("/")
@@ -134,7 +157,7 @@ defmodule Cennad.AI.Anthropic do
         case resolver_opts do
           {:ok, target} ->
             with {:ok, json_body} <- Jason.encode(payload) do
-              post_pinned_with_retry(target, headers, json_body, 2)
+              post_pinned_with_retry(target, headers, json_body, 2, timeout_ms)
             else
               _ -> {:error, :invalid_ai_payload}
             end
@@ -158,7 +181,7 @@ defmodule Cennad.AI.Anthropic do
                 redirect: false,
                 compressed: false,
                 decode_body: false,
-                receive_timeout: 25_000,
+                receive_timeout: timeout_ms,
                 retry: if(has_test_plug?, do: false, else: :transient),
                 max_retries: if(has_test_plug?, do: 0, else: 2),
                 into: collector
@@ -191,12 +214,12 @@ defmodule Cennad.AI.Anthropic do
     end
   end
 
-  defp post_pinned_with_retry(target, headers, json_body, attempts_left) do
+  defp post_pinned_with_retry(target, headers, json_body, attempts_left, timeout_ms) do
     case Cennad.HTTP.PinnedClient.request(:post, target,
            headers: headers,
            body: json_body,
            max_bytes: @max_llm_response_bytes,
-           receive_timeout: 25_000
+           receive_timeout: timeout_ms
          ) do
       {:ok, %{status: status, body: raw}} when status in 200..299 ->
         case Jason.decode(raw) do
@@ -207,7 +230,7 @@ defmodule Cennad.AI.Anthropic do
       {:ok, %{status: status, body: raw}} ->
         if status in [408, 429, 500, 502, 503, 504] and attempts_left > 1 do
           Process.sleep(300)
-          post_pinned_with_retry(target, headers, json_body, attempts_left - 1)
+          post_pinned_with_retry(target, headers, json_body, attempts_left - 1, timeout_ms)
         else
           parsed =
             case Jason.decode(raw) do
@@ -220,7 +243,7 @@ defmodule Cennad.AI.Anthropic do
 
       {:error, reason} when reason in [:timeout, :closed] and attempts_left > 1 ->
         Process.sleep(300)
-        post_pinned_with_retry(target, headers, json_body, attempts_left - 1)
+        post_pinned_with_retry(target, headers, json_body, attempts_left - 1, timeout_ms)
 
       {:error, reason} ->
         {:error, {:ai_transport_error, reason}}

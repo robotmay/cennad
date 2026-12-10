@@ -690,6 +690,35 @@ public final class CennadAPIClient: Sendable {
         _ = try await rawRequest(method: "POST", path: "/api/v1/messages/\(Self.encodePathSegment(messageId))/unsubscribe", token: token)
     }
 
+    public func translateMessage(
+        token: String,
+        messageId: String,
+        targetLanguage: String,
+        subject: String,
+        bodyText: String
+    ) async throws -> MessageTranslationResult {
+        struct Body: Encodable {
+            let targetLanguage: String
+            let subject: String
+            let bodyText: String
+            enum CodingKeys: String, CodingKey {
+                case targetLanguage = "target_language"
+                case subject
+                case bodyText = "body_text"
+            }
+        }
+        struct Wrapper: Decodable {
+            let translation: MessageTranslationResult
+        }
+        let resp: Wrapper = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/messages/\(Self.encodePathSegment(messageId))/translate",
+            token: token,
+            body: Body(targetLanguage: targetLanguage, subject: subject, bodyText: bodyText)
+        )
+        return resp.translation
+    }
+
     public struct OutboundAttachmentPayload: Codable, Equatable, Hashable, Sendable {
         public let filename: String
         public let contentType: String

@@ -200,6 +200,320 @@ public enum HardenedHTMLBuilder {
         """
     }
 
+    /// DOM script run at `atDocumentEnd` inside hardened `WKWebView` to collapse quoted
+    /// reply/forward history (Apple Mail, Gmail, Outlook, Yahoo, Proton, Zendesk/Arctic,
+    /// and multilingual `wrote:`/`schrieb:` blocks) into a clean `<details>` toggle.
+    public static let quoteCollapseJavaScript = #"""
+    (function(root) {
+      if (!root) return [];
+
+      var ATTR_LINE_RE = /(wrote\s*:|schrieb(?:\s+[^:]+)?\s*:|a\s+[ée]crit\s*:|escribi[oó]\s*:|ha\s+scritto\s*:|schreef\s*:|skrev\s*:)\s*$/i;
+      var HEADER_START_RE = /^(from|von|de|van|da|original\s+message|urspr[üu]ngliche\s+nachricht|forwarded\s+message|weitergeleitete\s+nachricht)\s*:?/i;
+      var HEADER_FIELD_RE = /\b(sent|gesendet|date|datum|envoy[ée]|enviado|to|an|[àa]|para|subject|betreff|objet|asunto)\s*:/i;
+      var DASH_LINE_RE = /^[-_=]{5,}$/;
+      var TIMESTAMP_RE = /\b\d{1,2}:\d{2}\b/;
+
+      function textOf(el) {
+        return (el && el.textContent ? el.textContent : '').replace(/\s+/g, ' ').trim();
+      }
+
+      function isMeaningfulText(txt) {
+        if (!txt) return false;
+        if (/^##-\s*please type your reply above this line\s*-##$/i.test(txt)) return false;
+        if (/^##-\s*bitte geben sie ihre antwort/i.test(txt)) return false;
+        return txt.length > 0;
+      }
+
+      function hasLeadingTextOutside(nodes) {
+        var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+        var textNode;
+        while ((textNode = walker.nextNode())) {
+          if (nodes.some(function(n) { return n.contains(textNode); })) continue;
+          if ((textNode.nodeValue || '').trim().length > 0) return true;
+        }
+        return false;
+      }
+
+      function hasLeadingTextBefore(targetEl) {
+        var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+        var textNode;
+        while ((textNode = walker.nextNode())) {
+          if (targetEl.contains(textNode)) return false;
+          var rel = textNode.compareDocumentPosition(targetEl);
+          if (rel & Node.DOCUMENT_POSITION_FOLLOWING) {
+            if (isMeaningfulText((textNode.nodeValue || '').trim())) return true;
+          }
+        }
+        return false;
+      }
+
+      function textAfter(lastNode) {
+        var acc = '';
+        var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+        var textNode;
+        while ((textNode = walker.nextNode())) {
+          if (lastNode.contains(textNode)) continue;
+          var rel = lastNode.compareDocumentPosition(textNode);
+          if (rel & Node.DOCUMENT_POSITION_FOLLOWING) {
+            var v = (textNode.nodeValue || '').trim();
+            if (v) acc += ' ' + v;
+            if (acc.length >= 160) break;
+          }
+        }
+        return acc.trim();
+      }
+
+      function isDividerOrAttribution(el) {
+        if (!el || !el.tagName) return false;
+        var tag = el.tagName.toLowerCase();
+        if (tag === 'hr') return true;
+        var style = (el.getAttribute && el.getAttribute('style')) || '';
+        var txt = textOf(el);
+        if (txt.length === 0 && (/border-top|border-bottom|height\s*:/i.test(style) || el.querySelector('hr'))) {
+          return true;
+        }
+        if (txt.length > 0 && txt.length <= 360) {
+          if (ATTR_LINE_RE.test(txt) || HEADER_START_RE.test(txt) || DASH_LINE_RE.test(txt) || (el.classList && el.classList.contains('moz-cite-prefix'))) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function prependAttributionSiblings(nodes) {
+        var count = 0;
+        while (count < 2 && nodes.length > 0) {
+          var prev = nodes[0].previousElementSibling;
+          if (!prev) break;
+          if (isDividerOrAttribution(prev)) {
+            nodes.unshift(prev);
+            count++;
+          } else {
+            break;
+          }
+        }
+      }
+
+      function liftToContainerAbovePrimary(el, anchorEl) {
+        var cur = el;
+        while (cur.parentElement && cur.parentElement !== root) {
+          var parent = cur.parentElement;
+          var pTag = parent.tagName ? parent.tagName.toLowerCase() : '';
+          if (pTag === 'tbody' || pTag === 'table') break;
+          if (anchorEl && parent.contains(anchorEl)) break;
+          if (!anchorEl && hasLeadingTextBefore(parent)) {
+            var prevTxt = '';
+            for (var i = 0; i < parent.childNodes.length; i++) {
+              var ch = parent.childNodes[i];
+              if (ch === cur) break;
+              var t = (ch.textContent || '').trim();
+              if (isMeaningfulText(t)) { prevTxt = t; break; }
+            }
+            if (prevTxt) break;
+          }
+          cur = parent;
+        }
+        return cur;
+      }
+
+      function wrapNodes(nodes) {
+        if (!nodes || nodes.length === 0) return null;
+        var firstNode = nodes[0];
+        var parent = firstNode.parentNode;
+        if (!parent || !hasLeadingTextOutside(nodes)) return null;
+
+        var details = document.createElement('details');
+        details.className = 'cennad-quoted-reply';
+
+        var summary = document.createElement('summary');
+        summary.className = 'cennad-quote-toggle';
+        summary.innerHTML = '<span class="cennad-quote-dots">•••</span><span class="cennad-quote-label-show">Show quoted text</span><span class="cennad-quote-label-hide">Hide quoted text</span>';
+        details.appendChild(summary);
+
+        var bodyWrap = document.createElement('div');
+        bodyWrap.className = 'cennad-quoted-body';
+        details.appendChild(bodyWrap);
+
+        var firstTag = firstNode.tagName ? firstNode.tagName.toUpperCase() : '';
+        if (firstTag === 'TR') {
+          var trWrap = document.createElement('tr');
+          trWrap.className = 'cennad-quoted-row';
+          var tdWrap = document.createElement('td');
+          tdWrap.setAttribute('colspan', '20');
+          tdWrap.style.padding = '8px 0 0 0';
+          tdWrap.style.border = '0';
+          var innerTable = document.createElement('table');
+          innerTable.style.width = '100%';
+          innerTable.style.borderCollapse = 'collapse';
+          var innerTbody = document.createElement('tbody');
+          innerTable.appendChild(innerTbody);
+          bodyWrap.appendChild(innerTable);
+          tdWrap.appendChild(details);
+          trWrap.appendChild(tdWrap);
+          parent.insertBefore(trWrap, firstNode);
+          nodes.forEach(function(n) { innerTbody.appendChild(n); });
+        } else {
+          parent.insertBefore(details, firstNode);
+          nodes.forEach(function(n) { bodyWrap.appendChild(n); });
+        }
+        return details;
+      }
+
+      var collapsed = [];
+
+      // 1. Zendesk / support ticket multi-comment threads (.zd-comment)
+      var zdComments = Array.from(root.querySelectorAll('.zd-comment'));
+      if (zdComments.length >= 2) {
+        var firstComment = zdComments[0];
+        var secondComment = zdComments[1];
+        var commentBlock = secondComment;
+        while (commentBlock.parentElement && commentBlock.parentElement !== root && !commentBlock.parentElement.contains(firstComment)) {
+          commentBlock = commentBlock.parentElement;
+        }
+        var zNodes = [commentBlock];
+        var zPrev = commentBlock.previousElementSibling;
+        if (zPrev && !zPrev.contains(firstComment)) {
+          var zPrevTxt = textOf(zPrev);
+          var zPrevTag = zPrev.tagName ? zPrev.tagName.toLowerCase() : '';
+          var zPrevStyle = (zPrev.getAttribute && zPrev.getAttribute('style')) || '';
+          if (zPrevTag === 'hr' || zPrevTxt.length <= 3 || /border-top|border-bottom/i.test(zPrevStyle) || zPrev.querySelector('hr')) {
+            zNodes.unshift(zPrev);
+          }
+        }
+        var zSib = commentBlock.nextElementSibling;
+        while (zSib) {
+          zNodes.push(zSib);
+          zSib = zSib.nextElementSibling;
+        }
+        var zDetails = wrapNodes(zNodes);
+        if (zDetails) {
+          collapsed.push(zDetails);
+          return collapsed;
+        }
+      }
+
+      // 2. Explicit email quote containers (pick outermost match first in document)
+      var explicitAll = Array.from(root.querySelectorAll('#divRplyFwdMsg, #appendonsend, #mail-editor-reference-message-container, .gmail_quote, .gmail_extra, .yahoo_quoted, .protonmail_quote, blockquote[type="cite"]'));
+      var explicitMarker = explicitAll.find(function(el) {
+        return !el.parentElement || !explicitAll.some(function(other) { return other !== el && other.contains(el); });
+      });
+      if (explicitMarker && !explicitMarker.closest('details.cennad-quoted-reply') && hasLeadingTextBefore(explicitMarker)) {
+        var eContainer = liftToContainerAbovePrimary(explicitMarker, null);
+        var eNodes = [eContainer];
+        prependAttributionSiblings(eNodes);
+        if (explicitMarker.id === 'divRplyFwdMsg' || explicitMarker.id === 'appendonsend' || explicitMarker.id === 'mail-editor-reference-message-container') {
+          var eSib = eContainer.nextElementSibling;
+          while (eSib) {
+            eNodes.push(eSib);
+            eSib = eSib.nextElementSibling;
+          }
+        } else {
+          var nextEl = eContainer.nextElementSibling;
+          while (nextEl) {
+            if (nextEl.matches && (nextEl.matches('blockquote, .gmail_quote, .gmail_extra, .yahoo_quoted, .protonmail_quote') || isDividerOrAttribution(nextEl))) {
+              eNodes.push(nextEl);
+              nextEl = nextEl.nextElementSibling;
+            } else {
+              break;
+            }
+          }
+        }
+        var eDetails = wrapNodes(eNodes);
+        if (eDetails) {
+          collapsed.push(eDetails);
+          return collapsed;
+        }
+      }
+
+      // 3. Outlook / Exchange / Multilingual header blocks (From:/Von:/De: + Sent:/Gesendet:/Date:)
+      var headerCandidates = Array.from(root.querySelectorAll('div, p, table, tr'));
+      for (var hIdx = 0; hIdx < headerCandidates.length; hIdx++) {
+        var cand = headerCandidates[hIdx];
+        if (cand.closest('details.cennad-quoted-reply')) continue;
+        var cText = textOf(cand);
+        if (cText.length < 18 || cText.length > 550) continue;
+        if (!HEADER_START_RE.test(cText) || !HEADER_FIELD_RE.test(cText)) continue;
+        if (!hasLeadingTextBefore(cand)) continue;
+        var hBlock = liftToContainerAbovePrimary(cand, null);
+        var hNodes = [hBlock];
+        prependAttributionSiblings(hNodes);
+        var hSib = hBlock.nextElementSibling;
+        while (hSib) {
+          hNodes.push(hSib);
+          hSib = hSib.nextElementSibling;
+        }
+        var hDetails = wrapNodes(hNodes);
+        if (hDetails) {
+          collapsed.push(hDetails);
+          return collapsed;
+        }
+      }
+
+      // 4. Bordered / timestamped helpdesk multi-comment blocks (when .zd-comment class is absent)
+      var commentContainers = Array.from(root.querySelectorAll('div, tr')).filter(function(el) {
+        if (el.closest('details.cennad-quoted-reply')) return false;
+        var st = (el.getAttribute && el.getAttribute('style')) || '';
+        var cls = (el.getAttribute && el.getAttribute('class')) || '';
+        if (!(/border-top/i.test(st) || /comment/i.test(cls))) return false;
+        var t = textOf(el);
+        return t.length >= 20 && t.length <= 2500 && TIMESTAMP_RE.test(t.slice(0, 180));
+      });
+      var topCommentContainers = commentContainers.filter(function(el) {
+        return !commentContainers.some(function(other) { return other !== el && other.contains(el); });
+      });
+      if (topCommentContainers.length >= 2) {
+        var cAnchor = topCommentContainers[0];
+        var cSecond = topCommentContainers[1];
+        var cBlock = liftToContainerAbovePrimary(cSecond, cAnchor);
+        if (hasLeadingTextBefore(cBlock)) {
+          var cNodes = [cBlock];
+          var cSib = cBlock.nextElementSibling;
+          while (cSib) {
+            cNodes.push(cSib);
+            cSib = cSib.nextElementSibling;
+          }
+          var cDetails = wrapNodes(cNodes);
+          if (cDetails) {
+            collapsed.push(cDetails);
+            return collapsed;
+          }
+        }
+      }
+
+      // 5. Top-level blockquotes (collect first top-level quote + attribution + consecutive sibling quotes; avoid mid-article newsletter pull-quotes)
+      var topBlockquotes = Array.from(root.querySelectorAll('blockquote')).filter(function(bq) {
+        return !bq.closest('details.cennad-quoted-reply') && (!bq.parentElement || !bq.parentElement.closest('blockquote'));
+      });
+      for (var bqIdx = 0; bqIdx < topBlockquotes.length; bqIdx++) {
+        var bq = topBlockquotes[bqIdx];
+        if (!hasLeadingTextBefore(bq)) continue;
+        var bNodes = [bq];
+        prependAttributionSiblings(bNodes);
+        var hasAttr = bNodes.length > 1;
+        var bSib = bq.nextElementSibling;
+        while (bSib) {
+          if ((bSib.matches && bSib.matches('blockquote')) || isDividerOrAttribution(bSib)) {
+            bNodes.push(bSib);
+            bSib = bSib.nextElementSibling;
+          } else {
+            break;
+          }
+        }
+        var trailingText = textAfter(bNodes[bNodes.length - 1]);
+        if (!hasAttr && trailingText.length >= 100) {
+          continue;
+        }
+        var bDetails = wrapNodes(bNodes);
+        if (bDetails) {
+          collapsed.push(bDetails);
+          return collapsed;
+        }
+      }
+
+      return collapsed;
+    })
+    """#
+
     private static func escapeAttribute(_ val: String) -> String {
         val
             .replacingOccurrences(of: "&", with: "&amp;")
@@ -503,11 +817,14 @@ public enum PlainTextQuoteParser {
             if !inTrailingQuotedBlock && seenNonEmptyBody && isTrailingBlockSeparator(trimmed, lines: rawLines, index: idx) {
                 inTrailingQuotedBlock = true
                 isAttrOrSep = true
-            } else if rawDepth == 0 && isAttributionLine(trimmed, rawLines: rawLines, rawDepths: rawDepths, index: idx) {
+            } else if rawDepth == 0 && hasQuotedLineAfterAttribution(trimmed, rawLines: rawLines, rawDepths: rawDepths, index: idx) {
                 isAttrOrSep = true
+            } else if !inTrailingQuotedBlock && rawDepth == 0 && seenNonEmptyBody && isAttributionSuffix(trimmed.lowercased()) && isLikelyTrailingUnprefixedAttribution(trimmed, rawLines: rawLines, rawDepths: rawDepths, index: idx) {
+                isAttrOrSep = true
+                inTrailingQuotedBlock = true
             }
 
-            if !trimmed.isEmpty {
+            if !trimmed.isEmpty && !isZendeskBoilerplate(trimmed) {
                 seenNonEmptyBody = true
             }
 
@@ -521,15 +838,21 @@ public enum PlainTextQuoteParser {
             )
         }
 
-        // Also mark the leading "On ..." line of a wrapped 2-line attribution ("On ...\n... wrote:")
-        for idx in results.indices where idx + 1 < results.count {
+        // Also mark the leading line(s) of a wrapped 2- or 3-line attribution ("On ...\n... wrote:", "Am ...\n... schrieb ...:")
+        for idx in results.indices.reversed() where idx + 1 < results.count {
             let next = results[idx + 1]
             let trimmed = rawLines[idx].trimmingCharacters(in: .whitespacesAndNewlines)
             if next.isAttributionOrSeparator &&
                 rawDepths[idx] == 0 &&
-                trimmed.lowercased().hasPrefix("on ") &&
-                rawLines[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasSuffix("wrote:") {
-                results[idx] = ClassifiedLine(text: results[idx].text, quoteDepth: results[idx].quoteDepth, isAttributionOrSeparator: true)
+                isMultilineAttributionStart(trimmed) {
+                let nextLower = rawLines[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if isAttributionSuffix(nextLower) || nextLower.contains("@") || nextLower.contains("<") {
+                    results[idx] = ClassifiedLine(
+                        text: results[idx].text,
+                        quoteDepth: max(results[idx].quoteDepth, next.quoteDepth),
+                        isAttributionOrSeparator: true
+                    )
+                }
             }
         }
 
@@ -550,22 +873,67 @@ public enum PlainTextQuoteParser {
         return depth
     }
 
+    private static func isZendeskBoilerplate(_ trimmed: String) -> Bool {
+        let lower = trimmed.lowercased()
+        return lower.hasPrefix("##- please type your reply above this line")
+            || lower.hasPrefix("##- bitte geben sie ihre antwort")
+    }
+
+    private static func isHorizontalRule(_ trimmed: String) -> Bool {
+        guard trimmed.count >= 10 else { return false }
+        return trimmed.allSatisfy { $0 == "_" }
+            || trimmed.allSatisfy { $0 == "-" }
+            || trimmed.allSatisfy { $0 == "=" }
+    }
+
+    private static func isTimestampedHeaderNearby(lines: [String], after index: Int) -> Bool {
+        var nonEmptyChecked = 0
+        var j = index + 1
+        while j < lines.count && nonEmptyChecked < 3 {
+            let candidate = lines[j].trimmingCharacters(in: .whitespacesAndNewlines)
+            j += 1
+            guard !candidate.isEmpty else { continue }
+            nonEmptyChecked += 1
+            let lower = candidate.lowercased()
+            if lower.hasPrefix("from:") || lower.hasPrefix("von:") || lower.hasPrefix("de:")
+                || lower.hasPrefix("on ") || lower.hasPrefix("am ") {
+                return true
+            }
+            if candidate.range(of: #"\b\d{1,2}:\d{2}\b"#, options: .regularExpression) != nil
+                || candidate.range(of: #"\b20\d{2}\b"#, options: .regularExpression) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func isTrailingBlockSeparator(_ trimmed: String, lines: [String], index: Int) -> Bool {
         let lower = trimmed.lowercased()
         if lower.hasPrefix("-----original message-----") ||
+            lower.hasPrefix("-----ursprüngliche nachricht-----") ||
+            lower.hasPrefix("-----message d'origine-----") ||
             lower.hasPrefix("begin forwarded message:") ||
-            lower.hasPrefix("---------- forwarded message") {
+            lower.hasPrefix("---------- forwarded message") ||
+            lower.hasPrefix("-------- original-nachricht") ||
+            lower.hasPrefix("-------- weitergeleitete nachricht") {
             return true
         }
-        if trimmed.count >= 10 && trimmed.allSatisfy({ $0 == "_" }) {
-            return true
+        if isHorizontalRule(trimmed) {
+            if trimmed.allSatisfy({ $0 == "_" }) {
+                return true
+            }
+            if isTimestampedHeaderNearby(lines: lines, after: index) {
+                return true
+            }
         }
-        if lower.hasPrefix("from:") {
-            let upper = min(lines.count - 1, index + 3)
+        if lower.hasPrefix("from:") || lower.hasPrefix("von:") || lower.hasPrefix("de:") || lower.hasPrefix("van:") {
+            let upper = min(lines.count - 1, index + 4)
             if index < upper {
                 for j in (index + 1)...upper {
                     let candidate = lines[j].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if candidate.hasPrefix("sent:") || candidate.hasPrefix("date:") {
+                    if candidate.hasPrefix("sent:") || candidate.hasPrefix("gesendet:")
+                        || candidate.hasPrefix("date:") || candidate.hasPrefix("datum:")
+                        || candidate.hasPrefix("envoyé:") || candidate.hasPrefix("enviado:") {
                         return true
                     }
                 }
@@ -574,9 +942,66 @@ public enum PlainTextQuoteParser {
         return false
     }
 
-    private static func isAttributionLine(_ trimmed: String, rawLines: [String], rawDepths: [Int], index: Int) -> Bool {
+    private static func isAttributionSuffix(_ lower: String) -> Bool {
+        let suffixes = [
+            "wrote:",
+            "schrieb:",
+            "a écrit:",
+            "a écrit :",
+            "escribió:",
+            "ha scritto:",
+            "schreef:",
+            "skrev:",
+            "napisał:",
+            "napisała:"
+        ]
+        if suffixes.contains(where: { lower.hasSuffix($0) }) {
+            return true
+        }
+        // German variant: "Am 09.12.2026 um 12:57 schrieb Alex Morgan <alex@example.com>:"
+        if lower.hasSuffix(":") && (lower.contains(" schrieb ") || lower.hasPrefix("schrieb ")) {
+            return true
+        }
+        return false
+    }
+
+    private static func isMultilineAttributionStart(_ trimmed: String) -> Bool {
         let lower = trimmed.lowercased()
-        guard lower.hasSuffix("wrote:") else { return false }
+        return lower.hasPrefix("on ")
+            || lower.hasPrefix("am ")
+            || lower.hasPrefix("le ")
+            || lower.hasPrefix("el ")
+            || lower.hasPrefix("il ")
+            || lower.hasPrefix("op ")
+            || lower.hasPrefix("den ")
+    }
+
+    private static func isLikelyTrailingUnprefixedAttribution(_ trimmed: String, rawLines: [String], rawDepths: [Int], index: Int) -> Bool {
+        // Explicit date/email attribution line ("On 9 Dec 2026 ... wrote:" / "Am 09.12.2026 ... schrieb ...:")
+        let combinedStart: String = {
+            if index > 0 && rawDepths[index - 1] == 0 {
+                let prev = rawLines[index - 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if isMultilineAttributionStart(prev) {
+                    return prev + " " + trimmed
+                }
+            }
+            return trimmed
+        }()
+        let lower = combinedStart.lowercased()
+        let hasLeadPrefix = isMultilineAttributionStart(combinedStart) || lower.contains(" schrieb ")
+        let hasDateOrAddress = combinedStart.contains("@")
+            || combinedStart.range(of: #"\b20\d{2}\b"#, options: .regularExpression) != nil
+            || combinedStart.range(of: #"\b\d{1,2}:\d{2}\b"#, options: .regularExpression) != nil
+        guard hasLeadPrefix && hasDateOrAddress else { return false }
+
+        // Require at least one non-empty line following the attribution
+        let tail = rawLines[(index + 1)...]
+        return tail.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private static func hasQuotedLineAfterAttribution(_ trimmed: String, rawLines: [String], rawDepths: [Int], index: Int) -> Bool {
+        let lower = trimmed.lowercased()
+        guard isAttributionSuffix(lower) else { return false }
         let lookaheadEnd = min(rawDepths.count - 1, index + 2)
         guard index < lookaheadEnd else { return false }
         for j in (index + 1)...lookaheadEnd {
