@@ -206,7 +206,7 @@ public final class SyncEngine {
     @ObservationIgnored
     public var onDeviceClassifierOverride: OnDeviceClassifierHandler? = nil
 
-    public typealias TranslationHandler = @Sendable (StoredMessage, String) async throws -> MessageTranslationResult
+    public typealias TranslationHandler = @Sendable (_ message: StoredMessage, _ bodyText: String, _ targetLanguageDisplay: String) async throws -> MessageTranslationResult
     @ObservationIgnored
     public var translationHandlerOverride: TranslationHandler? = nil
 
@@ -2544,8 +2544,8 @@ public final class SyncEngine {
             await ensureMessageHydrated(message.id)
         }
         let currentMsg = (try? store.getMessage(id: message.id)) ?? message
-        let plainBody = currentMsg.readablePlainTextBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !plainBody.isEmpty else {
+        let translatableBody = currentMsg.nonQuotedPlainTextBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !translatableBody.isEmpty else {
             throw EmailTranslationError.emptyBody
         }
 
@@ -2553,7 +2553,7 @@ public final class SyncEngine {
         let targetLLM = TranslationLanguageOption.llmTargetLanguageName(for: translationTargetLanguage)
 
         if let handler = translationHandlerOverride {
-            let overridden = try await handler(currentMsg, targetDisplay)
+            let overridden = try await handler(currentMsg, translatableBody, targetDisplay)
             translatedMessages[cacheKey] = overridden
             return overridden
         }
@@ -2568,7 +2568,7 @@ public final class SyncEngine {
                 do {
                     let localResult = try await EmailTranslator.translateOnDevice(
                         subject: currentMsg.cleanSubject,
-                        bodyText: plainBody,
+                        bodyText: translatableBody,
                         targetLanguage: targetLLM,
                         displayTargetLanguage: targetDisplay
                     )
@@ -2591,7 +2591,7 @@ public final class SyncEngine {
             messageId: currentMsg.id,
             targetLanguage: targetLLM,
             subject: currentMsg.cleanSubject,
-            bodyText: plainBody
+            bodyText: translatableBody
         )
         let normalized = MessageTranslationResult(
             translatedSubject: rawResult.translatedSubject,

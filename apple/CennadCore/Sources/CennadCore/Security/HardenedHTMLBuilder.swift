@@ -206,6 +206,7 @@ public enum HardenedHTMLBuilder {
     public static let quoteCollapseJavaScript = #"""
     (function(root) {
       if (!root) return [];
+      if (root.querySelector('details.cennad-quoted-reply')) return [];
 
       var ATTR_LINE_RE = /(wrote\s*:|schrieb(?:\s+[^:]+)?\s*:|a\s+[ée]crit\s*:|escribi[oó]\s*:|ha\s+scritto\s*:|schreef\s*:|skrev\s*:)\s*$/i;
       var HEADER_START_RE = /^(from|von|de|van|da|original\s+message|urspr[üu]ngliche\s+nachricht|forwarded\s+message|weitergeleitete\s+nachricht)\s*:?/i;
@@ -273,7 +274,7 @@ public enum HardenedHTMLBuilder {
           return true;
         }
         if (txt.length > 0 && txt.length <= 360) {
-          if (ATTR_LINE_RE.test(txt) || HEADER_START_RE.test(txt) || DASH_LINE_RE.test(txt) || (el.classList && el.classList.contains('moz-cite-prefix'))) {
+          if (ATTR_LINE_RE.test(txt) || HEADER_START_RE.test(txt) || DASH_LINE_RE.test(txt) || (el.classList && (el.classList.contains('moz-cite-prefix') || el.classList.contains('zendesk_attr')))) {
             return true;
           }
         }
@@ -393,7 +394,7 @@ public enum HardenedHTMLBuilder {
       }
 
       // 2. Explicit email quote containers (pick outermost match first in document)
-      var explicitAll = Array.from(root.querySelectorAll('#divRplyFwdMsg, #appendonsend, #mail-editor-reference-message-container, .gmail_quote, .gmail_extra, .yahoo_quoted, .protonmail_quote, blockquote[type="cite"]'));
+      var explicitAll = Array.from(root.querySelectorAll('#divRplyFwdMsg, #appendonsend, #mail-editor-reference-message-container, .gmail_quote, .gmail_extra, .yahoo_quoted, .protonmail_quote, .zendesk_quote, .zendesk_quoted_reply, [data-zendesk-quote], blockquote[type="cite"]'));
       var explicitMarker = explicitAll.find(function(el) {
         return !el.parentElement || !explicitAll.some(function(other) { return other !== el && other.contains(el); });
       });
@@ -408,14 +409,30 @@ public enum HardenedHTMLBuilder {
             eSib = eSib.nextElementSibling;
           }
         } else {
-          var nextEl = eContainer.nextElementSibling;
-          while (nextEl) {
-            if (nextEl.matches && (nextEl.matches('blockquote, .gmail_quote, .gmail_extra, .yahoo_quoted, .protonmail_quote') || isDividerOrAttribution(nextEl))) {
-              eNodes.push(nextEl);
-              nextEl = nextEl.nextElementSibling;
-            } else {
+          var nextSib = eContainer.nextSibling;
+          while (nextSib) {
+            if (nextSib.nodeType === Node.TEXT_NODE) {
+              var nTxt = (nextSib.nodeValue || '').replace(/\s+/g, ' ').trim();
+              if (!nTxt || nTxt === '=') {
+                eNodes.push(nextSib);
+                nextSib = nextSib.nextSibling;
+                continue;
+              }
               break;
             }
+            if (nextSib.nodeType === Node.ELEMENT_NODE) {
+              if ((nextSib.matches && nextSib.matches('blockquote, .gmail_quote, .gmail_extra, .yahoo_quoted, .protonmail_quote, .zendesk_quote, .zd_encoded_id')) || isDividerOrAttribution(nextSib)) {
+                eNodes.push(nextSib);
+                nextSib = nextSib.nextSibling;
+                continue;
+              }
+              if (/^\[[A-Za-z0-9]{4,}-[A-Za-z0-9]{4,}\]=?$/.test(textOf(nextSib))) {
+                eNodes.push(nextSib);
+                nextSib = nextSib.nextSibling;
+                continue;
+              }
+            }
+            break;
           }
         }
         var eDetails = wrapNodes(eNodes);
@@ -510,6 +527,89 @@ public enum HardenedHTMLBuilder {
         }
       }
 
+      // 6. Attribution-line fallbacks (.zendesk_attr or `On ... wrote:` without <blockquote>)
+      var DATE_OR_ADDR_RE = /(\b20\d{2}\b|\b\d{1,2}:\d{2}\b|@)/;
+      var attrCandidates = Array.from(root.querySelectorAll('div, p'));
+      for (var aIdx = 0; aIdx < attrCandidates.length; aIdx++) {
+        var aEl = attrCandidates[aIdx];
+        if (aEl.closest('details.cennad-quoted-reply')) continue;
+        var aText = textOf(aEl);
+        if (aText.length === 0 || aText.length > 360) continue;
+        var isZdAttr = aEl.classList && aEl.classList.contains('zendesk_attr');
+        var matchesWrittenAttr = ATTR_LINE_RE.test(aText) && DATE_OR_ADDR_RE.test(aText);
+        if (!isZdAttr && !matchesWrittenAttr) continue;
+        if (!hasLeadingTextBefore(aEl)) continue;
+
+        var aBlock = liftToContainerAbovePrimary(aEl, null);
+        if (!aBlock.nextElementSibling) continue;
+        var aNodes = [aBlock];
+        var aSib = aBlock.nextElementSibling;
+        var hasNonEmptyFollowing = false;
+        while (aSib) {
+          if (textOf(aSib).length > 0) hasNonEmptyFollowing = true;
+          aNodes.push(aSib);
+          aSib = aSib.nextElementSibling;
+        }
+        if (!hasNonEmptyFollowing) continue;
+        var aDetails = wrapNodes(aNodes);
+        if (aDetails) {
+          collapsed.push(aDetails);
+          return collapsed;
+        }
+      }
+
+      // 6b. Single-container <br>-separated `On ... wrote:` + `&gt;` quoted text nodes
+      var brContainers = Array.from(root.querySelectorAll('div, p'));
+      for (var cIdx = 0; cIdx < brContainers.length; cIdx++) {
+        var box = brContainers[cIdx];
+        if (box.closest('details.cennad-quoted-reply') || box.querySelector('blockquote')) continue;
+        if (!box.querySelector('br')) continue;
+        var children = Array.from(box.childNodes);
+        for (var nIdx = 0; nIdx < children.length; nIdx++) {
+          var node = children[nIdx];
+          if (node.nodeType !== Node.TEXT_NODE) continue;
+          var lineTxt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+          if (lineTxt.length < 10 || lineTxt.length > 360) continue;
+          if (!ATTR_LINE_RE.test(lineTxt) || !DATE_OR_ADDR_RE.test(lineTxt)) continue;
+
+          var hasBefore = hasLeadingTextBefore(box);
+          if (!hasBefore) {
+            for (var pIdx = 0; pIdx < nIdx; pIdx++) {
+              if (isMeaningfulText((children[pIdx].textContent || '').trim())) {
+                hasBefore = true;
+                break;
+              }
+            }
+          }
+          if (!hasBefore) continue;
+
+          var hasGreaterAfter = false;
+          for (var fIdx = nIdx + 1; fIdx < children.length; fIdx++) {
+            var fNode = children[fIdx];
+            if (fNode.nodeType === Node.TEXT_NODE && /^\s*>/.test(fNode.nodeValue || '')) {
+              hasGreaterAfter = true;
+              break;
+            }
+          }
+          if (!hasGreaterAfter) continue;
+
+          var tailNodes = children.slice(nIdx);
+          var tDetails = document.createElement('details');
+          tDetails.className = 'cennad-quoted-reply';
+          var tSummary = document.createElement('summary');
+          tSummary.className = 'cennad-quote-toggle';
+          tSummary.innerHTML = '<span class="cennad-quote-dots">•••</span><span class="cennad-quote-label-show">Show quoted text</span><span class="cennad-quote-label-hide">Hide quoted text</span>';
+          tDetails.appendChild(tSummary);
+          var tWrap = document.createElement('div');
+          tWrap.className = 'cennad-quoted-body';
+          tDetails.appendChild(tWrap);
+          box.insertBefore(tDetails, node);
+          tailNodes.forEach(function(tn) { tWrap.appendChild(tn); });
+          collapsed.push(tDetails);
+          return collapsed;
+        }
+      }
+
       return collapsed;
     })
     """#
@@ -575,6 +675,60 @@ public enum HardenedHTMLBuilder {
             .joined(separator: "\n")
             .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Extracts only the non-quoted primary plain-text content from HTML (e.g. for fast LLM translation),
+    /// stripping trailing quoted reply containers before flattening tags and running `PlainTextQuoteParser`.
+    public static func extractNonQuotedPlainText(fromHTML html: String) -> String {
+        guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+
+        var primaryHTML = html
+        let trailingContainerPatterns = [
+            #"<div\b[^>]*(?:class="[^"]*(?:zendesk_quote|zendesk_quoted_reply|gmail_quote|gmail_extra|yahoo_quoted|protonmail_quote)[^"]*"|id="(?:divRplyFwdMsg|appendonsend|mail-editor-reference-message-container)"|data-zendesk-quote)[^>]*>"#,
+            #"<blockquote\b[^>]*(?:type="cite"|class="[^"]*(?:zendesk_quote|gmail_quote|yahoo_quoted|protonmail_quote)[^"]*")[^>]*>"#
+        ]
+
+        var earliestCut: String.Index?
+        for pattern in trailingContainerPatterns {
+            if let range = primaryHTML.range(of: pattern, options: [.regularExpression, .caseInsensitive]) {
+                if let existing = earliestCut {
+                    if range.lowerBound < existing {
+                        earliestCut = range.lowerBound
+                    }
+                } else {
+                    earliestCut = range.lowerBound
+                }
+            }
+        }
+
+        // Also cut at a second `.zd-comment` if multiple helpdesk comments exist in one HTML body.
+        if let zdRegex = try? NSRegularExpression(pattern: #"<div\b[^>]*class="[^"]*\bzd-comment\b[^"]*"[^>]*>"#, options: [.caseInsensitive]) {
+            let matches = zdRegex.matches(in: primaryHTML, range: NSRange(primaryHTML.startIndex..<primaryHTML.endIndex, in: primaryHTML))
+            if matches.count >= 2, let secondRange = Range(matches[1].range, in: primaryHTML) {
+                if let existing = earliestCut {
+                    if secondRange.lowerBound < existing {
+                        earliestCut = secondRange.lowerBound
+                    }
+                } else {
+                    earliestCut = secondRange.lowerBound
+                }
+            }
+        }
+
+        if let cutIdx = earliestCut {
+            let prefixCandidate = String(primaryHTML[..<cutIdx])
+            let prefixPlain = extractPlainText(fromHTML: prefixCandidate)
+            if !prefixPlain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                primaryHTML = prefixCandidate
+            }
+        }
+
+        let extracted = extractPlainText(fromHTML: primaryHTML)
+        let stripped = PlainTextQuoteParser.extractNonQuotedPrimaryText(extracted)
+        if !stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return stripped
+        }
+        return extractPlainText(fromHTML: html)
     }
 
     /// Cleans a single-line header or snippet (stripping any stray HTML tags/entities and collapsing whitespace).
@@ -742,6 +896,20 @@ public enum PlainTextQuoteParser {
             return BodyQuoteSplit(primaryText: text, quotedLines: [])
         }
 
+        let endIndex = idx
+        // Skip trailing machine-generated ticket footers (e.g. Zendesk `[W95E2J-J15EX]=`) when scanning for quotes
+        while idx >= 0 {
+            let trimmed = classified[idx].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || isTrailingMachineFooter(trimmed) {
+                idx -= 1
+            } else {
+                break
+            }
+        }
+        guard idx >= 0 else {
+            return BodyQuoteSplit(primaryText: text, quotedLines: [])
+        }
+
         var foundQuotedLine = false
         var splitIndex = classified.count
 
@@ -760,7 +928,7 @@ public enum PlainTextQuoteParser {
             }
         }
 
-        guard foundQuotedLine, splitIndex > 0, splitIndex < classified.count else {
+        guard foundQuotedLine, splitIndex > 0, splitIndex <= endIndex else {
             return BodyQuoteSplit(primaryText: text, quotedLines: [])
         }
 
@@ -777,7 +945,7 @@ public enum PlainTextQuoteParser {
             return BodyQuoteSplit(primaryText: text, quotedLines: [])
         }
 
-        var quotedSlice = Array(classified[splitIndex...])
+        var quotedSlice = Array(classified[splitIndex...endIndex])
         while let first = quotedSlice.first,
               first.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             quotedSlice.removeFirst()
@@ -795,6 +963,42 @@ public enum PlainTextQuoteParser {
             primaryText: primarySlice.map(\.text).joined(separator: "\n"),
             quotedLines: quotedSlice
         )
+    }
+
+    /// Returns only the non-quoted primary text for translation or compact summarization,
+    /// stripping trailing machine footer tokens even if no quoted reply history was present.
+    public static func extractNonQuotedPrimaryText(_ text: String) -> String {
+        let split = splitPrimaryAndTrailingQuote(text)
+        var lines = split.primaryText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        while let last = lines.last {
+            let trimmed = last.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || isTrailingMachineFooter(trimmed) {
+                lines.removeLast()
+            } else {
+                break
+            }
+        }
+
+        let cleaned = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? text.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
+    }
+
+    private static func isTrailingMachineFooter(_ trimmed: String) -> Bool {
+        guard !trimmed.isEmpty, trimmed.count <= 64 else { return false }
+        if trimmed == "=" {
+            return true
+        }
+        if trimmed.range(of: #"^\[[A-Za-z0-9]{4,}-[A-Za-z0-9]{4,}\]=?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        if trimmed.range(of: #"^(?i:ref:[A-Za-z0-9._-]+)$"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
     }
 
     public static func classifyLines(_ text: String) -> [ClassifiedLine] {

@@ -1252,7 +1252,21 @@ defmodule CennadWeb.ApiController do
             else
               html = to_string(hydrated[:html_sanitized] || hydrated["html_sanitized"] || "")
 
-              html
+              trimmed_html =
+                case Regex.run(
+                       ~r/<div\b[^>]*(?:class="[^"]*(?:zendesk_quote|zendesk_quoted_reply|gmail_quote|gmail_extra|yahoo_quoted|protonmail_quote)[^"]*"|id="(?:divRplyFwdMsg|appendonsend|mail-editor-reference-message-container)"|data-zendesk-quote)[^>]*>|<blockquote\b[^>]*(?:type="cite"|class="[^"]*(?:zendesk_quote|gmail_quote|yahoo_quoted|protonmail_quote)[^"]*")[^>]*>/i,
+                       html,
+                       return: :index
+                     ) do
+                  [{idx, _len} | _] when idx > 0 ->
+                    prefix = binary_part(html, 0, idx)
+                    if String.trim(prefix) != "", do: prefix, else: html
+
+                  _ ->
+                    html
+                end
+
+              trimmed_html
               |> String.replace(~r/<style\b[^>]*>[\s\S]*?<\/style>/i, "")
               |> String.replace(~r/<script\b[^>]*>[\s\S]*?<\/script>/i, "")
               |> String.replace(~r/<br\s*\/?>/i, "\n")
@@ -1268,7 +1282,9 @@ defmodule CennadWeb.ApiController do
         end
       end
 
-    String.slice(raw, 0, 14_000)
+    raw
+    |> Cennad.AI.Prompts.strip_quoted_reply()
+    |> String.slice(0, 14_000)
   end
 
   defp resolve_translation_provider(user_id) do

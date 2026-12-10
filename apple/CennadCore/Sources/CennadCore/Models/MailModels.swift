@@ -761,6 +761,47 @@ public struct StoredMessage: Codable, Sendable, Equatable, Identifiable, Fetchab
         return HardenedHTMLBuilder.cleanInlineText(preview)
     }
 
+    /// Returns only the non-quoted primary plain-text content for fast translation, omitting
+    /// trailing quoted reply history while falling back to `readablePlainTextBody` if empty.
+    public var nonQuotedPlainTextBody: String {
+        let rawPlain = (textPlain ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedPlain: String = {
+            guard !rawPlain.isEmpty else { return "" }
+            if rawPlain.contains("<") &&
+                rawPlain.range(of: #"<\s*(?i:!doctype|html|head|body|style|table|div|p|br|span)\b"#, options: .regularExpression) != nil {
+                return HardenedHTMLBuilder.extractNonQuotedPlainText(fromHTML: rawPlain)
+            }
+            return PlainTextQuoteParser.extractNonQuotedPrimaryText(rawPlain)
+        }()
+
+        let strippedFullPlain = PlainTextQuoteParser.extractNonQuotedPrimaryText(
+            rawPlain.contains("<") && rawPlain.range(of: #"<\s*(?i:!doctype|html|head|body|style|table|div|p|br|span)\b"#, options: .regularExpression) != nil
+                ? HardenedHTMLBuilder.extractPlainText(fromHTML: rawPlain)
+                : rawPlain
+        )
+
+        if strippedFullPlain.count >= 120 || normalizedPlain.count >= 120 {
+            return normalizedPlain.isEmpty ? readablePlainTextBody : normalizedPlain
+        }
+
+        let htmlPrimary: String = {
+            guard let html = htmlSanitized, !html.isEmpty else { return "" }
+            return HardenedHTMLBuilder.extractNonQuotedPlainText(fromHTML: html)
+        }()
+
+        if !normalizedPlain.isEmpty {
+            let fullHTMLCount = (htmlSanitized.map { HardenedHTMLBuilder.extractPlainText(fromHTML: $0).count }) ?? 0
+            if fullHTMLCount > max(rawPlain.count, 1) * 3, !htmlPrimary.isEmpty {
+                return htmlPrimary
+            }
+            return normalizedPlain
+        }
+        if !htmlPrimary.isEmpty {
+            return htmlPrimary
+        }
+        return readablePlainTextBody
+    }
+
     public var cleanSubject: String {
         let cleaned = HardenedHTMLBuilder.cleanInlineText(subject)
         return cleaned.isEmpty ? "(No Subject)" : cleaned

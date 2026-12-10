@@ -880,6 +880,38 @@ defmodule Cennad.PromptInjectionLlmSyncAndBackfillTest do
       assert parsed.translated_body == "Hello Alex,\n\nYour package is ready."
       assert parsed.model_used == "gpt-test"
 
+      arctic_quoted = """
+      ----------------------------------------------
+
+      Hallo Rob,
+      Gerne sende ich dir einen Ersatz VRM Lüfter zu.
+
+      On December 9, 2026 at 11:57:50 UTC, customer@example.com wrote:
+
+      > Hi Jessica,
+      > > Previous ticket history that should be omitted.
+
+      [W95E2J-J15EX]=
+      """
+
+      stripped_arctic = Cennad.AI.Prompts.strip_quoted_reply(arctic_quoted)
+      assert stripped_arctic =~ "Ersatz VRM Lüfter"
+      refute stripped_arctic =~ "Hi Jessica"
+      refute stripped_arctic =~ "[W95E2J-J15EX]="
+
+      outlook_german = """
+      Alles klar, vielen Dank!
+
+      Von: ARCTIC Support <service@arctic.example>
+      Gesendet: Mittwoch, 9. Dezember 2026 11:57
+      Betreff: Re: Faulty VRM fan
+
+      Ursprünglicher Text der vorherigen Nachricht.
+      """
+
+      stripped_outlook = Cennad.AI.Prompts.strip_quoted_reply(outlook_german)
+      assert stripped_outlook == "Alles klar, vielen Dank!"
+
       # Register user A & B and store a message for user A
       alice_email = "tr-alice-#{System.unique_integer([:positive])}@example.com"
       bob_email = "tr-bob-#{System.unique_integer([:positive])}@example.com"
@@ -946,6 +978,7 @@ defmodule Cennad.PromptInjectionLlmSyncAndBackfillTest do
         })
 
       prev_ai = Application.get_env(:cennad, :ai)
+      test_pid = self()
 
       Application.put_env(:cennad, :ai,
         base_url: "https://api.openai.com/v1",
@@ -953,6 +986,9 @@ defmodule Cennad.PromptInjectionLlmSyncAndBackfillTest do
         chat_model: "gpt-4o-mini",
         req_options: [
           plug: fn conn ->
+            {:ok, raw_body, conn} = Plug.Conn.read_body(conn)
+            send(test_pid, {:llm_translate_request, Jason.decode!(raw_body)})
+
             Req.Test.json(conn, %{
               "model" => "gpt-4o-mini",
               "choices" => [
@@ -981,9 +1017,20 @@ defmodule Cennad.PromptInjectionLlmSyncAndBackfillTest do
           |> post("/api/v1/messages/#{msg.id}/translate", %{
             "target_language" => "English (UK)",
             "subject" => "Rechnung Nr. 42",
-            "body_text" => "Hallo Alex,\n\nanbei Ihre Ersatzlieferung."
+            "body_text" =>
+              "Hallo Alex,\n\nanbei Ihre Ersatzlieferung.\n\nOn Dec 9, 2026 at 11:57 AM UTC, alex@example.com wrote:\n> Huge quoted thread history\n\n[W95E2J-J15EX]="
           })
           |> json_response(200)
+
+        assert_received {:llm_translate_request, llm_req}
+        user_msg_content =
+          llm_req["messages"]
+          |> Enum.find(&(&1["role"] == "user"))
+          |> Map.fetch!("content")
+
+        assert user_msg_content =~ "anbei Ihre Ersatzlieferung."
+        refute user_msg_content =~ "Huge quoted thread history"
+        refute user_msg_content =~ "[W95E2J-J15EX]="
 
         assert resp["translation"]["detected_language"] == "German"
         assert resp["translation"]["translated_subject"] == "Invoice No. 42"

@@ -127,6 +127,7 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        webView.evaluateJavaScript(Self.runQuoteCollapseJS, in: nil, in: .defaultClient) { _ in }
         #if os(iOS)
         reportScrollContentHeight(of: webView)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak webView] in
@@ -207,6 +208,34 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
     }
     #endif
 
+    private static let runQuoteCollapseJS = """
+    (function() {
+      var root = document.getElementById('cennad-content') || document.body;
+      if (!root) return;
+
+      function reportHeight() {
+        var h = \(measureHeightJS);
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cennadHeight) {
+          window.webkit.messageHandlers.cennadHeight.postMessage(h);
+        }
+      }
+
+      var collapsedDetails = (\(HardenedHTMLBuilder.quoteCollapseJavaScript))(root) || [];
+      collapsedDetails.forEach(function(details) {
+        details.addEventListener('toggle', function() {
+          requestAnimationFrame(reportHeight);
+          setTimeout(reportHeight, 40);
+        });
+      });
+
+      if (typeof ResizeObserver !== 'undefined' && !window.__cennadResizeObserved) {
+        window.__cennadResizeObserved = true;
+        new ResizeObserver(function() { reportHeight(); }).observe(root);
+      }
+      requestAnimationFrame(reportHeight);
+    })();
+    """
+
     static func makeLockedDownWebView(
         embedsInOuterScrollView: Bool = false,
         coordinator: HardenedNavigationCoordinator? = nil
@@ -227,34 +256,8 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
             )
         }
 
-        let quoteCollapseScriptSource = """
-        (function() {
-          var root = document.getElementById('cennad-content') || document.body;
-          if (!root) return;
-
-          function reportHeight() {
-            var h = \(Self.measureHeightJS);
-            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cennadHeight) {
-              window.webkit.messageHandlers.cennadHeight.postMessage(h);
-            }
-          }
-
-          var collapsedDetails = (\(HardenedHTMLBuilder.quoteCollapseJavaScript))(root) || [];
-          collapsedDetails.forEach(function(details) {
-            details.addEventListener('toggle', function() {
-              requestAnimationFrame(reportHeight);
-              setTimeout(reportHeight, 40);
-            });
-          });
-
-          if (typeof ResizeObserver !== 'undefined') {
-            new ResizeObserver(function() { reportHeight(); }).observe(root);
-          }
-          requestAnimationFrame(reportHeight);
-        })();
-        """
         let userScript = WKUserScript(
-            source: quoteCollapseScriptSource,
+            source: Self.runQuoteCollapseJS,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true,
             in: .defaultClient

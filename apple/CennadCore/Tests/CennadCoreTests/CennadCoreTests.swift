@@ -2171,6 +2171,59 @@ struct CennadCoreTests {
         #expect(!zendeskSplit.primaryText.contains("Alex Morgan"))
         #expect(zendeskSplit.quotedLines.contains { $0.text.contains("Alex Morgan") })
         #expect(zendeskSplit.quotedLines.last?.text.contains("clicking loudly.") == true)
+
+        // Exact anonymized ARCTIC / Zendesk plain-text structure with leading dashed divider,
+        // legal footer, narrow non-breaking space in UTC timestamp, nested quotes, blank lines,
+        // and bare trailing Zendesk ticket token `[W95E2J-J15EX]=` at depth 0
+        let arcticPlain = """
+        ----------------------------------------------
+
+        Hallo Rob,
+        Vielen Dank für die nachgereichten Kaufbelege und das Video.
+        Gerne sende ich dir einen Ersatz VRM Lüfter zu, du müsstest mir nur sagen welche Revision sie hat 🙂
+
+        Best regards,
+        Jessica
+        ARCTIC
+
+        --------------------------------
+        This email is a service from ARCTIC.
+        ARCTIC GmbH | Bevenroder Straße 149A | Braunschweig
+        Geschäftsführer: Max Mustermann | HRB 203471
+        Impressum / Legal Notice: https://example.com/impressum
+
+        On December 9, 2026 at 11:57:50\u{202F}AM UTC, customer@example.com wrote:
+
+        > Hi Jessica,
+        >
+        > Here are my proof of purchase documents.
+        >
+        > On Mon, 07 Dec 2026 04:47:49 +0000, service@arctic.example wrote:
+        > > Hallo Rob,
+        > > Bitte sende uns Kaufbelege.
+        > >
+        > > [W95E2J-J15EX]=
+
+
+
+
+
+
+        [W95E2J-J15EX]=
+        """
+        let arcticSplit = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(arcticPlain)
+        #expect(arcticSplit.hasQuotedContent == true)
+        #expect(arcticSplit.primaryText.contains("Ersatz VRM Lüfter"))
+        #expect(arcticSplit.primaryText.contains("impressum"))
+        #expect(!arcticSplit.primaryText.contains("Hi Jessica"))
+        #expect(!arcticSplit.primaryText.contains("[W95E2J-J15EX]="))
+        #expect(arcticSplit.quotedLines.contains { $0.text.contains("Hi Jessica") })
+        #expect(arcticSplit.quotedLines.last?.text == "[W95E2J-J15EX]=")
+
+        let extractedPrimary = PlainTextQuoteParser.extractNonQuotedPrimaryText(arcticPlain)
+        #expect(extractedPrimary.contains("Ersatz VRM Lüfter"))
+        #expect(!extractedPrimary.contains("Hi Jessica"))
+        #expect(!extractedPrimary.contains("[W95E2J-J15EX]="))
     }
 
     #if canImport(WebKit)
@@ -2275,6 +2328,58 @@ struct CennadCoreTests {
         let nRes = try await runQuoteScript(bodyHTML: newsletterHTML)
         #expect((nRes["collapsedCount"] as? Int) == 0)
         #expect((nRes["visibleText"] as? String)?.contains("inspirational quote") == true)
+
+        // 5. Exact anonymized Arctic / Zendesk HTML structure with .zd-comment + legal footer +
+        // .zendesk_quote/.zendesk_attr + .zd_encoded_id (plus >150 chars trailing text)
+        let arcticHTML = """
+        <div><p></p><div class="zd-comment" dir="auto">Hallo Rob,<br/>Gerne sende ich dir einen Ersatz VRM Lüfter zu.</div></div>
+        <div>ARCTIC GmbH | Bevenroder Straße 149A | Impressum</div>
+        <div>This email is a service from ARCTIC.</div>
+        <div class="zendesk_quote"><div class="zendesk_attr">On December 9, 2026 at 11:57:50 UTC, customer@example.com wrote:<br/></div><blockquote class="zendesk_quote"><p>Hi Jessica, here are my order details and video.</p></blockquote></div>
+        <span style="color:#FFFFFF" aria-hidden="true" class="zd_encoded_id">[W95E2J-J15EX]</span>
+        <p>\(String(repeating: "Trailing legal notice text past 150 chars. ", count: 4))</p>
+        """
+        let aRes = try await runQuoteScript(bodyHTML: arcticHTML)
+        #expect((aRes["collapsedCount"] as? Int) == 1)
+        #expect((aRes["visibleText"] as? String)?.contains("Ersatz VRM Lüfter") == true)
+        #expect((aRes["visibleText"] as? String)?.contains("Hi Jessica") == false)
+        #expect((aRes["hiddenText"] as? String)?.contains("Hi Jessica") == true)
+
+        // 6. Zendesk attribution with plain <div> instead of <blockquote>
+        let zendeskDivAttrHTML = """
+        <div>We have queued your replacement part.</div>
+        <div class="zendesk_attr">On Dec 9, 2026, customer@example.com wrote:</div>
+        <div><p>Original customer request text here.</p></div>
+        """
+        let dRes = try await runQuoteScript(bodyHTML: zendeskDivAttrHTML)
+        #expect((dRes["collapsedCount"] as? Int) == 1)
+        #expect((dRes["visibleText"] as? String)?.contains("replacement part") == true)
+        #expect((dRes["visibleText"] as? String)?.contains("Original customer request") == false)
+        #expect((dRes["hiddenText"] as? String)?.contains("Original customer request") == true)
+
+        // 7. Calling quoteCollapseJavaScript a second time is idempotent (no nested double-wrap)
+        let cfg2 = WKWebViewConfiguration()
+        cfg2.websiteDataStore = .nonPersistent()
+        let prefs2 = WKWebpagePreferences()
+        prefs2.allowsContentJavaScript = false
+        cfg2.defaultWebpagePreferences = prefs2
+        let wv2 = WKWebView(frame: CGRect(x: 0, y: 0, width: 640, height: 600), configuration: cfg2)
+        let del2 = NavWaiter()
+        wv2.navigationDelegate = del2
+        await withCheckedContinuation { cont in
+            del2.continuation = cont
+            wv2.loadHTMLString(HardenedHTMLBuilder.wrapSanitizedBody(arcticHTML), baseURL: nil)
+        }
+        let twiceJS = """
+        (function() {
+          var root = document.getElementById('cennad-content') || document.body;
+          (\(HardenedHTMLBuilder.quoteCollapseJavaScript))(root);
+          (\(HardenedHTMLBuilder.quoteCollapseJavaScript))(root);
+          return document.querySelectorAll('details.cennad-quoted-reply').length;
+        })()
+        """
+        let detailsCountRaw = try await wv2.evaluateJavaScript(twiceJS, in: nil, contentWorld: .defaultClient)
+        #expect((detailsCountRaw as? Int) == 1)
     }
     #endif
 
@@ -2291,8 +2396,35 @@ struct CennadCoreTests {
         try store.bindToUser("user-translate-test")
         let wire = sampleWireMessage(id: "m-tr-1", uid: 41, subject: "Rechnung Nr. 42", categorySlug: "transactional", syncSeq: 1)
         try store.upsertMessagesFromWire([wire], newSyncSeq: 1)
+        let plainWithQuote = """
+        Hallo Alex,
+
+        Ihr Paket wurde versandt.
+
+        On December 9, 2026 at 11:57:50 UTC, customer@example.com wrote:
+
+        > Previous English reply that should not be submitted for translation.
+        > Second quoted line.
+
+        [W95E2J-J15EX]=
+        """
         try store.saveHydratedBodies([
-            HydratedBodyDTO(messageId: "m-tr-1", textPlain: "Hallo Alex,\n\nIhr Paket wurde versandt.", htmlSanitized: nil)
+            HydratedBodyDTO(messageId: "m-tr-1", textPlain: plainWithQuote, htmlSanitized: nil)
+        ])
+
+        var htmlOnlyWire = sampleWireMessage(id: "m-tr-html", uid: 42, subject: "Support Ticket", categorySlug: "transactional", syncSeq: 2)
+        htmlOnlyWire.mailbox = "INBOX"
+        try store.upsertMessagesFromWire([htmlOnlyWire], newSyncSeq: 2)
+        try store.saveHydratedBodies([
+            HydratedBodyDTO(
+                messageId: "m-tr-html",
+                textPlain: nil,
+                htmlSanitized: """
+                <div class="zd-comment">Hallo Rob, wir senden dir ein Ersatzteil.</div>
+                <div class="zendesk_quote"><div class="zendesk_attr">On Dec 9, 2026 wrote:</div><blockquote>Quoted English message that must be stripped.</blockquote></div>
+                <span class="zd_encoded_id">[W95E2J-J15EX]</span>
+                """
+            )
         ])
 
         let engine = SyncEngine(store: store, credentials: InMemoryCredentialStore())
@@ -2302,12 +2434,14 @@ struct CennadCoreTests {
         #expect(engine.translationTargetLanguage == "de")
         #expect(engine.effectiveTranslationLanguageCode == "de")
 
-        final class CounterBox: @unchecked Sendable {
+        final class CaptureBox: @unchecked Sendable {
             var count = 0
+            var capturedBodies: [String] = []
         }
-        let callCounter = CounterBox()
-        engine.translationHandlerOverride = { msg, targetDisplay in
-            callCounter.count += 1
+        let capture = CaptureBox()
+        engine.translationHandlerOverride = { msg, bodyText, targetDisplay in
+            capture.count += 1
+            capture.capturedBodies.append(bodyText)
             return MessageTranslationResult(
                 translatedSubject: "Translated (\(targetDisplay)): \(msg.cleanSubject)",
                 translatedBody: "Translated body into \(targetDisplay)",
@@ -2321,19 +2455,29 @@ struct CennadCoreTests {
         let first = try await engine.translateMessage(msg)
         #expect(first.detectedLanguage == "German")
         #expect(first.targetLanguage == "German")
-        #expect(callCounter.count == 1)
+        #expect(capture.count == 1)
+        #expect(capture.capturedBodies.last?.contains("Ihr Paket wurde versandt.") == true)
+        #expect(capture.capturedBodies.last?.contains("Previous English reply") == false)
+        #expect(capture.capturedBodies.last?.contains("[W95E2J-J15EX]=") == false)
 
         // Second request for the same language uses cache
         let second = try await engine.translateMessage(msg)
         #expect(second == first)
-        #expect(callCounter.count == 1)
+        #expect(capture.count == 1)
+
+        // HTML-only email also strips .zendesk_quote before submitting for translation
+        let htmlMsg = try #require(try store.getMessage(id: "m-tr-html"))
+        _ = try await engine.translateMessage(htmlMsg)
+        #expect(capture.count == 2)
+        #expect(capture.capturedBodies.last?.contains("wir senden dir ein Ersatzteil.") == true)
+        #expect(capture.capturedBodies.last?.contains("Quoted English message") == false)
 
         // Switching target language invalidates the lookup key cleanly
         engine.translationTargetLanguage = "fr"
         #expect(engine.cachedTranslation(for: "m-tr-1") == nil)
         let french = try await engine.translateMessage(msg)
         #expect(french.targetLanguage == "French")
-        #expect(callCounter.count == 2)
+        #expect(capture.count == 3)
 
         // Disabled AI mode throws explicit error when override is cleared
         engine.translationHandlerOverride = nil

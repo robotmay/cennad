@@ -419,8 +419,12 @@ private struct ThreadMessageCardView: View {
     }
 
     @ViewBuilder
-    private func plainTextBodyBlock(_ rawText: String) -> some View {
+    private func plainTextBodyBlock(
+        _ rawText: String,
+        fallbackQuotedLines: [PlainTextQuoteParser.ClassifiedLine] = []
+    ) -> some View {
         let split = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(rawText)
+        let effectiveQuotedLines = split.hasQuotedContent ? split.quotedLines : fallbackQuotedLines
         VStack(alignment: .leading, spacing: 10) {
             Text(split.primaryText)
                 .font(.system(size: CGFloat(engine.readerTextSize)))
@@ -429,7 +433,7 @@ private struct ThreadMessageCardView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if split.hasQuotedContent {
+            if !effectiveQuotedLines.isEmpty {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         showQuotedReply.toggle()
@@ -454,7 +458,7 @@ private struct ThreadMessageCardView: View {
                             .fill(Color.secondary.opacity(0.35))
                             .frame(width: 2)
 
-                        Text(quotedAttributedText(from: split.quotedLines))
+                        Text(quotedAttributedText(from: effectiveQuotedLines))
                             .font(.system(size: CGFloat(engine.readerTextSize)))
                             .lineSpacing(4)
                             .textSelection(.enabled)
@@ -611,7 +615,8 @@ private struct ThreadMessageCardView: View {
 
                         Divider()
 
-                        plainTextBodyBlock(translation.translatedBody)
+                        let originalQuotedLines = PlainTextQuoteParser.splitPrimaryAndTrailingQuote(message.readablePlainTextBody).quotedLines
+                        plainTextBodyBlock(translation.translatedBody, fallbackQuotedLines: originalQuotedLines)
                     } else if showingPlainText {
                         plainTextBodyBlock(plainBodyDisplayText)
                     } else if let html = message.htmlSanitized {
