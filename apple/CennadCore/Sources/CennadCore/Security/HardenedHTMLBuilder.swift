@@ -96,28 +96,40 @@ public enum HardenedHTMLBuilder {
           <meta name="viewport" content="width=device-width, initial-scale=1.0">
           <meta http-equiv="Content-Security-Policy" content="\(strictCSP)">
           <style>
-            :root { color-scheme: light dark; }
-            * { box-sizing: border-box; }
-            html {
-              margin: 0;
-              padding: 0;
+            @layer cennad-base {
+              :root { color-scheme: light; }
+              html {
+                margin: 0;
+                padding: 0;
+              }
+              body {
+                margin: 0;
+                padding: 16px 18px;
+                font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+                font-size: \(clampedFontPx)px;
+                line-height: 1.5;
+                word-wrap: break-word;
+                overflow-wrap: break-word;
+              }
+              #cennad-content {
+                display: flow-root;
+              }
+              #cennad-content > :first-child { margin-top: 0; }
+              #cennad-content > :last-child { margin-bottom: 0; }
+              img { max-width: 100%; height: auto; }
+              table { max-width: 100%; }
+              blockquote {
+                margin: 10px 0;
+                padding-left: 14px;
+                border-left: 3px solid rgba(128, 128, 128, 0.4);
+              }
+              pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
             }
-            body {
-              margin: 0;
-              padding: 16px 18px;
-              font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-              font-size: \(clampedFontPx)px;
-              line-height: 1.55;
-              word-wrap: break-word;
-              overflow-wrap: anywhere;
+            .cennad-att-gallery,
+            .cennad-att-gallery *,
+            summary.cennad-quote-toggle {
+              box-sizing: border-box;
             }
-            #cennad-content {
-              display: flow-root;
-            }
-            #cennad-content > :first-child { margin-top: 0; }
-            #cennad-content > :last-child { margin-bottom: 0; }
-            img, table { max-width: 100%; height: auto; }
-            img { border-radius: 6px; }
             img[data-cennad-remote-url]:not([src]) {
               display: inline-block;
               min-height: 28px;
@@ -126,13 +138,6 @@ public enum HardenedHTMLBuilder {
               font-size: 13px;
               color: gray;
             }
-            blockquote {
-              margin: 10px 0;
-              padding-left: 14px;
-              border-left: 3px solid rgba(128, 128, 128, 0.4);
-            }
-            pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
-            a { color: #2563eb; }
             .cennad-att-gallery {
               margin-top: 20px;
               padding-top: 16px;
@@ -147,6 +152,9 @@ public enum HardenedHTMLBuilder {
               border-radius: 10px;
               border: 1px solid rgba(128, 128, 128, 0.22);
               background: rgba(128, 128, 128, 0.06);
+            }
+            .cennad-att-card img {
+              border-radius: 6px;
             }
             .cennad-att-caption {
               display: flex;
@@ -183,10 +191,6 @@ public enum HardenedHTMLBuilder {
               padding-left: 12px;
               border-left: 2px solid rgba(128, 128, 128, 0.35);
               opacity: 0.85;
-            }
-            @media (prefers-color-scheme: dark) {
-              body { background-color: transparent; color: #f2f2f7; }
-              a { color: #60a5fa; }
             }
           </style>
         </head>

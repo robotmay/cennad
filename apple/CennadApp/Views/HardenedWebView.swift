@@ -242,7 +242,6 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
     ) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
-        config.preferences.minimumFontSize = 14
 
         let pagePrefs = WKWebpagePreferences()
         pagePrefs.allowsContentJavaScript = false
@@ -268,11 +267,11 @@ final class HardenedNavigationCoordinator: NSObject, WKNavigationDelegate {
         let wk = NonScrollingHardenedWKWebView(frame: .zero, configuration: config)
         wk.embedsInOuterScrollView = embedsInOuterScrollView
         let webView: WKWebView = wk
-        webView.setValue(false, forKey: "drawsBackground")
         #elseif os(iOS)
         let webView = WKWebView(frame: .zero, configuration: config)
-        webView.isOpaque = false
-        webView.backgroundColor = .clear
+        webView.isOpaque = true
+        webView.backgroundColor = .white
+        webView.scrollView.backgroundColor = .white
         #endif
 
         if let cached = CennadRuleListCache.shared.ruleList {

@@ -243,9 +243,13 @@ struct CennadCoreTests {
             "<p>Welcome</p><p><a href=\"https://example.com\">Confirm</a></p>"
         )
         #expect(!wrappedParagraphs.contains("html, body {"))
-        #expect(wrappedParagraphs.contains("html {\n      margin: 0;\n      padding: 0;\n    }"))
-        #expect(wrappedParagraphs.contains("body {\n      margin: 0;\n      padding: 16px 18px;"))
-        #expect(wrappedParagraphs.contains("#cennad-content {\n      display: flow-root;\n    }"))
+        #expect(wrappedParagraphs.contains("@layer cennad-base {"))
+        #expect(wrappedParagraphs.contains(":root { color-scheme: light; }"))
+        #expect(!wrappedParagraphs.contains("prefers-color-scheme: dark"))
+        #expect(!wrappedParagraphs.contains("#f2f2f7"))
+        #expect(wrappedParagraphs.contains("html {\n        margin: 0;\n        padding: 0;\n      }"))
+        #expect(wrappedParagraphs.contains("body {\n        margin: 0;\n        padding: 16px 18px;"))
+        #expect(wrappedParagraphs.contains("#cennad-content {\n        display: flow-root;\n      }"))
 
         // AttachmentItem MIME type fallback for generic application/octet-stream attachments
         let octetPDF = AttachmentItem(partId: "2", filename: "invoice.pdf", contentType: "application/octet-stream", sizeBytes: 12000)
@@ -2380,6 +2384,85 @@ struct CennadCoreTests {
         """
         let detailsCountRaw = try await wv2.evaluateJavaScript(twiceJS, in: nil, contentWorld: .defaultClient)
         #expect((detailsCountRaw as? Int) == 1)
+    }
+
+    @MainActor
+    @Test("HardenedHTMLBuilder.wrapSanitizedBody preserves embedded email styles and dark text by default")
+    func htmlEmbeddedStylesAndLightCanvasBehavior() async throws {
+        @MainActor
+        final class StyleNavWaiter: NSObject, WKNavigationDelegate {
+            var continuation: CheckedContinuation<Void, Never>?
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                continuation?.resume()
+                continuation = nil
+            }
+        }
+
+        func evalStyles(bodyHTML: String) async throws -> [String: String] {
+            let cfg = WKWebViewConfiguration()
+            cfg.websiteDataStore = .nonPersistent()
+            let prefs = WKWebpagePreferences()
+            prefs.allowsContentJavaScript = false
+            cfg.defaultWebpagePreferences = prefs
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 640, height: 600), configuration: cfg)
+            let delegate = StyleNavWaiter()
+            wv.navigationDelegate = delegate
+            await withCheckedContinuation { cont in
+                delegate.continuation = cont
+                wv.loadHTMLString(HardenedHTMLBuilder.wrapSanitizedBody(bodyHTML), baseURL: nil)
+            }
+            let js = """
+            (function() {
+              var p = document.querySelector('p');
+              var card = document.querySelector('#white-card');
+              var a = document.querySelector('a');
+              var img = document.querySelector('#email-img');
+              var bStyle = getComputedStyle(document.body);
+              return {
+                bodyColor: bStyle.color,
+                bodyBg: bStyle.backgroundColor,
+                bodyFontSize: bStyle.fontSize,
+                pColor: p ? getComputedStyle(p).color : '',
+                cardColor: card ? getComputedStyle(card).color : '',
+                cardBg: card ? getComputedStyle(card).backgroundColor : '',
+                linkColor: a ? getComputedStyle(a).color : '',
+                imgRadius: img ? getComputedStyle(img).borderRadius : ''
+              };
+            })()
+            """
+            let raw = try await wv.evaluateJavaScript(js, in: nil, contentWorld: .defaultClient)
+            return try #require(raw as? [String: String])
+        }
+
+        // 1. Unstyled email defaults to dark text on light background, never white (#f2f2f7)
+        let unstyled = try await evalStyles(bodyHTML: "<p>Hello</p>")
+        #expect(unstyled["pColor"] == "rgb(0, 0, 0)")
+
+        // 2. White background box with no text color keeps black text
+        let whiteCard = try await evalStyles(bodyHTML: #"<div id="white-card" style="background-color: #ffffff"><p>Hello</p></div>"#)
+        #expect(whiteCard["cardBg"] == "rgb(255, 255, 255)")
+        #expect(whiteCard["pColor"] == "rgb(0, 0, 0)")
+
+        // 3. Embedded <style> overrides @layer cennad-base for body font-size, colors, links, and img border-radius
+        let embeddedStyled = try await evalStyles(bodyHTML: """
+        <style>
+          body { color: rgb(34, 34, 34); background-color: rgb(250, 250, 250); font-size: 13px; }
+          a { color: rgb(204, 51, 0); }
+          img { border-radius: 0px; }
+        </style>
+        <p>Styled text <a href="https://example.com">Link</a></p>
+        <img id="email-img" alt="pic">
+        """)
+        #expect(embeddedStyled["bodyColor"] == "rgb(34, 34, 34)")
+        #expect(embeddedStyled["bodyBg"] == "rgb(250, 250, 250)")
+        #expect(embeddedStyled["bodyFontSize"] == "13px")
+        #expect(embeddedStyled["linkColor"] == "rgb(204, 51, 0)")
+        #expect(embeddedStyled["imgRadius"] == "0px")
+
+        // 4. Presentational <body bgcolor text> attributes work because Cennad sets no body color/background CSS
+        let presentational = try await evalStyles(bodyHTML: ##"<body bgcolor="#123456" text="#fedcba"><p>Legacy HTML email</p></body>"##)
+        #expect(presentational["bodyBg"] == "rgb(18, 52, 86)")
+        #expect(presentational["bodyColor"] == "rgb(254, 220, 186)")
     }
     #endif
 
