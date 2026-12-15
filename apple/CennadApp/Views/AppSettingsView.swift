@@ -980,6 +980,7 @@ private struct SecuritySettingsSections: View {
     @State private var deleteAccountPassword: String = ""
     @State private var isDeletingAccount: Bool = false
     @State private var deleteAccountError: String?
+    @State private var showServerGuide: Bool = false
 
     private var canUpdatePassword: Bool {
         !isUpdatingPassword
@@ -1108,9 +1109,18 @@ private struct SecuritySettingsSections: View {
         }
 
         Section("Privacy & Legal") {
+            Button {
+                showServerGuide = true
+            } label: {
+                Label("Self-Hosted Server Setup Guide…", systemImage: "server.rack")
+            }
+
             Link(destination: CennadApp.privacyPolicyURL) {
                 Label("Privacy Policy", systemImage: "hand.raised")
             }
+        }
+        .sheet(isPresented: $showServerGuide) {
+            ServerSetupGuideSheet()
         }
     }
 

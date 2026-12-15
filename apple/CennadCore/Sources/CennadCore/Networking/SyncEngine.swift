@@ -82,6 +82,7 @@ public final class SyncEngine {
     public var privacyStats = PrivacyStatsResponse()
     public var blockingRules: [BlockingRuleDTO] = []
     public var playbook: TriagePlaybookDTO?
+    public var isDemoMode: Bool = false
     public var isSyncing: Bool = false
     public var isSearchingServer: Bool = false
     public var isLoadingOlderFromServer: Bool = false
@@ -366,6 +367,7 @@ public final class SyncEngine {
     }
 
     public func restoreSessionIfAvailable() async {
+        guard !isDemoMode else { return }
         if authToken == nil {
             authToken = credentials.loadToken(forServer: serverURLString)
         }
@@ -605,6 +607,7 @@ public final class SyncEngine {
         syncSecondaryFolders: Bool = true,
         deferHeavyWork: Bool = false
     ) async throws {
+        guard !isDemoMode else { return }
         guard let token = currentToken else { throw CennadAPIError.unauthorized }
         if isFullSyncInFlight {
             pendingFollowUpSync = true
@@ -888,6 +891,7 @@ public final class SyncEngine {
     }
 
     public func ensureMessagesHydrated(_ messageIds: [String]) async {
+        guard !isDemoMode else { return }
         var seen: Set<String> = []
         var alreadyHydratedIds: [String] = []
         let missingIds = messageIds.filter { id in
@@ -1897,6 +1901,7 @@ public final class SyncEngine {
     }
 
     public func refreshPrivacyDashboard() async {
+        guard !isDemoMode else { return }
         guard let token = currentToken, let client = try? makeClient() else { return }
         if let stats = try? await client.fetchPrivacyStats(token: token) {
             self.privacyStats = stats
@@ -1948,6 +1953,7 @@ public final class SyncEngine {
     }
 
     public func handleAppDidBecomeActive() {
+        guard !isDemoMode else { return }
         guard isAuthenticated else { return }
         if wsTask == nil {
             startLiveSocket()
@@ -2026,6 +2032,7 @@ public final class SyncEngine {
     }
 
     public func startLiveSocket() {
+        guard !isDemoMode else { return }
         wsTask?.cancel()
         guard let token = currentToken,
               let userId = currentUser?.id,
@@ -2659,6 +2666,7 @@ public final class SyncEngine {
     }
 
     public func refreshFileShares() async {
+        guard !isDemoMode else { return }
         guard let token = currentToken, let client = try? makeClient() else { return }
         if let list = try? await client.listFileShares(token: token) {
             sharedFiles = list
@@ -2803,6 +2811,7 @@ public final class SyncEngine {
     }
 
     public func refreshSessions() async {
+        guard !isDemoMode else { return }
         guard let token = currentToken, let client = try? makeClient() else { return }
         if let list = try? await client.listSessions(token: token) {
             activeSessions = list

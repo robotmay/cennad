@@ -29,6 +29,7 @@ public struct RootSplitView: View {
     #else
     @State private var destination: SidebarDestination? = nil
     #endif
+    @State private var preferredColumn: NavigationSplitViewColumn = .sidebar
     @State private var studioSelection: TriageStudioItem? = .newCategory
     @State private var iOSComposeDraft: ComposeDraft?
     @State private var showingAddAccount: Bool = false
@@ -37,6 +38,36 @@ public struct RootSplitView: View {
 
     public init(engine: SyncEngine) {
         self.engine = engine
+        #if DEBUG
+        if DebugDemoFixtures.isDemoScreenshotsEnabled {
+            switch DebugDemoFixtures.requestedScreen {
+            case "inbox_list":
+                _destination = State(initialValue: .allInbox)
+                _preferredColumn = State(initialValue: .content)
+                _studioSelection = State(initialValue: .newCategory)
+            case "reader":
+                _destination = State(initialValue: .allInbox)
+                _preferredColumn = State(initialValue: .detail)
+                _studioSelection = State(initialValue: .newCategory)
+            case "phishing":
+                _destination = State(initialValue: .category("quarantine"))
+                _preferredColumn = State(initialValue: .detail)
+                _studioSelection = State(initialValue: .newCategory)
+            case "privacy", "privacy_compact":
+                _destination = State(initialValue: .privacyDashboard)
+                _preferredColumn = State(initialValue: .content)
+                _studioSelection = State(initialValue: .newCategory)
+            case "studio":
+                _destination = State(initialValue: .triageStudio)
+                _preferredColumn = State(initialValue: .detail)
+                _studioSelection = State(initialValue: .playbook)
+            default:
+                _destination = State(initialValue: .allInbox)
+                _preferredColumn = State(initialValue: .content)
+                _studioSelection = State(initialValue: .newCategory)
+            }
+        }
+        #endif
     }
 
     private func applyDestinationFilter(_ newDest: SidebarDestination?) {
@@ -74,8 +105,40 @@ public struct RootSplitView: View {
                 ProgressView("Restoring Cennad session…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if engine.isAuthenticated {
-                NavigationSplitView {
-                    SidebarView(
+                #if DEBUG
+                if DebugDemoFixtures.isDemoScreenshotsEnabled && DebugDemoFixtures.requestedScreen == "privacy_compact" {
+                    NavigationStack {
+                        PrivacyDashboardView(engine: engine)
+                    }
+                } else {
+                    authenticatedSplitView
+                }
+                #else
+                authenticatedSplitView
+                #endif
+            } else {
+                AccountSetupView(engine: engine)
+            }
+        }
+        .task {
+            await engine.restoreSessionIfAvailable()
+            syncAppIconBadge()
+        }
+        .onChange(of: engine.unreadNonJunkCount) { _, _ in
+            syncAppIconBadge()
+        }
+        .onChange(of: engine.showUnreadCounts) { _, _ in
+            syncAppIconBadge()
+        }
+        .onChange(of: engine.isAuthenticated) { _, _ in
+            syncAppIconBadge()
+        }
+    }
+
+    @ViewBuilder
+    private var authenticatedSplitView: some View {
+        NavigationSplitView(preferredCompactColumn: $preferredColumn) {
+            SidebarView(
                         engine: engine,
                         selection: $destination,
                         showingAddAccount: $showingAddAccount,
@@ -241,27 +304,16 @@ public struct RootSplitView: View {
                 }
                 #endif
                 .task {
+                    #if DEBUG
+                    if DebugDemoFixtures.isDemoScreenshotsEnabled {
+                        applyDemoScreenRouting()
+                        return
+                    }
+                    #endif
                     if engine.contactsAuthorizationState == .notDetermined {
                         _ = await engine.requestContactsAccess()
                     }
                 }
-            } else {
-                AccountSetupView(engine: engine)
-            }
-        }
-        .task {
-            await engine.restoreSessionIfAvailable()
-            syncAppIconBadge()
-        }
-        .onChange(of: engine.unreadNonJunkCount) { _, _ in
-            syncAppIconBadge()
-        }
-        .onChange(of: engine.showUnreadCounts) { _, _ in
-            syncAppIconBadge()
-        }
-        .onChange(of: engine.isAuthenticated) { _, _ in
-            syncAppIconBadge()
-        }
     }
 
     private func syncAppIconBadge() {
@@ -272,6 +324,42 @@ public struct RootSplitView: View {
         UNUserNotificationCenter.current().setBadgeCount(displayedCount)
         #endif
     }
+
+    #if DEBUG
+    private func applyDemoScreenRouting() {
+        switch DebugDemoFixtures.requestedScreen {
+        case "inbox_list":
+            destination = .allInbox
+            engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+            engine.selectedMessageId = nil
+            engine.selectedMessageIds = []
+            preferredColumn = .content
+        case "phishing":
+            destination = .category("quarantine")
+            engine.selectMailboxFilter(categorySlug: "quarantine", priorityOnly: false)
+            engine.selectedMessageId = "msg-demo-7"
+            preferredColumn = .detail
+        case "reader":
+            destination = .allInbox
+            engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+            engine.selectedMessageId = "msg-demo-4"
+            preferredColumn = .detail
+        case "privacy":
+            destination = .privacyDashboard
+            preferredColumn = .content
+        case "studio":
+            destination = .triageStudio
+            studioSelection = .playbook
+            preferredColumn = .detail
+        default:
+            destination = .allInbox
+            engine.selectMailboxFilter(categorySlug: nil, priorityOnly: false)
+            engine.selectedMessageId = "msg-demo-4"
+            preferredColumn = .content
+        }
+        DebugDemoFixtures.scheduleMacOSSnapshotIfRequested()
+    }
+    #endif
 }
 
 #if os(macOS)

@@ -157,6 +157,11 @@ final class CennadIOSAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        #if DEBUG
+        if DebugDemoFixtures.isDemoScreenshotsEnabled {
+            return true
+        }
+        #endif
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
             guard granted else { return }
             DispatchQueue.main.async {
@@ -188,6 +193,12 @@ struct CennadApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        #if DEBUG
+        if DebugDemoFixtures.isDemoScreenshotsEnabled {
+            _engine = State(initialValue: DebugDemoFixtures.makeEngine())
+            return
+        }
+        #endif
         let storeURL = Self.sharedDatabaseURL()
         let mailStore = (try? MailStore(path: storeURL.path)) ?? (try! MailStore())
         #if DEBUG
@@ -223,7 +234,14 @@ struct CennadApp: App {
                 #endif
         }
         #if os(macOS)
+        #if DEBUG
+        .defaultSize(
+            width: DebugDemoFixtures.isDemoScreenshotsEnabled ? 1440 : 1300,
+            height: DebugDemoFixtures.isDemoScreenshotsEnabled ? 900 : 820
+        )
+        #else
         .defaultSize(width: 1300, height: 820)
+        #endif
         .commands {
             CommandGroup(replacing: .appSettings) {
                 SettingsMenuCommandButton()

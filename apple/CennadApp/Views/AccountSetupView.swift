@@ -1,5 +1,10 @@
 import SwiftUI
 import CennadCore
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 struct AccountSetupView: View {
     @Bindable var engine: SyncEngine
@@ -9,6 +14,7 @@ struct AccountSetupView: View {
     @State private var registerNew: Bool = false
     @State private var busy: Bool = false
     @State private var errorText: String?
+    @State private var showServerGuide: Bool = false
 
     private var canSubmitAuth: Bool {
         !busy
@@ -96,13 +102,26 @@ struct AccountSetupView: View {
             .formStyle(.grouped)
             .frame(maxWidth: 480)
 
-            Link("Privacy Policy", destination: CennadApp.privacyPolicyURL)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .padding(.bottom, 16)
+            HStack(spacing: 16) {
+                Button("Self-Hosted Server Setup Guide…") {
+                    showServerGuide = true
+                }
+                .buttonStyle(.borderless)
+
+                Text("·")
+                    .foregroundStyle(.tertiary)
+
+                Link("Privacy Policy", destination: CennadApp.privacyPolicyURL)
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .padding(.bottom, 16)
         }
         .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(isPresented: $showServerGuide) {
+            ServerSetupGuideSheet()
+        }
     }
 
     private func submitAuth() async {
@@ -454,5 +473,114 @@ struct MailAccountFormSheet: View {
         default:
             break
         }
+    }
+}
+
+struct ServerSetupGuideSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var copiedId: String?
+
+    private static let secretsCommands = """
+    openssl rand -hex 64     # SECRET_KEY_BASE
+    openssl rand -base64 32  # VAULT_KEY
+    openssl rand -base64 32  # BLIND_INDEX_KEY
+    """
+
+    private static let composeSnippet = """
+    git clone https://github.com/robotmay/cennad.git
+    cd cennad
+    cp .env.example .env
+    # Set SECRET_KEY_BASE, VAULT_KEY, BLIND_INDEX_KEY, PHX_HOST,
+    # and CENNAD_ALLOW_REGISTRATION=true for your first account
+    docker compose up -d --build
+    """
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("How Cennad Works") {
+                    Text("Cennad connects to your own lightweight self-hosted Elixir & PostgreSQL server over HTTPS. Your canonical email remains on your existing IMAP provider, message bodies are cached locally on your Mac, iPhone, and iPad, and the server handles MIME parsing, tracker stripping, and AI triage strictly in memory.")
+                        .font(.subheadline)
+                }
+
+                Section("1. Prepare Your Server & HTTPS") {
+                    Text("Use any Linux VPS or home server running Docker Compose. Point your domain (for example, mail.example.com) at the host and put an HTTPS reverse proxy (Caddy, Nginx, Traefik, or Cloudflare Tunnel) in front of port 4000.")
+                        .font(.subheadline)
+                }
+
+                Section {
+                    codeBlock(id: "secrets", title: "Generate Encryption Secrets", text: Self.secretsCommands)
+                } header: {
+                    Text("2. Generate Vault & Session Keys")
+                } footer: {
+                    Text("VAULT_KEY encrypts stored IMAP/SMTP passwords and sensitive envelope fields with AES-256-GCM.")
+                }
+
+                Section {
+                    codeBlock(id: "compose", title: "Launch Server & PostgreSQL", text: Self.composeSnippet)
+                } header: {
+                    Text("3. Start With Docker Compose")
+                } footer: {
+                    Text("Optional: configure LLM_* for server-wide AI triage (or enter your AI key per-user in Settings) and S3_* for Mail Drop large attachments.")
+                }
+
+                Section("4. Sign In & Lock Down Registration") {
+                    Text("Enter your https:// server URL on the Sign In screen, switch to Create Account to register your user, and add your IMAP/SMTP mailbox(es) in Settings. Once registered, set CENNAD_ALLOW_REGISTRATION=false in .env and restart to keep the server private.")
+                        .font(.subheadline)
+                }
+
+                Section("Resources") {
+                    Link(destination: URL(string: "https://github.com/robotmay/cennad")!) {
+                        Label("Server Repository on GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
+                    }
+                    Link(destination: URL(string: "https://www.afternoonrobot.co.uk/")!) {
+                        Label("Afternoon Robot Support", systemImage: "questionmark.circle")
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Self-Hosted Server Setup")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(width: 560, height: 600)
+        #endif
+    }
+
+    private func codeBlock(id: String, title: String, text: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(copiedId == id ? "Copied" : "Copy") {
+                    copyToPasteboard(text)
+                    copiedId = id
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            Text(text)
+                .font(.system(size: 11.5, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func copyToPasteboard(_ string: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+        #else
+        UIPasteboard.general.string = string
+        #endif
     }
 }
