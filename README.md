@@ -9,7 +9,7 @@ Privacy-first email client and AI triage engine for macOS and iOS (`cennad.wales
 
 ## Self-Hosting
 
-Cennad is designed to run against your own self-hosted Elixir & PostgreSQL server behind an HTTPS reverse proxy, using either the prebuilt multi-arch Docker Hub image ([`robotmay/cennad`](https://hub.docker.com/r/robotmay/cennad), `linux/amd64` and `linux/arm64`) or building directly from `server/`:
+Cennad is designed to run against your own self-hosted Elixir & PostgreSQL server behind a HTTPS reverse proxy, using either the prebuilt multi-arch Docker Hub image ([`robotmay/cennad`](https://hub.docker.com/r/robotmay/cennad), `linux/amd64` and `linux/arm64`) or building directly from `server/`:
 
 1. Copy `.env.example` to `.env` and populate `POSTGRES_PASSWORD`, `PHX_HOST`, `SECRET_KEY_BASE`, `VAULT_KEY`, `BLIND_INDEX_KEY`, and `CENNAD_ALLOW_REGISTRATION=true` for initial account creation.
 2. Start PostgreSQL and the Phoenix server with `docker compose up -d`.
@@ -17,8 +17,8 @@ Cennad is designed to run against your own self-hosted Elixir & PostgreSQL serve
 
 See [afternoonrobot.co.uk/apps/cennad/help/self-hosting](https://afternoonrobot.co.uk/apps/cennad/help/self-hosting) for the full setup and configuration reference. To publish updated server images from this repository, run `./scripts/release-docker.sh <version>`.
 
-## Contributing & License
+## Contributing & Licence
 
-Pull requests require accepting the [Contributor License Agreement](CLA.md) — see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and test instructions.
+Pull requests require accepting the [Contributor Licence Agreement](CLA.md) — see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and test instructions.
 
 Cennad is licensed under the GNU Affero General Public License v3.0 (see [LICENSE](LICENSE)). Official signed builds of the macOS and iOS apps are distributed on the App Store by Afternoon Robot.

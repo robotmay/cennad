@@ -504,7 +504,7 @@ struct ServerSetupGuideSheet: View {
                 }
 
                 Section("1. Prepare Your Server & HTTPS") {
-                    Text("Use any Linux VPS or home server running Docker Compose. Point your domain (for example, mail.example.com) at the host and put an HTTPS reverse proxy (Caddy, Nginx, Traefik, or Cloudflare Tunnel) in front of port 4000.")
+                    Text("Use any Linux VPS or home server running Docker Compose. Point your domain (for example, mail.example.com) at the host and put a HTTPS reverse proxy (Caddy, Nginx, Traefik, or Cloudflare Tunnel) in front of port 4000.")
                         .font(.subheadline)
                 }
 
@@ -533,8 +533,8 @@ struct ServerSetupGuideSheet: View {
                     Link(destination: URL(string: "https://github.com/robotmay/cennad")!) {
                         Label("Server Repository on GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
                     }
-                    Link(destination: URL(string: "https://www.afternoonrobot.co.uk/")!) {
-                        Label("Afternoon Robot Support", systemImage: "questionmark.circle")
+                    Link(destination: URL(string: "https://www.afternoonrobot.co.uk/apps/cennad/help/self-hosting")!) {
+                        Label("Self-Hosting Documentation", systemImage: "questionmark.circle")
                     }
                 }
             }

@@ -2,12 +2,12 @@
 
 Contributions to Cennad are welcome across the Elixir/Phoenix server (`server/`), the Swift core package (`apple/CennadCore/`), and documentation.
 
-## 1. Contributor License Agreement (CLA)
+## 1. Contributor Licence Agreement (CLA)
 
-Before any pull request can be merged, you must accept the [Cennad Individual Contributor License Agreement](CLA.md). Add the following confirmation to your pull request description:
+Before any pull request can be merged, you must accept the [Cennad Individual Contributor Licence Agreement](CLA.md). Add the following confirmation to your pull request description:
 
 ```text
-I have read and agree to the Cennad Contributor License Agreement (CLA.md).
+I have read and agree to the Cennad Contributor Licence Agreement (CLA.md).
 ```
 
 This allows Cennad to stay open source under **AGPL-3.0** (`LICENSE`) while shipping official signed builds of the macOS and iOS apps on the App Store.
