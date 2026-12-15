@@ -54,6 +54,11 @@ COPY --from=builder --chown=nobody:nogroup /app/_build/${MIX_ENV}/rel/cennad ./
 
 USER nobody:nogroup
 
+LABEL org.opencontainers.image.title="Cennad Server"
+LABEL org.opencontainers.image.description="Privacy-first ephemeral IMAP proxy and AI email triage server"
+LABEL org.opencontainers.image.source="https://github.com/robotmay/cennad"
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
+
 EXPOSE 4000
 
 CMD ["/bin/sh", "-c", "/app/bin/cennad eval \"Cennad.Release.migrate\" && exec /app/bin/cennad start"]

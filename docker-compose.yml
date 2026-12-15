@@ -15,13 +15,18 @@ services:
       retries: 10
 
   server:
-    build:
-      context: ./server
-      dockerfile: Dockerfile
+    image: robotmay/cennad:latest
+    # To build from local source instead, comment out `image:` above and uncomment:
+    # build:
+    #   context: ./server
+    #   dockerfile: Dockerfile
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
     ports:
       - "${PORT:-4000}:4000"
     environment:
@@ -31,6 +36,9 @@ services:
       DATABASE_URL: ecto://cennad:${POSTGRES_PASSWORD:-cennad_dev_secret}@postgres/cennad_prod
       SECRET_KEY_BASE: ${SECRET_KEY_BASE:?SECRET_KEY_BASE is required}
       VAULT_KEY: ${VAULT_KEY:?VAULT_KEY is required}
+      BLIND_INDEX_KEY: ${BLIND_INDEX_KEY:?BLIND_INDEX_KEY is required}
+      CENNAD_ALLOW_REGISTRATION: ${CENNAD_ALLOW_REGISTRATION:-false}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
       LLM_PROVIDER: ${LLM_PROVIDER:-openai_compatible}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
