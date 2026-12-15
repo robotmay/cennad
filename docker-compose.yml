@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: cennad
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cennad_dev_secret}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: cennad_prod
     volumes:
       - cennad_pgdata:/var/lib/postgresql/data
@@ -33,7 +33,7 @@ services:
       PHX_SERVER: "true"
       PHX_HOST: ${PHX_HOST:-cennad.wales}
       PORT: "4000"
-      DATABASE_URL: ecto://cennad:${POSTGRES_PASSWORD:-cennad_dev_secret}@postgres/cennad_prod
+      DATABASE_URL: ecto://cennad:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres/cennad_prod
       SECRET_KEY_BASE: ${SECRET_KEY_BASE:?SECRET_KEY_BASE is required}
       VAULT_KEY: ${VAULT_KEY:?VAULT_KEY is required}
       BLIND_INDEX_KEY: ${BLIND_INDEX_KEY:?BLIND_INDEX_KEY is required}
