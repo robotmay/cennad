@@ -14,9 +14,6 @@ final class CennadMacAppDelegate: NSObject, NSApplicationDelegate {
     private var menuObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if let appIcon = NSImage(named: "AppIcon") {
-            NSApp.applicationIconImage = appIcon
-        }
         stripAppMenuIcons()
         menuObserver = NotificationCenter.default.addObserver(
             forName: NSMenu.didBeginTrackingNotification,
