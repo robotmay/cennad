@@ -2,6 +2,7 @@ import SwiftUI
 import CennadCore
 #if os(macOS)
 import AppKit
+import UniformTypeIdentifiers
 #else
 import UIKit
 #endif
@@ -975,6 +976,10 @@ private struct SecuritySettingsSections: View {
     @State private var isUpdatingPassword: Bool = false
     @State private var passwordFeedback: String?
     @State private var passwordIsSuccess: Bool = false
+    @State private var showDeleteAccountSheet: Bool = false
+    @State private var deleteAccountPassword: String = ""
+    @State private var isDeletingAccount: Bool = false
+    @State private var deleteAccountError: String?
 
     private var canUpdatePassword: Bool {
         !isUpdatingPassword
@@ -1070,10 +1075,41 @@ private struct SecuritySettingsSections: View {
             .task {
                 await engine.refreshSessions()
             }
+
+            Section {
+                Button("Delete Account…", role: .destructive) {
+                    deleteAccountPassword = ""
+                    deleteAccountError = nil
+                    showDeleteAccountSheet = true
+                }
+            } header: {
+                Text("Account Deletion")
+            } footer: {
+                Text("Permanently deletes your Cennad server account, synced metadata, triage rules, and playbook. Emails on your upstream IMAP mail provider are not deleted.")
+            }
+            .sheet(isPresented: $showDeleteAccountSheet) {
+                DeleteAccountConfirmationSheet(
+                    password: $deleteAccountPassword,
+                    isDeleting: isDeletingAccount,
+                    errorMessage: deleteAccountError,
+                    onCancel: {
+                        showDeleteAccountSheet = false
+                    },
+                    onConfirm: {
+                        Task { await submitAccountDeletion() }
+                    }
+                )
+            }
         } else {
             Section("Security") {
                 Text("Sign in to your Cennad account to change your password or manage active devices.")
                     .foregroundStyle(.secondary)
+            }
+        }
+
+        Section("Privacy & Legal") {
+            Link(destination: CennadApp.privacyPolicyURL) {
+                Label("Privacy Policy", systemImage: "hand.raised")
             }
         }
     }
@@ -1095,13 +1131,81 @@ private struct SecuritySettingsSections: View {
             passwordFeedback = error.localizedDescription
         }
     }
+
+    private func submitAccountDeletion() async {
+        isDeletingAccount = true
+        deleteAccountError = nil
+        defer { isDeletingAccount = false }
+
+        do {
+            try await engine.deleteAccount(password: deleteAccountPassword)
+            deleteAccountPassword = ""
+            showDeleteAccountSheet = false
+        } catch {
+            deleteAccountError = error.localizedDescription
+        }
+    }
+}
+
+private struct DeleteAccountConfirmationSheet: View {
+    @Binding var password: String
+    let isDeleting: Bool
+    let errorMessage: String?
+    let onCancel: () -> Void
+    let onConfirm: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text("This permanently deletes your Cennad account, synced metadata, triage playbook, blocking rules, and any active cloud file shares from the Cennad server, and clears local cached data on this device.")
+                        .font(.system(size: 13))
+                    Text("Emails stored on your upstream IMAP provider are left untouched.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Confirm Password") {
+                    SecureField("Current Cennad Password", text: $password)
+                        .onSubmit {
+                            if !isDeleting && !password.isEmpty {
+                                onConfirm()
+                            }
+                        }
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Delete Cennad Account")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: onCancel)
+                        .disabled(isDeleting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isDeleting ? "Deleting…" : "Delete Permanently", role: .destructive, action: onConfirm)
+                        .disabled(isDeleting || password.isEmpty)
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(width: 420, height: 320)
+        #endif
+    }
 }
 
 #if os(macOS)
 private struct MCPAccessSettingsPane: View {
     @Bindable var engine: SyncEngine
-    @State private var isAntigravityConfigured: Bool = MCPConfigInstaller.isInstalled()
-    @State private var hasMCPBinary: Bool = FileManager.default.isExecutableFile(atPath: MCPConfigInstaller.defaultBinaryURL.path)
+    @State private var isAntigravityConfigured: Bool = MCPConfigInstaller.isSandboxed ? false : MCPConfigInstaller.isInstalled()
+    @State private var hasMCPBinary: Bool = MCPConfigInstaller.isSandboxed ? false : FileManager.default.isExecutableFile(atPath: MCPConfigInstaller.defaultBinaryURL.path)
     @State private var configStatusMessage: String? = nil
 
     private static let outcomeColorMap: [String: Color] = [
@@ -1182,55 +1286,93 @@ private struct MCPAccessSettingsPane: View {
             }
 
             Section {
-                HStack {
-                    Text("Antigravity Config (~/.gemini/config/mcp_config.json)")
-                    Spacer()
-                    Text(isAntigravityConfigured ? "Connected" : "Not Connected")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isAntigravityConfigured ? Color.green : Color.secondary)
-                }
-
-                HStack {
-                    Text("cennad-mcp Helper Binary")
-                    Spacer()
-                    Text(hasMCPBinary ? "Installed" : "Missing")
-                        .font(.system(size: 12))
-                        .foregroundStyle(hasMCPBinary ? Color.secondary : Color.orange)
-                }
-
-                HStack {
-                    if isAntigravityConfigured {
-                        Button("Disconnect Google Antigravity", role: .destructive) {
-                            do {
-                                try MCPConfigInstaller.uninstall()
-                                isAntigravityConfigured = false
-                                configStatusMessage = "Removed Cennad from Antigravity's mcp_config.json."
-                            } catch {
-                                configStatusMessage = error.localizedDescription
+                if MCPConfigInstaller.isSandboxed {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Active Socket Path")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Spacer()
+                            Button("Copy") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(MCPConfigInstaller.defaultSocketURL.path, forType: .string)
+                                configStatusMessage = "Copied MCP socket path to clipboard."
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.bordered)
-                    } else {
-                        Button("Connect Google Antigravity") {
-                            do {
-                                try MCPConfigInstaller.install()
-                                isAntigravityConfigured = true
-                                configStatusMessage = "Added Cennad to Antigravity's mcp_config.json."
-                            } catch {
-                                configStatusMessage = error.localizedDescription
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
+                        Text(MCPConfigInstaller.defaultSocketURL.path)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
 
-                    Spacer()
-                }
+                    HStack(spacing: 10) {
+                        Button("Copy Antigravity JSON") {
+                            let snippet = MCPConfigInstaller.antigravityConfigSnippet()
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(snippet, forType: .string)
+                            configStatusMessage = "Copied Antigravity mcpServers snippet to clipboard."
+                        }
+                        .buttonStyle(.bordered)
 
-                if !hasMCPBinary {
-                    Text("Helper binary not found at \(MCPConfigInstaller.defaultBinaryURL.path). Build `cennad-mcp` from CennadCore and copy it there.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.orange)
-                        .textSelection(.enabled)
+                        Button("Update mcp_config.json…") {
+                            chooseAndUpdateMCPConfig()
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Spacer()
+                    }
+                } else {
+                    HStack {
+                        Text("Antigravity Config (~/.gemini/config/mcp_config.json)")
+                        Spacer()
+                        Text(isAntigravityConfigured ? "Connected" : "Not Connected")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(isAntigravityConfigured ? Color.green : Color.secondary)
+                    }
+
+                    HStack {
+                        Text("cennad-mcp Helper Binary")
+                        Spacer()
+                        Text(hasMCPBinary ? "Installed" : "Missing")
+                            .font(.system(size: 12))
+                            .foregroundStyle(hasMCPBinary ? Color.secondary : Color.orange)
+                    }
+
+                    HStack {
+                        if isAntigravityConfigured {
+                            Button("Disconnect Google Antigravity", role: .destructive) {
+                                do {
+                                    try MCPConfigInstaller.uninstall()
+                                    isAntigravityConfigured = false
+                                    configStatusMessage = "Removed Cennad from Antigravity's mcp_config.json."
+                                } catch {
+                                    configStatusMessage = error.localizedDescription
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                        } else {
+                            Button("Connect Google Antigravity") {
+                                do {
+                                    try MCPConfigInstaller.install()
+                                    isAntigravityConfigured = true
+                                    configStatusMessage = "Added Cennad to Antigravity's mcp_config.json."
+                                } catch {
+                                    configStatusMessage = error.localizedDescription
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+
+                        Spacer()
+                    }
+
+                    if !hasMCPBinary {
+                        Text("Helper binary not found at \(MCPConfigInstaller.defaultBinaryURL.path). Build `cennad-mcp` from CennadCore and copy it there.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                    }
                 }
 
                 if let msg = configStatusMessage {
@@ -1293,9 +1435,40 @@ private struct MCPAccessSettingsPane: View {
         }
         .formStyle(.grouped)
         .onAppear {
-            isAntigravityConfigured = MCPConfigInstaller.isInstalled()
-            hasMCPBinary = FileManager.default.isExecutableFile(atPath: MCPConfigInstaller.defaultBinaryURL.path)
+            if !MCPConfigInstaller.isSandboxed {
+                isAntigravityConfigured = MCPConfigInstaller.isInstalled()
+                hasMCPBinary = FileManager.default.isExecutableFile(atPath: MCPConfigInstaller.defaultBinaryURL.path)
+            }
             engine.refreshMCPAuditLog()
+        }
+    }
+
+    private func chooseAndUpdateMCPConfig() {
+        let panel = NSOpenPanel()
+        panel.title = "Select Antigravity mcp_config.json"
+        panel.message = "Choose ~/.gemini/config/mcp_config.json to grant Cennad permission to update it."
+        panel.showsHiddenFiles = true
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+        panel.directoryURL = MCPConfigInstaller.defaultConfigURL.deletingLastPathComponent()
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+        do {
+            try MCPConfigInstaller.install(
+                binaryPath: MCPConfigInstaller.defaultBinaryURL.path,
+                socketPath: MCPConfigInstaller.defaultSocketURL.path,
+                configURL: url
+            )
+            isAntigravityConfigured = true
+            configStatusMessage = "Updated \(url.lastPathComponent) with Cennad's sandboxed socket path."
+        } catch {
+            configStatusMessage = error.localizedDescription
         }
     }
 }

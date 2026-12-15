@@ -333,14 +333,15 @@ public final class SyncEngine {
     public init(
         store: MailStore,
         credentials: any CredentialStore = KeychainCredentialStore(),
-        serverURLString: String = "https://cennad.wales",
+        serverURLString: String = "",
         urlSession: URLSession = CennadAPIClient.ephemeralSession
     ) {
         self.store = store
         self.credentials = credentials
-        self.serverURLString = serverURLString
+        let trimmedServer = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.serverURLString = trimmedServer
         self.urlSession = urlSession
-        self.authToken = credentials.loadToken(forServer: serverURLString)
+        self.authToken = trimmedServer.isEmpty ? nil : credentials.loadToken(forServer: trimmedServer)
         if self.authToken != nil {
             self.currentUser = try? store.loadCachedUser()
             self.playbook = try? store.loadPlaybook()
@@ -425,8 +426,24 @@ public final class SyncEngine {
         }
     }
 
+    public static func normalizedServerURL(_ raw: String) -> URL? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.count > 1, trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
     private func makeClient() throws -> CennadAPIClient {
-        guard let url = URL(string: serverURLString) else {
+        guard let url = Self.normalizedServerURL(serverURLString) else {
             throw CennadAPIError.invalidServerURL
         }
         return CennadAPIClient(baseURL: url, session: urlSession)
@@ -435,7 +452,12 @@ public final class SyncEngine {
     // MARK: - Auth Lifecycle & Secure Local Wipe
 
     public func login(email: String, password: String, registerNew: Bool, deviceName: String = "Cennad Apple Client") async throws {
-        let client = try makeClient()
+        guard let normalizedURL = Self.normalizedServerURL(serverURLString) else {
+            throw CennadAPIError.invalidServerURL
+        }
+        let normalizedString = normalizedURL.absoluteString
+        self.serverURLString = normalizedString
+        let client = CennadAPIClient(baseURL: normalizedURL, session: urlSession)
         let auth: AuthSessionResponse
         if registerNew {
             do {
@@ -448,8 +470,8 @@ public final class SyncEngine {
         }
 
         try store.saveCurrentUser(auth.user)
-        try credentials.saveToken(auth.token, forServer: serverURLString)
-        UserDefaults.standard.set(serverURLString, forKey: "cennad_last_server_url")
+        try credentials.saveToken(auth.token, forServer: normalizedString)
+        UserDefaults.standard.set(normalizedString, forKey: "cennad_last_server_url")
         self.authToken = auth.token
         self.currentUser = auth.user
         self.lastErrorMessage = nil
@@ -2799,6 +2821,14 @@ public final class SyncEngine {
         let client = try makeClient()
         try await client.changePassword(token: token, currentPassword: currentPassword, newPassword: newPassword)
         await refreshSessions()
+    }
+
+    public func deleteAccount(password: String) async throws {
+        guard let token = currentToken else { throw CennadAPIError.unauthorized }
+        let client = try makeClient()
+        try await client.deleteAccount(token: token, password: password)
+        authToken = nil
+        try logout()
     }
 
     public func resetPaginationAndReload() {

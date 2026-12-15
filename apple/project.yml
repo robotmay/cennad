@@ -9,6 +9,8 @@ options:
 
 settings:
   base:
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     DEVELOPMENT_TEAM: LUTPKL9276
@@ -26,6 +28,8 @@ targets:
       - path: CennadApp
         excludes:
           - Info.plist
+          - Cennad_iOS.entitlements
+          - Cennad_macOS.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: co.uk.afternoonrobot.Cennad
@@ -33,6 +37,10 @@ targets:
         INFOPLIST_FILE: CennadApp/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_USER_SCRIPT_SANDBOXING: true
+        CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]: CennadApp/Cennad_iOS.entitlements
+        CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]: CennadApp/Cennad_iOS.entitlements
+        CODE_SIGN_ENTITLEMENTS[sdk=macosx*]: CennadApp/Cennad_macOS.entitlements
+        ENABLE_HARDENED_RUNTIME[sdk=macosx*]: true
     dependencies:
       - package: CennadCore
         product: CennadCore
@@ -46,12 +54,14 @@ targets:
       - path: CennadNotificationExtension
         excludes:
           - Info.plist
+          - CennadNotificationExtension.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: co.uk.afternoonrobot.Cennad.NotificationService
         PRODUCT_NAME: CennadNotificationExtension
         INFOPLIST_FILE: CennadNotificationExtension/Info.plist
         SKIP_INSTALL: true
+        CODE_SIGN_ENTITLEMENTS: CennadNotificationExtension/CennadNotificationExtension.entitlements
     dependencies:
       - package: CennadCore
         product: CennadCore

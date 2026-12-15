@@ -3624,4 +3624,85 @@ struct CennadCoreTests {
 
         await MainActor.run { try? engine.logout() }
     }
+
+    @Test("App Store readiness: server URL normalization, sandbox-safe MCP snippet, and account deletion")
+    @MainActor
+    func appStoreReadinessHelpersAndAccountDeletion() async throws {
+        // 1. Server URL normalization
+        #expect(SyncEngine.normalizedServerURL("  https://mail.cennad.example/// ")?.absoluteString == "https://mail.cennad.example")
+        #expect(SyncEngine.normalizedServerURL("http://localhost:4050/")?.absoluteString == "http://localhost:4050")
+        #expect(SyncEngine.normalizedServerURL("") == nil)
+        #expect(SyncEngine.normalizedServerURL("   ") == nil)
+        #expect(SyncEngine.normalizedServerURL("mail.cennad.example") == nil)
+        #expect(SyncEngine.normalizedServerURL("ftp://mail.cennad.example") == nil)
+
+        // 2. Sandbox-safe MCP socket path (< 104-byte sockaddr_un.sun_path limit) & JSON snippet
+        let sockPath = MCPConfigInstaller.defaultSocketURL.path
+        #expect(!sockPath.isEmpty)
+        #expect(sockPath.utf8.count < 104)
+
+        let snippet = MCPConfigInstaller.antigravityConfigSnippet(
+            binaryPath: "/usr/local/bin/cennad-mcp",
+            socketPath: sockPath
+        )
+        let snippetData = try #require(snippet.data(using: .utf8))
+        let parsed = try #require(try JSONSerialization.jsonObject(with: snippetData) as? [String: Any])
+        let entry = try #require(parsed["cennad"] as? [String: Any])
+        #expect(entry["command"] as? String == "/usr/local/bin/cennad-mcp")
+        #expect(entry["args"] as? [String] == ["--socket", sockPath])
+
+        // 3. Blank default URL on SyncEngine does not authenticate or hit network
+        let store = try MailStore()
+        let creds = InMemoryCredentialStore()
+        let blankEngine = SyncEngine(store: store, credentials: creds)
+        #expect(blankEngine.serverURLString.isEmpty)
+        #expect(!blankEngine.isAuthenticated)
+
+        // 4. Account deletion calls POST /api/v1/auth/delete_account and wipes local state on success
+        final class DeleteState: @unchecked Sendable { var shouldReject = true; var seenPaths: [String] = [] }
+        let state = DeleteState()
+        MockCennadURLProtocol.handler = { req in
+            let url = req.url!
+            state.seenPaths.append(url.path)
+            if state.shouldReject {
+                let r = HTTPURLResponse(url: url, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (r, Data(#"{"error":"Current password is incorrect."}"#.utf8))
+            }
+            let r = HTTPURLResponse(url: url, statusCode: 204, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (r, Data())
+        }
+        defer { MockCennadURLProtocol.handler = nil }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [MockCennadURLProtocol.self]
+        let mockSession = URLSession(configuration: sessionCfg)
+        try creds.saveToken("del-token", forServer: "https://mail.cennad.example")
+        try store.saveCurrentUser(CennadUser(id: "user-del", email: "del@cennad.wales", syncSeq: 1))
+
+        let engine = SyncEngine(
+            store: store,
+            credentials: creds,
+            serverURLString: "https://mail.cennad.example",
+            urlSession: mockSession
+        )
+        #expect(engine.isAuthenticated)
+
+        // Wrong password keeps session intact
+        do {
+            try await engine.deleteAccount(password: "wrong-pass")
+            Issue.record("Expected deleteAccount to fail with unauthorized")
+        } catch CennadAPIError.unauthorized {
+            // Expected
+        }
+        #expect(engine.isAuthenticated)
+        #expect(creds.loadToken(forServer: "https://mail.cennad.example") == "del-token")
+
+        // Valid password deletes account and wipes local token & cached user without firing logoutRemote
+        state.shouldReject = false
+        try await engine.deleteAccount(password: "valid-pass-123")
+        #expect(!engine.isAuthenticated)
+        #expect(creds.loadToken(forServer: "https://mail.cennad.example") == nil)
+        #expect((try store.loadCachedUser()) == nil)
+        #expect(state.seenPaths == ["/api/v1/auth/delete_account", "/api/v1/auth/delete_account"])
+    }
 }

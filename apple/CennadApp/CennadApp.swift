@@ -181,6 +181,7 @@ final class CennadIOSAppDelegate: NSObject, UIApplicationDelegate {
 
 @main
 struct CennadApp: App {
+    static let privacyPolicyURL = URL(string: "https://www.afternoonrobot.co.uk/privacy")!
     #if os(macOS)
     @NSApplicationDelegateAdaptor(CennadMacAppDelegate.self) private var appDelegate
     #elseif os(iOS)
@@ -192,10 +193,10 @@ struct CennadApp: App {
     init() {
         let storeURL = Self.sharedDatabaseURL()
         let mailStore = (try? MailStore(path: storeURL.path)) ?? (try! MailStore())
-        #if os(iOS) && !targetEnvironment(simulator)
-        let fallbackServerURL = "https://cennad.wales"
-        #else
+        #if DEBUG
         let fallbackServerURL = "http://localhost:4050"
+        #else
+        let fallbackServerURL = ""
         #endif
         let serverURL = ProcessInfo.processInfo.environment["CENNAD_SERVER_URL"]
             ?? UserDefaults.standard.string(forKey: "cennad_last_server_url")

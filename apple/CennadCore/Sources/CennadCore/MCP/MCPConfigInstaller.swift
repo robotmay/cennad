@@ -2,6 +2,12 @@ import Foundation
 
 /// Reads and merges the `"cennad"` entry inside Google Antigravity's `~/.gemini/config/mcp_config.json`.
 public enum MCPConfigInstaller {
+    public static let macOSAppGroupIdentifier = "LUTPKL9276.co.uk.afternoonrobot.Cennad"
+
+    public static var isSandboxed: Bool {
+        ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+    }
+
     private static var homeDirectoryURL: URL {
         #if os(macOS)
         FileManager.default.homeDirectoryForCurrentUser
@@ -29,10 +35,53 @@ public enum MCPConfigInstaller {
             .appendingPathComponent("cennad-mcp")
     }
 
+    public static var sandboxedAppGroupSocketURL: URL {
+        homeDirectoryURL
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Group Containers", isDirectory: true)
+            .appendingPathComponent(macOSAppGroupIdentifier, isDirectory: true)
+            .appendingPathComponent("mcp.sock")
+    }
+
     public static var defaultSocketURL: URL {
-        applicationSupportURL
+        #if os(macOS)
+        if isSandboxed,
+           let groupContainer = FileManager.default.containerURL(
+               forSecurityApplicationGroupIdentifier: macOSAppGroupIdentifier
+           ) {
+            let groupSocket = groupContainer.appendingPathComponent("mcp.sock")
+            if groupSocket.path.utf8.count < 100 {
+                return groupSocket
+            }
+        }
+        let candidate = applicationSupportURL
             .appendingPathComponent("Cennad", isDirectory: true)
             .appendingPathComponent("mcp.sock")
+        if candidate.path.utf8.count < 100 {
+            return candidate
+        }
+        return FileManager.default.temporaryDirectory.appendingPathComponent("cennad-mcp.sock")
+        #else
+        return applicationSupportURL
+            .appendingPathComponent("Cennad", isDirectory: true)
+            .appendingPathComponent("mcp.sock")
+        #endif
+    }
+
+    public static func antigravityConfigSnippet(
+        binaryPath: String = defaultBinaryURL.path,
+        socketPath: String = defaultSocketURL.path
+    ) -> String {
+        var entry: [String: Any] = ["command": binaryPath]
+        if !socketPath.isEmpty {
+            entry["args"] = ["--socket", socketPath]
+        }
+        let wrapper: [String: Any] = ["cennad": entry]
+        guard let data = try? JSONSerialization.data(withJSONObject: wrapper, options: [.prettyPrinted, .sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return str
     }
 
     public static func isInstalled(configURL: URL = defaultConfigURL) -> Bool {

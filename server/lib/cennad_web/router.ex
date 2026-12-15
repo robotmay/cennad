@@ -48,6 +48,7 @@ defmodule CennadWeb.Router do
     pipe_through [:api, :authenticated, :sensitive_rate_limited]
 
     post "/auth/password", ApiController, :change_password
+    post "/auth/delete_account", ApiController, :delete_user_account
     post "/accounts", ApiController, :create_account
     put "/accounts/:id", ApiController, :update_account
     post "/messages/send", ApiController, :send_message

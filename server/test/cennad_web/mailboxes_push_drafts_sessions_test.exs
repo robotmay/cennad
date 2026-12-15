@@ -254,6 +254,20 @@ defmodule CennadWeb.MailboxesPushDraftsSessionsTest do
 
     assert ios_conn |> get("/api/v1/bootstrap") |> response(401)
 
+    # Account deletion requires valid password; deletes user, cascades tenant data, revokes bearer token
+    bob_conn
+    |> post("/api/v1/auth/delete_account", %{"password" => "wrong-bob-password"})
+    |> json_response(401)
+
+    assert Accounts.get_user(bob.id) != nil
+
+    assert bob_conn
+           |> post("/api/v1/auth/delete_account", %{"password" => "bob-password-123"})
+           |> response(204)
+
+    assert Accounts.get_user(bob.id) == nil
+    assert bob_conn |> get("/api/v1/bootstrap") |> response(401)
+
     # TrustedProxyIp extracts rightmost public client IP from X-Forwarded-For when enabled
     Application.put_env(:cennad, :trust_proxy_headers, true)
 

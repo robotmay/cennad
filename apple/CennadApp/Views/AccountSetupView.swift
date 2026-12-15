@@ -10,6 +10,13 @@ struct AccountSetupView: View {
     @State private var busy: Bool = false
     @State private var errorText: String?
 
+    private var canSubmitAuth: Bool {
+        !busy
+            && SyncEngine.normalizedServerURL(engine.serverURLString) != nil
+            && !email.trimmingCharacters(in: .whitespaces).isEmpty
+            && password.count >= 10
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 6) {
@@ -23,8 +30,8 @@ struct AccountSetupView: View {
             .padding(.bottom, 12)
 
             Form {
-                Section("Server") {
-                    TextField("Server URL", text: $engine.serverURLString)
+                Section {
+                    TextField("Server URL", text: $engine.serverURLString, prompt: Text("https://mail.example.com"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -36,6 +43,10 @@ struct AccountSetupView: View {
                         Text("Create Account").tag(true)
                     }
                     .pickerStyle(.segmented)
+                } header: {
+                    Text("Server")
+                } footer: {
+                    Text("Enter the address of your self-hosted Cennad server.")
                 }
 
                 Section("Cennad Login") {
@@ -47,7 +58,7 @@ struct AccountSetupView: View {
                         #endif
                     SecureField("Password (10+ characters)", text: $password)
                         .onSubmit {
-                            if !busy && !email.isEmpty && password.count >= 10 {
+                            if canSubmitAuth {
                                 Task { await submitAuth() }
                             }
                         }
@@ -78,12 +89,17 @@ struct AccountSetupView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(busy || email.trimmingCharacters(in: .whitespaces).isEmpty || password.count < 10)
+                        .disabled(!canSubmitAuth)
                     }
                 }
             }
             .formStyle(.grouped)
             .frame(maxWidth: 480)
+
+            Link("Privacy Policy", destination: CennadApp.privacyPolicyURL)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 16)
         }
         .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

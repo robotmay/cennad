@@ -159,6 +159,16 @@ public final class CennadAPIClient: Sendable {
         )
     }
 
+    public func deleteAccount(token: String, password: String) async throws {
+        let body: [String: String] = ["password": password]
+        _ = try await rawRequest(
+            method: "POST",
+            path: "/api/v1/auth/delete_account",
+            token: token,
+            bodyData: try JSONEncoder().encode(body)
+        )
+    }
+
     public func registerPushToken(token: String, apnsToken: String, deviceName: String) async throws {
         let body: [String: String] = [
             "apns_token": apnsToken,

@@ -10,6 +10,10 @@ func parseSocketPathArgument(_ args: [String]) -> String {
         }
         idx += 1
     }
+    let groupSocketPath = MCPConfigInstaller.sandboxedAppGroupSocketURL.path
+    if FileManager.default.fileExists(atPath: groupSocketPath) {
+        return groupSocketPath
+    }
     return MCPConfigInstaller.defaultSocketURL.path
 }
 

@@ -147,6 +147,25 @@ defmodule CennadWeb.ApiController do
     end
   end
 
+  def delete_user_account(conn, %{"password" => password})
+      when is_binary(password) and password != "" do
+    case Accounts.delete_user_account(conn.assigns.current_user, password) do
+      :ok ->
+        send_resp(conn, 204, "")
+
+      {:error, :invalid_password} ->
+        conn
+        |> put_status(:unauthorized)
+        |> json(%{error: "Current password is incorrect."})
+    end
+  end
+
+  def delete_user_account(conn, _params) do
+    conn
+    |> put_status(:unprocessable_entity)
+    |> json(%{error: "Password is required to delete your account."})
+  end
+
   def register_push_token(conn, %{"apns_token" => apns_token} = params)
       when is_binary(apns_token) do
     case bearer_token(conn) do
@@ -1245,7 +1264,8 @@ defmodule CennadWeb.ApiController do
       else
         case Ingest.hydrate_for_client(user_id, [msg.id]) do
           {:ok, [hydrated | _]} ->
-            text = to_string(hydrated[:text_plain] || hydrated["text_plain"] || "") |> String.trim()
+            text =
+              to_string(hydrated[:text_plain] || hydrated["text_plain"] || "") |> String.trim()
 
             if text != "" do
               text
@@ -1442,7 +1462,9 @@ defmodule CennadWeb.ApiController do
       {:error, :invalid_shared_attachment} ->
         conn
         |> put_status(:unprocessable_entity)
-        |> json(%{error: "One or more shared attachments are invalid, expired, or still uploading."})
+        |> json(%{
+          error: "One or more shared attachments are invalid, expired, or still uploading."
+        })
 
       {:error, reason} ->
         Logger.warning("SMTP send failed account_id=#{account_id} reason=#{inspect(reason)}")

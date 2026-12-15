@@ -230,8 +230,7 @@ defmodule Cennad.Accounts do
           %{
             id: t.id,
             device_name: t.device_name || "Cennad Client",
-            has_push_token:
-              is_binary(t.encrypted_apns_token) and t.encrypted_apns_token != "",
+            has_push_token: is_binary(t.encrypted_apns_token) and t.encrypted_apns_token != "",
             is_current: current_hash != nil and t.token_hash == current_hash,
             last_used_at: t.last_used_at,
             inserted_at: t.inserted_at
@@ -302,6 +301,45 @@ defmodule Cennad.Accounts do
         {:error, reason} ->
           {:error, reason}
       end
+    end
+  end
+
+  @doc """
+  Verifies the user's password, stops their runtime workers, deletes their user record
+  (cascading all tenant metadata), disconnects active sockets, and purges S3 shares.
+  """
+  @spec delete_user_account(User.t(), String.t()) :: :ok | {:error, :invalid_password}
+  def delete_user_account(%User{} = user, password) when is_binary(password) do
+    if not Bcrypt.verify_pass(password, user.password_hash) do
+      {:error, :invalid_password}
+    else
+      {:ok, {token_ids, object_keys}} =
+        Repo.with_tenant(user.id, fn ->
+          tids = Repo.all(from(t in UserToken, select: t.id), user_id: user.id)
+
+          keys =
+            Repo.all(
+              from(s in Cennad.FileShares.SharedAttachment,
+                where: not is_nil(s.object_key) and s.object_key != "",
+                select: s.object_key
+              ),
+              user_id: user.id
+            )
+
+          {tids, keys}
+        end)
+
+      _ = Runtime.stop_user(user.id)
+      {:ok, _} = Repo.delete(user)
+      disconnect_revoked_sockets(token_ids)
+
+      if Cennad.Storage.configured?() do
+        for key <- object_keys do
+          _ = Cennad.Storage.delete_object(key)
+        end
+      end
+
+      :ok
     end
   end
 

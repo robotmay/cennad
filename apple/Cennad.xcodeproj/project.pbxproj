@@ -16,9 +16,12 @@
 		3C306FED99CD72948E191618 /* TriageStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2253B4F3F2431A6A7A20BB /* TriageStudioView.swift */; };
 		3FA1A05CB2D2701C65B1C429 /* CennadCore in Frameworks */ = {isa = PBXBuildFile; productRef = 0246AC3B7AB7379C66311205 /* CennadCore */; };
 		4150B7C7A3B81F3F21B24FDA /* MessageReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39BD319B9FE061628BF61893 /* MessageReaderView.swift */; };
+		43973F4686EEFB037BC5ACAA /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = E5EC32CC235B099A5394B1AD /* PrivacyInfo.xcprivacy */; };
+		472613062CF9465B45FB8925 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 38CFDFBD7728A8AA61DD38F5 /* PrivacyInfo.xcprivacy */; };
 		4EC5A0A82066CCE252B7378A /* AccountSetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EB010EC4E5D2BFB70677DE0 /* AccountSetupView.swift */; };
 		5294A42DD2AF8E5A6F8C39A7 /* HardenedWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20F5245FEB37E7D6BEE8134 /* HardenedWebView.swift */; };
 		5A0B6408060F6D1F22FCCA01 /* HardenedWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20F5245FEB37E7D6BEE8134 /* HardenedWebView.swift */; };
+		698B4D77B60CFC80B0711037 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = E5EC32CC235B099A5394B1AD /* PrivacyInfo.xcprivacy */; };
 		6D4A2FF2491A3BDF52280440 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4385A2543BB09000E4250779 /* NotificationService.swift */; };
 		6FDCF5219C0F02BA9ADF0569 /* CennadCore in Frameworks */ = {isa = PBXBuildFile; productRef = 642F0E0C08132DCEE8BCE791 /* CennadCore */; };
 		73E79E0A4C1143B444E48D20 /* MessageListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9334E0E6DF3436FD048F5C8C /* MessageListView.swift */; };
@@ -83,6 +86,7 @@
 
 /* Begin PBXFileReference section */
 		190430E2223E7609E46B105D /* Cennad.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Cennad.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		38CFDFBD7728A8AA61DD38F5 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		39BD319B9FE061628BF61893 /* MessageReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageReaderView.swift; sourceTree = "<group>"; };
 		4385A2543BB09000E4250779 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		5665B3A6DD44EB92C1FA4C66 /* Cennad.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Cennad.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -98,6 +102,7 @@
 		CC2253B4F3F2431A6A7A20BB /* TriageStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TriageStudioView.swift; sourceTree = "<group>"; };
 		CE190A9287A71F08DCD6DE8F /* AppSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettingsView.swift; sourceTree = "<group>"; };
 		E5D4DD6943E7B608CE07A865 /* RootSplitView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootSplitView.swift; sourceTree = "<group>"; };
+		E5EC32CC235B099A5394B1AD /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		FFEF23DCDBD4029A2C8C6F83 /* CennadApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CennadApp.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -151,6 +156,7 @@
 			children = (
 				9C8750E610DA23770936961B /* Assets.xcassets */,
 				FFEF23DCDBD4029A2C8C6F83 /* CennadApp.swift */,
+				E5EC32CC235B099A5394B1AD /* PrivacyInfo.xcprivacy */,
 				0CE3934D7744AB24017AB291 /* Views */,
 			);
 			path = CennadApp;
@@ -160,6 +166,7 @@
 			isa = PBXGroup;
 			children = (
 				4385A2543BB09000E4250779 /* NotificationService.swift */,
+				38CFDFBD7728A8AA61DD38F5 /* PrivacyInfo.xcprivacy */,
 			);
 			path = CennadNotificationExtension;
 			sourceTree = "<group>";
@@ -222,6 +229,7 @@
 			buildConfigurationList = DB2ADEB84E2F43DA81B83D09 /* Build configuration list for PBXNativeTarget "CennadNotificationExtension" */;
 			buildPhases = (
 				9190AB174B9CD4F25C7ADA70 /* Sources */,
+				C3E0F901F682530F9A602E24 /* Resources */,
 				E7602A7025969601E54B64EF /* Frameworks */,
 			);
 			buildRules = (
@@ -311,6 +319,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				8EF5F19C3B7452E6C7D8DCE5 /* Assets.xcassets in Resources */,
+				43973F4686EEFB037BC5ACAA /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -319,6 +328,15 @@
 			buildActionMask = 2147483647;
 			files = (
 				BCEB350DEAFC11D27CB77F51 /* Assets.xcassets in Resources */,
+				698B4D77B60CFC80B0711037 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C3E0F901F682530F9A602E24 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				472613062CF9465B45FB8925 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -422,6 +440,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = LUTPKL9276;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -442,6 +461,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 1.0.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -457,7 +477,11 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = CennadApp/Cennad_iOS.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]" = CennadApp/Cennad_iOS.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = CennadApp/Cennad_macOS.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
+				"ENABLE_HARDENED_RUNTIME[sdk=macosx*]" = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				INFOPLIST_FILE = CennadApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -474,7 +498,11 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = CennadApp/Cennad_iOS.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]" = CennadApp/Cennad_iOS.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = CennadApp/Cennad_macOS.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				"ENABLE_HARDENED_RUNTIME[sdk=macosx*]" = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				INFOPLIST_FILE = CennadApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -492,7 +520,11 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = CennadApp/Cennad_iOS.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]" = CennadApp/Cennad_iOS.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = CennadApp/Cennad_macOS.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				"ENABLE_HARDENED_RUNTIME[sdk=macosx*]" = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				INFOPLIST_FILE = CennadApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -509,6 +541,7 @@
 		743A168C6201ADBC6A804E34 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = CennadNotificationExtension/CennadNotificationExtension.entitlements;
 				INFOPLIST_FILE = CennadNotificationExtension/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -526,6 +559,7 @@
 		770850894D84F6EC35CDBAA1 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = CennadNotificationExtension/CennadNotificationExtension.entitlements;
 				INFOPLIST_FILE = CennadNotificationExtension/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -544,7 +578,11 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = CennadApp/Cennad_iOS.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]" = CennadApp/Cennad_iOS.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = CennadApp/Cennad_macOS.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
+				"ENABLE_HARDENED_RUNTIME[sdk=macosx*]" = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				INFOPLIST_FILE = CennadApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -592,6 +630,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = LUTPKL9276;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -606,6 +645,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 1.0.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
