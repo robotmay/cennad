@@ -13,6 +13,7 @@ Privacy-first, AI-triaged email system (`cennad.wales`) built with an Elixir/OTP
 - `mix phx.server` — start Phoenix server on `http://localhost:4050` (LiveDashboard at `http://localhost:4050/dashboard`)
 - `mix precommit` — compile with `--warnings-as-errors`, check unused deps, format, and run ExUnit
 - `mix test.fullstack` — boot live Bandit + PostgreSQL + `FakeImapServer` and execute the Swift 6 `CennadCoreTests` full-stack wire & cross-tenant safety suite
+- `./scripts/release-docker.sh <version>` (from repo root) — build and push the multi-arch `robotmay/cennad` server image (`linux/amd64,linux/arm64`) to Docker Hub
 
 ## Apple Client Commands (`cd apple`)
 

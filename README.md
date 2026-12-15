@@ -15,7 +15,7 @@ Cennad is designed to run against your own self-hosted Elixir & PostgreSQL serve
 2. Start PostgreSQL and the Phoenix server with `docker compose up -d`.
 3. Once your account is registered, set `CENNAD_ALLOW_REGISTRATION=false` and run `docker compose up -d`.
 
-See [afternoonrobot.co.uk/apps/cennad/help/self-hosting](https://afternoonrobot.co.uk/apps/cennad/help/self-hosting) for the full setup and configuration reference.
+See [afternoonrobot.co.uk/apps/cennad/help/self-hosting](https://afternoonrobot.co.uk/apps/cennad/help/self-hosting) for the full setup and configuration reference. To publish updated server images from this repository, run `./scripts/release-docker.sh <version>`.
 
 ## Contributing & License
 
