@@ -1,24 +1,96 @@
+<div align="center">
+
+<img src="docs/screenshots/icon.png" alt="Cennad icon" width="84" />
+
 # Cennad
 
-Privacy-first email client and AI triage engine for macOS and iOS (`cennad.wales`).
+**A privacy-focused email client and AI triage server for macOS, iPhone, and iPad.**
 
-- **True Origin Forensics:** Surfaces verified DKIM signing domains, SPF/DMARC alignment, envelope `Return-Path`, relay hops, and `Reply-To` or display-name spoofing warnings directly in the reader header.
-- **Zero Server Body Storage:** Elixir connects to upstream IMAP providers via isolated per-user OTP supervision trees, parses MIME + strips trackers + classifies mail in RAM, and streams clean JSON to local device SQLite (`GRDB` + FTS5).
-- **Anti-Tracking Telemetry:** Strips 1×1 spy pixels, CSS beacons, and link tracking wrappers before rendering, logging offending tracker networks and sender domains for privacy stats and 1-tap blocking rules.
-- **Pluggable & User-Synced AI Triage:** Provider-agnostic OpenAI-compatible (`/v1/chat/completions`) and Anthropic (`/v1/messages`) triage adapters, configurable either server-wide (`LLM_*`) or per-user in Settings (Vault-encrypted and synced across Mac and iOS), combining a `Sent`-derived trusted contact graph, prompt-injection hardening, dynamic few-shot memory, and a user-editable Triage Playbook.
+[![Licence: AGPL-3.0](https://img.shields.io/badge/Licence-AGPL--3.0-22272e.svg)](LICENSE)
+[![Docker Hub](https://img.shields.io/badge/Docker%20Hub-robotmay%2Fcennad-0db7ed.svg)](https://hub.docker.com/r/robotmay/cennad)
+[![Documentation](https://img.shields.io/badge/Docs-afternoonrobot.co.uk-e85d3a.svg)](https://www.afternoonrobot.co.uk/apps/cennad)
+[![App Store](https://img.shields.io/badge/App%20Store-Coming%20Soon-6b7280.svg)](https://www.afternoonrobot.co.uk/apps/cennad)
 
-## Self-Hosting
+</div>
 
-Cennad is designed to run against your own self-hosted Elixir & PostgreSQL server behind a HTTPS reverse proxy, using either the prebuilt multi-arch Docker Hub image ([`robotmay/cennad`](https://hub.docker.com/r/robotmay/cennad), `linux/amd64` and `linux/arm64`) or building directly from `server/`:
+Cennad (Welsh for *messenger*) pairs native SwiftUI apps for macOS and iOS with a self-hosted Elixir and PostgreSQL proxy server that you run yourself. Your mail stays untouched on your existing IMAP provider, message bodies are cached locally in SQLite so search works offline, and the server only ever handles MIME parsing, tracker stripping, and AI triage in memory.
 
-1. Copy `.env.example` to `.env` and populate `POSTGRES_PASSWORD`, `PHX_HOST`, `SECRET_KEY_BASE`, `VAULT_KEY`, `BLIND_INDEX_KEY`, and `CENNAD_ALLOW_REGISTRATION=true` for initial account creation.
-2. Start PostgreSQL and the Phoenix server with `docker compose up -d`.
-3. Once your account is registered, set `CENNAD_ALLOW_REGISTRATION=false` and run `docker compose up -d`.
+![Cennad Unified Inbox and Newsletter Reader on macOS](docs/screenshots/macos-inbox.png)
 
-See [afternoonrobot.co.uk/apps/cennad/help/self-hosting](https://afternoonrobot.co.uk/apps/cennad/help/self-hosting) for the full setup and configuration reference. To publish updated server images from this repository, run `./scripts/release-docker.sh <version>`.
+## What it actually does
 
-## Contributing & Licence
+Most "AI email" apps ask you to hand your IMAP credentials and full mailbox history over to someone else's cloud. Cennad keeps the moving parts under your own roof:
 
-Pull requests require accepting the [Contributor Licence Agreement](CLA.md) — see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and test instructions.
+- **Proper header checks:** Rather than taking the sender's display name at face value, Cennad shows you the verified DKIM signing domain, SPF and DMARC alignment, envelope `Return-Path`, and relay hops, and flags mismatched `Reply-To` headers, spoofed display names, or disguised links right in the message header.
+- **Tracker stripping:** 1×1 spy pixels, CSS beacons, and click-tracking link wrappers are stripped in memory before any HTML touches a strict Content-Security-Policy `WebView`. Remote images stay blocked by default behind an optional blind proxy, and you can quarantine noisy senders or tracking vendors in one tap.
+- **No email bodies in the database:** Raw message bodies and attachments are never written to PostgreSQL or Oban job queues. Per-user OTP supervision trees (`Process.flag(:sensitive, true)`) parse and sanitise mail in RAM and stream deltas straight to SQLite (`GRDB` + FTS5) on your devices.
+- **Bring your own AI:** Point it at any OpenAI-compatible (`/v1/chat/completions`) or Anthropic (`/v1/messages`) endpoint, either server-wide or Vault-encrypted per user in Settings. Triage is guided by the people you actually email in `Sent` alongside a plain-English sorting guide that you can edit at any time.
+- **Fast offline search and extras:** Full-text SQLite FTS5 search, threaded conversations, encrypted cross-device drafts, an offline outbox, RFC 8058 one-tap unsubscribe, and optional S3-backed large file shares so you don't clog up inboxes with giant attachments.
+- **Local MCP on macOS:** An optional sandboxed App Group Unix socket bridge lets local AI tools search metadata, inspect PDFs, and stage unsent drafts, without ever being able to send an email behind your back.
+
+## Forensics and Tracker Shield
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/macos-forensics.png" alt="Cennad phishing and provenance forensics in Quarantine" /><br />
+      <sub><strong>Header forensics</strong> - failed DKIM/DMARC, Reply-To mismatches, and disguised link alerts in Quarantine.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/macos-tracker-shield.png" alt="Cennad Tracker Shield telemetry and deterministic blocking rules" /><br />
+      <sub><strong>Tracker Shield</strong> - vendor telemetry, domain blocking, and deterministic quarantine rules.</sub>
+    </td>
+  </tr>
+</table>
+
+## Self-Hosting Quick Start
+
+Prebuilt multi-arch Docker images (`linux/amd64` and `linux/arm64`) live on Docker Hub at [`robotmay/cennad`](https://hub.docker.com/r/robotmay/cennad).
+
+1. Copy `.env.example` to `.env` and generate fresh keys:
+
+   ```bash
+   cp .env.example .env
+   openssl rand -hex 64     # SECRET_KEY_BASE
+   openssl rand -base64 32  # VAULT_KEY
+   openssl rand -base64 32  # BLIND_INDEX_KEY
+   ```
+
+2. Fill in `POSTGRES_PASSWORD`, `PHX_HOST`, `SECRET_KEY_BASE`, `VAULT_KEY`, and `BLIND_INDEX_KEY`, and set `CENNAD_ALLOW_REGISTRATION=true` temporarily so you can create your account, then bring everything up:
+
+   ```bash
+   docker compose up -d
+   ```
+
+3. Stick a HTTPS reverse proxy (Caddy, Nginx, Traefik, or Coolify) in front of port `4000`, open Cennad on macOS or iOS to sign up, then flip `CENNAD_ALLOW_REGISTRATION=false` and run `docker compose up -d` again to close public registration.
+
+There is a fuller [Self-Hosting Guide](https://www.afternoonrobot.co.uk/apps/cennad/help/self-hosting) and [Configuration Reference](https://www.afternoonrobot.co.uk/apps/cennad/help/configuration) over on `afternoonrobot.co.uk`.
+
+## Repository Layout and Development
+
+| Path | Contents |
+|---|---|
+| `server/` | Elixir 1.19 / OTP 28 / Phoenix 1.8 proxy server, PostgreSQL migrations, RLS policies, and ExUnit suite |
+| `apple/` | Universal macOS 15+ & iOS 18+ Swift 6 / SwiftUI app, Notification Service Extension, and `CennadCore` package |
+| `scripts/` | Multi-arch Docker build and release script ([`release-docker.sh`](scripts/release-docker.sh)) |
+
+```bash
+# Server setup and checks
+cd server
+mix setup
+mix phx.server
+mix precommit
+
+# Apple core package checks
+cd apple/CennadCore
+swift test
+
+# Publish multi-arch Docker Hub image (amd64 + arm64)
+./scripts/release-docker.sh <version>
+```
+
+## Contributing and Licence
+
+Pull requests are welcome. Contributors need to accept the [Individual Contributor Licence Agreement](CLA.md) - see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and the security invariants the server expects.
 
 Cennad is licensed under the GNU Affero General Public License v3.0 (see [LICENSE](LICENSE)). Official signed builds of the macOS and iOS apps are distributed on the App Store by Afternoon Robot.
