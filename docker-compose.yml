@@ -43,7 +43,9 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-}
+      LLM_DISTILL_MODEL: ${LLM_DISTILL_MODEL:-}
       LLM_EMBEDDING_MODEL: ${LLM_EMBEDDING_MODEL:-}
+      HETZNER_AI_API_KEY: ${HETZNER_AI_API_KEY:-}
 
 volumes:
   cennad_pgdata:

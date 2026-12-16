@@ -24,7 +24,7 @@ Most "AI email" apps ask you to hand your IMAP credentials and full mailbox hist
 - **Proper header checks:** Rather than taking the sender's display name at face value, Cennad shows you the verified DKIM signing domain, SPF and DMARC alignment, envelope `Return-Path`, and relay hops, and flags mismatched `Reply-To` headers, spoofed display names, or disguised links right in the message header.
 - **Tracker stripping:** 1×1 spy pixels, CSS beacons, and click-tracking link wrappers are stripped in memory before any HTML touches a strict Content-Security-Policy `WebView`. Remote images stay blocked by default behind an optional blind proxy, and you can quarantine noisy senders or tracking vendors in one tap.
 - **No email bodies in the database:** Raw message bodies and attachments are never written to PostgreSQL or Oban job queues. Per-user OTP supervision trees (`Process.flag(:sensitive, true)`) parse and sanitise mail in RAM and stream deltas straight to SQLite (`GRDB` + FTS5) on your devices.
-- **Bring your own AI:** Point it at any OpenAI-compatible (`/v1/chat/completions`) or Anthropic (`/v1/messages`) endpoint, either server-wide or Vault-encrypted per user in Settings. Triage is guided by the people you actually email in `Sent` alongside a plain-English sorting guide that you can edit at any time.
+- **Optional AI with local fallbacks:** Server-side AI is not required. Without an API key on the server, clients default to on-device Apple Intelligence (macOS 26 / iOS 26+) alongside deterministic header rules, `Sent` contact matching, and local heuristics on older devices or when AI is turned off. Adding an AI provider on the server or per user in Settings unlocks instant background sorting whilst your devices are asleep, accurate early push notifications, automatic updates to your plain-English sorting guide, few-shot vector memory, and translation on any device. Point it at **Hetzner Inference** (`https://inference.hetzner.com/v1`, EU-hosted open-weight models) for a more-private option, or any OpenAI-compatible (`/v1/chat/completions`) or Anthropic (`/v1/messages`) endpoint.
 - **Fast offline search and extras:** Full-text SQLite FTS5 search, threaded conversations, encrypted cross-device drafts, an offline outbox, RFC 8058 one-tap unsubscribe, and optional S3-backed large file shares so you don't clog up inboxes with giant attachments.
 - **Local MCP on macOS:** An optional sandboxed App Group Unix socket bridge lets local AI tools search metadata, inspect PDFs, and stage unsent drafts, without ever being able to send an email behind your back.
 
@@ -64,7 +64,9 @@ Prebuilt multi-arch Docker images (`linux/amd64` and `linux/arm64`) live on Dock
 
 3. Stick a HTTPS reverse proxy (Caddy, Nginx, Traefik, or Coolify) in front of port `4000`, open Cennad on macOS or iOS to sign up, then flip `CENNAD_ALLOW_REGISTRATION=false` and run `docker compose up -d` again to close public registration.
 
-There is a fuller [Self-Hosting Guide](https://www.afternoonrobot.co.uk/apps/cennad/help/self-hosting) and [Configuration Reference](https://www.afternoonrobot.co.uk/apps/cennad/help/configuration) over on `afternoonrobot.co.uk`.
+Server-side AI is optional: leave the `LLM_*` variables blank and your Apple devices will use on-device Apple Intelligence and deterministic local header rules. If you want background sorting whilst devices sleep, set `HETZNER_AI_API_KEY` (EU-hosted Hetzner Inference) or configure `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL`.
+
+There is a fuller [Self-Hosting Guide](https://www.afternoonrobot.co.uk/apps/cennad/help/self-hosting), [AI Triage Guide](https://www.afternoonrobot.co.uk/apps/cennad/help/ai-triage), and [Configuration Reference](https://www.afternoonrobot.co.uk/apps/cennad/help/configuration) over on `afternoonrobot.co.uk`.
 
 ## Repository Layout and Development
 
