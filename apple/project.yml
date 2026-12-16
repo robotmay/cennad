@@ -20,10 +20,9 @@ packages:
   CennadCore:
     path: CennadCore
 
-targets:
-  Cennad:
+targetTemplates:
+  CennadApp:
     type: application
-    platform: [iOS, macOS]
     sources:
       - path: CennadApp
         excludes:
@@ -44,8 +43,24 @@ targets:
     dependencies:
       - package: CennadCore
         product: CennadCore
+
+targets:
+  Cennad_iOS:
+    templates: [CennadApp]
+    platform: iOS
+    dependencies:
       - target: CennadNotificationExtension
-        platformFilter: iOS
+        embed: true
+
+  Cennad_macOS:
+    templates: [CennadApp]
+    platform: macOS
+    dependencies:
+      - target: CennadMCP
+        embed: true
+        codeSign: true
+        copy:
+          destination: executables
 
   CennadNotificationExtension:
     type: app-extension
@@ -62,6 +77,27 @@ targets:
         INFOPLIST_FILE: CennadNotificationExtension/Info.plist
         SKIP_INSTALL: true
         CODE_SIGN_ENTITLEMENTS: CennadNotificationExtension/CennadNotificationExtension.entitlements
+    dependencies:
+      - package: CennadCore
+        product: CennadCore
+
+  CennadMCP:
+    type: tool
+    platform: macOS
+    sources:
+      - path: CennadMCP
+        excludes:
+          - Info.plist
+          - CennadMCP.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.uk.afternoonrobot.Cennad.mcp
+        PRODUCT_NAME: cennad-mcp
+        INFOPLIST_FILE: CennadMCP/Info.plist
+        CREATE_INFOPLIST_SECTION_IN_BINARY: true
+        CODE_SIGN_ENTITLEMENTS: CennadMCP/CennadMCP.entitlements
+        ENABLE_HARDENED_RUNTIME: true
+        SKIP_INSTALL: true
     dependencies:
       - package: CennadCore
         product: CennadCore

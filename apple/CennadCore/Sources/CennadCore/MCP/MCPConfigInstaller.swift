@@ -35,12 +35,58 @@ public enum MCPConfigInstaller {
             .appendingPathComponent("cennad-mcp")
     }
 
+    public static var bundledBinaryURL: URL? {
+        #if os(macOS)
+        guard let execDir = Bundle.main.executableURL?.deletingLastPathComponent() else { return nil }
+        let candidate = execDir.appendingPathComponent("cennad-mcp")
+        return FileManager.default.isExecutableFile(atPath: candidate.path) ? candidate : nil
+        #else
+        return nil
+        #endif
+    }
+
+    public static var preferredBinaryURL: URL {
+        bundledBinaryURL ?? defaultBinaryURL
+    }
+
     public static var sandboxedAppGroupSocketURL: URL {
         homeDirectoryURL
             .appendingPathComponent("Library", isDirectory: true)
             .appendingPathComponent("Group Containers", isDirectory: true)
             .appendingPathComponent(macOSAppGroupIdentifier, isDirectory: true)
             .appendingPathComponent("mcp.sock")
+    }
+
+    public static var candidateSocketPaths: [String] {
+        #if os(macOS)
+        var candidates: [String] = []
+        if isSandboxed,
+           let groupContainer = FileManager.default.containerURL(
+               forSecurityApplicationGroupIdentifier: macOSAppGroupIdentifier
+           ) {
+            let groupSocket = groupContainer.appendingPathComponent("mcp.sock")
+            if groupSocket.path.utf8.count < 103 {
+                candidates.append(groupSocket.path)
+            }
+        } else {
+            candidates.append(sandboxedAppGroupSocketURL.path)
+        }
+        let legacyCandidate = applicationSupportURL
+            .appendingPathComponent("Cennad", isDirectory: true)
+            .appendingPathComponent("mcp.sock")
+        if legacyCandidate.path.utf8.count < 103 {
+            candidates.append(legacyCandidate.path)
+        }
+        let tempCandidate = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cennad-mcp.sock")
+        if tempCandidate.path.utf8.count < 103 {
+            candidates.append(tempCandidate.path)
+        }
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0).inserted }
+        #else
+        return [defaultSocketURL.path]
+        #endif
     }
 
     public static var defaultSocketURL: URL {
@@ -50,14 +96,14 @@ public enum MCPConfigInstaller {
                forSecurityApplicationGroupIdentifier: macOSAppGroupIdentifier
            ) {
             let groupSocket = groupContainer.appendingPathComponent("mcp.sock")
-            if groupSocket.path.utf8.count < 100 {
+            if groupSocket.path.utf8.count < 103 {
                 return groupSocket
             }
         }
         let candidate = applicationSupportURL
             .appendingPathComponent("Cennad", isDirectory: true)
             .appendingPathComponent("mcp.sock")
-        if candidate.path.utf8.count < 100 {
+        if candidate.path.utf8.count < 103 {
             return candidate
         }
         return FileManager.default.temporaryDirectory.appendingPathComponent("cennad-mcp.sock")
@@ -69,8 +115,8 @@ public enum MCPConfigInstaller {
     }
 
     public static func antigravityConfigSnippet(
-        binaryPath: String = defaultBinaryURL.path,
-        socketPath: String = defaultSocketURL.path
+        binaryPath: String = preferredBinaryURL.path,
+        socketPath: String = (bundledBinaryURL != nil ? "" : defaultSocketURL.path)
     ) -> String {
         var entry: [String: Any] = ["command": binaryPath]
         if !socketPath.isEmpty {

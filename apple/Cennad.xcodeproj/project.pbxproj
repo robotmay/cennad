@@ -25,7 +25,7 @@
 		6D4A2FF2491A3BDF52280440 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4385A2543BB09000E4250779 /* NotificationService.swift */; };
 		6FDCF5219C0F02BA9ADF0569 /* CennadCore in Frameworks */ = {isa = PBXBuildFile; productRef = 642F0E0C08132DCEE8BCE791 /* CennadCore */; };
 		73E79E0A4C1143B444E48D20 /* MessageListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9334E0E6DF3436FD048F5C8C /* MessageListView.swift */; };
-		7BA4800BDF826381276E5392 /* CennadNotificationExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 741F195F44F3EE05DE4CD7AE /* CennadNotificationExtension.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		7A0C9769B54D2C3308FBCC25 /* CennadMCP in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 6886E4ED3AF87753E419CBCB /* CennadMCP */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		7FFCB7E7C194C4F41BFA7DF9 /* CennadCore in Frameworks */ = {isa = PBXBuildFile; productRef = C8D7D9710D9B4A91E6FAB135 /* CennadCore */; };
 		8E31ED1DEDB2441D87538764 /* AccountSetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EB010EC4E5D2BFB70677DE0 /* AccountSetupView.swift */; };
 		8EF5F19C3B7452E6C7D8DCE5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9C8750E610DA23770936961B /* Assets.xcassets */; };
@@ -37,9 +37,11 @@
 		B25B6B06C86116C472CE9062 /* CennadApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFEF23DCDBD4029A2C8C6F83 /* CennadApp.swift */; };
 		BCEB350DEAFC11D27CB77F51 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9C8750E610DA23770936961B /* Assets.xcassets */; };
 		C5EC737225C07672D224496E /* ComposeSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A96276EDDAB7F93A457D620D /* ComposeSheetView.swift */; };
-		CBA21E007C8266C9ABC561E2 /* CennadNotificationExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 741F195F44F3EE05DE4CD7AE /* CennadNotificationExtension.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		CBA21E007C8266C9ABC561E2 /* CennadNotificationExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 741F195F44F3EE05DE4CD7AE /* CennadNotificationExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		CDE364C51D12F732898679FE /* PrivacyDashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74536814BF93221252040CAD /* PrivacyDashboardView.swift */; };
 		D5B3F7D73E71DD07752BFE56 /* DebugDemoFixtures.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91F912CB49C18549504E2AF0 /* DebugDemoFixtures.swift */; };
+		D75C9C38C23C1AD88C97E2CD /* CennadCore in Frameworks */ = {isa = PBXBuildFile; productRef = 7F80CC52FC0BB4AED1D71F9D /* CennadCore */; };
+		EC31B77D4AC7CC69587C92A8 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45A802B6718ADB665EA4A5ED /* main.swift */; };
 		F04767A880F027008ACB080D /* TriageStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2253B4F3F2431A6A7A20BB /* TriageStudioView.swift */; };
 		F9DA61EA388B56132ADFAB88 /* ComposeSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A96276EDDAB7F93A457D620D /* ComposeSheetView.swift */; };
 /* End PBXBuildFile section */
@@ -52,25 +54,25 @@
 			remoteGlobalIDString = D41AC84C3176E846FBE7273A;
 			remoteInfo = CennadNotificationExtension;
 		};
-		BCB4D7A5DFB17314E26E5178 /* PBXContainerItemProxy */ = {
+		A0B08C837723449E8973E420 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = D4B24383B2F0FB7157DFF0E8 /* Project object */;
 			proxyType = 1;
-			remoteGlobalIDString = D41AC84C3176E846FBE7273A;
-			remoteInfo = CennadNotificationExtension;
+			remoteGlobalIDString = 5A2ABDC48E82CE2EC0594192;
+			remoteInfo = CennadMCP;
 		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
-		0F0EEA2A7D63203F22996CDF /* Embed Foundation Extensions */ = {
+		8A56B099C58CD57C0B61F596 /* Embed Dependencies */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
 			dstPath = "";
-			dstSubfolderSpec = 13;
+			dstSubfolderSpec = 6;
 			files = (
-				7BA4800BDF826381276E5392 /* CennadNotificationExtension.appex in Embed Foundation Extensions */,
+				7A0C9769B54D2C3308FBCC25 /* CennadMCP in Embed Dependencies */,
 			);
-			name = "Embed Foundation Extensions";
+			name = "Embed Dependencies";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		E00B07CC24CEDE0EF251A55B /* Embed Foundation Extensions */ = {
@@ -87,14 +89,16 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		190430E2223E7609E46B105D /* Cennad.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Cennad.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		01C537455008C292249AFA75 /* Cennad_macOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Cennad_macOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		38CFDFBD7728A8AA61DD38F5 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		39BD319B9FE061628BF61893 /* MessageReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageReaderView.swift; sourceTree = "<group>"; };
 		4385A2543BB09000E4250779 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
-		5665B3A6DD44EB92C1FA4C66 /* Cennad.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Cennad.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		45A802B6718ADB665EA4A5ED /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		5EB010EC4E5D2BFB70677DE0 /* AccountSetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountSetupView.swift; sourceTree = "<group>"; };
+		6886E4ED3AF87753E419CBCB /* CennadMCP */ = {isa = PBXFileReference; includeInIndex = 0; path = CennadMCP; sourceTree = BUILT_PRODUCTS_DIR; };
 		741F195F44F3EE05DE4CD7AE /* CennadNotificationExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = CennadNotificationExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		74536814BF93221252040CAD /* PrivacyDashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivacyDashboardView.swift; sourceTree = "<group>"; };
+		78D508F294433BDE3CB2BC4B /* Cennad_iOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Cennad_iOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		91F912CB49C18549504E2AF0 /* DebugDemoFixtures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugDemoFixtures.swift; sourceTree = "<group>"; };
 		9334E0E6DF3436FD048F5C8C /* MessageListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageListView.swift; sourceTree = "<group>"; };
 		9C8750E610DA23770936961B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -118,6 +122,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		42B1C795F4FE66A0B82D6D1B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D75C9C38C23C1AD88C97E2CD /* CennadCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		87010404998B7509D4705D49 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -137,6 +149,14 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		038749D6B722570B7D9D64A9 /* CennadMCP */ = {
+			isa = PBXGroup;
+			children = (
+				45A802B6718ADB665EA4A5ED /* main.swift */,
+			);
+			path = CennadMCP;
+			sourceTree = "<group>";
+		};
 		0CE3934D7744AB24017AB291 /* Views */ = {
 			isa = PBXGroup;
 			children = (
@@ -178,8 +198,9 @@
 		329D12F6B33E4EF7D1BEF623 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				5665B3A6DD44EB92C1FA4C66 /* Cennad.app */,
-				190430E2223E7609E46B105D /* Cennad.app */,
+				78D508F294433BDE3CB2BC4B /* Cennad_iOS.app */,
+				01C537455008C292249AFA75 /* Cennad_macOS.app */,
+				6886E4ED3AF87753E419CBCB /* CennadMCP */,
 				741F195F44F3EE05DE4CD7AE /* CennadNotificationExtension.appex */,
 			);
 			name = Products;
@@ -189,6 +210,7 @@
 			isa = PBXGroup;
 			children = (
 				124E6DB554D0456040847435 /* CennadApp */,
+				038749D6B722570B7D9D64A9 /* CennadMCP */,
 				2C4E7C248B6169E01C6E888C /* CennadNotificationExtension */,
 				3DCDB55E3E5880260F618CA7 /* Packages */,
 				329D12F6B33E4EF7D1BEF623 /* Products */,
@@ -225,8 +247,27 @@
 				C8D7D9710D9B4A91E6FAB135 /* CennadCore */,
 			);
 			productName = Cennad_iOS;
-			productReference = 5665B3A6DD44EB92C1FA4C66 /* Cennad.app */;
+			productReference = 78D508F294433BDE3CB2BC4B /* Cennad_iOS.app */;
 			productType = "com.apple.product-type.application";
+		};
+		5A2ABDC48E82CE2EC0594192 /* CennadMCP */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 18C75D0CE57A30F9B2CD89DC /* Build configuration list for PBXNativeTarget "CennadMCP" */;
+			buildPhases = (
+				F486C4A344CCDF04C93DE182 /* Sources */,
+				42B1C795F4FE66A0B82D6D1B /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CennadMCP;
+			packageProductDependencies = (
+				7F80CC52FC0BB4AED1D71F9D /* CennadCore */,
+			);
+			productName = CennadMCP;
+			productReference = 6886E4ED3AF87753E419CBCB /* CennadMCP */;
+			productType = "com.apple.product-type.tool";
 		};
 		D41AC84C3176E846FBE7273A /* CennadNotificationExtension */ = {
 			isa = PBXNativeTarget;
@@ -255,19 +296,19 @@
 				1F156C833F71E5F458E464BC /* Sources */,
 				B5B53EF2355D4D7A82EAACB0 /* Resources */,
 				0FDBEAB8355E139AF84A4AA6 /* Frameworks */,
-				0F0EEA2A7D63203F22996CDF /* Embed Foundation Extensions */,
+				8A56B099C58CD57C0B61F596 /* Embed Dependencies */,
 			);
 			buildRules = (
 			);
 			dependencies = (
-				955429C6942F8658C9CD64CA /* PBXTargetDependency */,
+				2F36A40FB8F2AE77A7FC1ACA /* PBXTargetDependency */,
 			);
 			name = Cennad_macOS;
 			packageProductDependencies = (
 				0246AC3B7AB7379C66311205 /* CennadCore */,
 			);
 			productName = Cennad_macOS;
-			productReference = 190430E2223E7609E46B105D /* Cennad.app */;
+			productReference = 01C537455008C292249AFA75 /* Cennad_macOS.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -280,6 +321,10 @@
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					263F7BBE1369329BE0DBFD1E = {
+						DevelopmentTeam = LUTPKL9276;
+						ProvisioningStyle = Automatic;
+					};
+					5A2ABDC48E82CE2EC0594192 = {
 						DevelopmentTeam = LUTPKL9276;
 						ProvisioningStyle = Automatic;
 					};
@@ -310,6 +355,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+				5A2ABDC48E82CE2EC0594192 /* CennadMCP */,
 				D41AC84C3176E846FBE7273A /* CennadNotificationExtension */,
 				263F7BBE1369329BE0DBFD1E /* Cennad_iOS */,
 				D703439CA6A85C62D576208D /* Cennad_macOS */,
@@ -393,18 +439,24 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F486C4A344CCDF04C93DE182 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EC31B77D4AC7CC69587C92A8 /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
-		955429C6942F8658C9CD64CA /* PBXTargetDependency */ = {
+		2F36A40FB8F2AE77A7FC1ACA /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
-			platformFilter = ios;
-			target = D41AC84C3176E846FBE7273A /* CennadNotificationExtension */;
-			targetProxy = BCB4D7A5DFB17314E26E5178 /* PBXContainerItemProxy */;
+			target = 5A2ABDC48E82CE2EC0594192 /* CennadMCP */;
+			targetProxy = A0B08C837723449E8973E420 /* PBXContainerItemProxy */;
 		};
 		C1CA345AC4AEA6A87B9EA887 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
-			platformFilter = ios;
 			target = D41AC84C3176E846FBE7273A /* CennadNotificationExtension */;
 			targetProxy = 4F05C58336DD3C014162E8E9 /* PBXContainerItemProxy */;
 		};
@@ -500,6 +552,25 @@
 			};
 			name = Debug;
 		};
+		2F70800061BEEA53F68FC6A4 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = CennadMCP/CennadMCP.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = CennadMCP/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = co.uk.afternoonrobot.Cennad.mcp;
+				PRODUCT_NAME = "cennad-mcp";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
 		5162067F9651414A9AECCBF9 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -519,6 +590,25 @@
 				PRODUCT_NAME = Cennad;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		54220CD89B132F6700A3D107 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = CennadMCP/CennadMCP.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = CennadMCP/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = co.uk.afternoonrobot.Cennad.mcp;
+				PRODUCT_NAME = "cennad-mcp";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
 			};
 			name = Release;
 		};
@@ -674,6 +764,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		18C75D0CE57A30F9B2CD89DC /* Build configuration list for PBXNativeTarget "CennadMCP" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2F70800061BEEA53F68FC6A4 /* Debug */,
+				54220CD89B132F6700A3D107 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 		56AA36FBCD2989196A14B75F /* Build configuration list for PBXNativeTarget "Cennad_macOS" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
@@ -716,6 +815,10 @@
 			productName = CennadCore;
 		};
 		642F0E0C08132DCEE8BCE791 /* CennadCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = CennadCore;
+		};
+		7F80CC52FC0BB4AED1D71F9D /* CennadCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = CennadCore;
 		};

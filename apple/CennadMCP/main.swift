@@ -1,0 +1,17 @@
+import Foundation
+import CennadCore
+
+#if os(macOS)
+func parseSocketPaths(_ args: [String]) -> [String] {
+    var idx = 1
+    while idx < args.count {
+        if args[idx] == "--socket", idx + 1 < args.count {
+            return [args[idx + 1]]
+        }
+        idx += 1
+    }
+    return MCPConfigInstaller.candidateSocketPaths
+}
+
+MCPSocketClient.runStdioBridge(socketPaths: parseSocketPaths(CommandLine.arguments))
+#endif

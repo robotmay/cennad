@@ -1318,7 +1318,11 @@ private struct MCPAccessSettingsPane: View {
 
                     HStack(spacing: 10) {
                         Button("Copy Antigravity JSON") {
-                            let snippet = MCPConfigInstaller.antigravityConfigSnippet()
+                            let socketArg = MCPConfigInstaller.bundledBinaryURL != nil ? "" : MCPConfigInstaller.defaultSocketURL.path
+                            let snippet = MCPConfigInstaller.antigravityConfigSnippet(
+                                binaryPath: MCPConfigInstaller.preferredBinaryURL.path,
+                                socketPath: socketArg
+                            )
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(snippet, forType: .string)
                             configStatusMessage = "Copied Antigravity mcpServers snippet to clipboard."
@@ -1470,9 +1474,10 @@ private struct MCPAccessSettingsPane: View {
             if scoped { url.stopAccessingSecurityScopedResource() }
         }
         do {
+            let socketArg: String? = MCPConfigInstaller.bundledBinaryURL != nil ? nil : MCPConfigInstaller.defaultSocketURL.path
             try MCPConfigInstaller.install(
-                binaryPath: MCPConfigInstaller.defaultBinaryURL.path,
-                socketPath: MCPConfigInstaller.defaultSocketURL.path,
+                binaryPath: MCPConfigInstaller.preferredBinaryURL.path,
+                socketPath: socketArg,
                 configURL: url
             )
             isAntigravityConfigured = true

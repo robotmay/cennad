@@ -243,6 +243,10 @@ private final class OfflineMCPLocalStubBackend: MCPBackend, @unchecked Sendable 
 /// Stdio-to-Unix-socket MCP bridge executed by `cennad-mcp` for Google Antigravity.
 public enum MCPSocketClient {
     public static func runStdioBridge(socketPath: String = MCPConfigInstaller.defaultSocketURL.path) {
+        runStdioBridge(socketPaths: [socketPath])
+    }
+
+    public static func runStdioBridge(socketPaths: [String]) {
         _ = signal(SIGPIPE, SIG_IGN)
         let offlineRouter = MCPRequestRouter(backend: OfflineMCPLocalStubBackend(), policy: MCPPolicyEngine())
         var socketFD: Int32 = -1
@@ -264,7 +268,7 @@ public enum MCPSocketClient {
             if let response = forwardOverSocket(
                 line: trimmed,
                 socketFD: &socketFD,
-                socketPath: socketPath,
+                socketPaths: socketPaths,
                 initializeReplayLine: cachedInitializeLine
             ) {
                 if !response.isEmpty {
@@ -321,12 +325,19 @@ public enum MCPSocketClient {
     private static func forwardOverSocket(
         line: String,
         socketFD: inout Int32,
-        socketPath: String,
+        socketPaths: [String],
         initializeReplayLine: String?
     ) -> String? {
         for attempt in 0..<2 {
             if socketFD < 0 {
-                guard let newFD = try? connectSocket(path: socketPath) else {
+                var connectedFD: Int32?
+                for candidate in socketPaths where !candidate.isEmpty {
+                    if let newFD = try? connectSocket(path: candidate) {
+                        connectedFD = newFD
+                        break
+                    }
+                }
+                guard let newFD = connectedFD else {
                     return nil
                 }
                 socketFD = newFD
